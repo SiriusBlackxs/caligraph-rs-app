@@ -1,0 +1,434 @@
+import "dotenv/config";
+import express from "express";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+
+interface StrokeMetaInput {
+  id: number;
+  bounds: {
+    min_x: number;
+    min_y: number;
+    max_x: number;
+    max_y: number;
+  };
+  point_count: number;
+  order?: number;
+  duration_ms?: number;
+  closed?: boolean;
+  start_x?: number;
+  start_y?: number;
+  end_x?: number;
+  end_y?: number;
+}
+
+interface ContextCorrectBody {
+  cluster_id?: number;
+  strength?: "weak" | "medium" | "strong";
+  image_base64?: string;
+  strokes?: StrokeMetaInput[];
+  web_hint?: string;
+}
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+
+function getGeminiClient(timeoutMs = 8000): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      timeout: timeoutMs,
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
+
+function extractHttpStatus(err: unknown): number {
+  if (typeof err === "object" && err !== null && "status" in err) {
+    const num = Number((err as { status?: unknown }).status);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return 0;
+}
+
+function isFallbackableError(err: unknown): boolean {
+  const status = extractHttpStatus(err);
+  if (status === 429 || status === 503 || status === 504 || status === 500 || status === 408) {
+    return true;
+  }
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      err.name === "AbortError" ||
+      msg.includes("timeout") ||
+      msg.includes("high demand") ||
+      msg.includes("resource_exhausted") ||
+      msg.includes("unavailable")
+    );
+  }
+  return false;
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: "4mb" }));
+
+  app.post("/api/context-correct", async (req, res) => {
+    const body = (req.body ?? {}) as ContextCorrectBody;
+    if (
+      typeof body.cluster_id !== "number" ||
+      !Array.isArray(body.strokes) ||
+      body.strokes.length === 0 ||
+      typeof body.image_base64 !== "string" ||
+      body.image_base64.length < 32
+    ) {
+      res.status(400).json({
+        error: "Richiesta non valida: servono cluster_id, strokes e image_base64.",
+      });
+      return;
+    }
+
+    const primaryAi = getGeminiClient(8500);
+    const fallbackAi = getGeminiClient(9000);
+    if (!primaryAi || !fallbackAi) {
+      res.status(503).json({
+        error: "GEMINI_API_KEY non configurata in Settings > Secrets.",
+      });
+      return;
+    }
+
+    const cleanBase64 = body.image_base64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "").trim();
+    if (cleanBase64.length < 16) {
+      res.status(400).json({
+        error: "Richiesta non valida: image_base64 vuoto o non valido.",
+      });
+      return;
+    }
+
+    const validatedStrokes: StrokeMetaInput[] = [];
+    for (const s of body.strokes.slice(0, 40)) {
+      if (
+        !s ||
+        typeof s !== "object" ||
+        typeof s.id !== "number" ||
+        !Number.isFinite(s.id) ||
+        !s.bounds ||
+        typeof s.bounds !== "object" ||
+        !Number.isFinite(s.bounds.min_x) ||
+        !Number.isFinite(s.bounds.min_y) ||
+        !Number.isFinite(s.bounds.max_x) ||
+        !Number.isFinite(s.bounds.max_y)
+      ) {
+        res.status(400).json({
+          error: "Richiesta non valida: formato strokes o bounds non valido.",
+        });
+        return;
+      }
+      validatedStrokes.push(s);
+    }
+
+    const strokeSummary = validatedStrokes.map((s) => {
+      const entry: Record<string, number | boolean> = {
+        id: s.id,
+        min_x: Math.round(s.bounds.min_x),
+        min_y: Math.round(s.bounds.min_y),
+        max_x: Math.round(s.bounds.max_x),
+        max_y: Math.round(s.bounds.max_y),
+        w: Math.round(s.bounds.max_x - s.bounds.min_x),
+        h: Math.round(s.bounds.max_y - s.bounds.min_y),
+      };
+      if (typeof s.order === "number" && Number.isFinite(s.order)) entry.order = Math.round(s.order);
+      if (typeof s.duration_ms === "number" && Number.isFinite(s.duration_ms)) {
+        entry.dur_ms = Math.max(0, Math.round(s.duration_ms));
+      }
+      if (typeof s.closed === "boolean") entry.closed = s.closed;
+      if (
+        typeof s.start_x === "number" &&
+        typeof s.start_y === "number" &&
+        typeof s.end_x === "number" &&
+        typeof s.end_y === "number"
+      ) {
+        entry.sx = Math.round(s.start_x);
+        entry.sy = Math.round(s.start_y);
+        entry.ex = Math.round(s.end_x);
+        entry.ey = Math.round(s.end_y);
+      }
+      return entry;
+    });
+
+    const cleanWebHint =
+      typeof body.web_hint === "string" ? body.web_hint.trim().slice(0, 120) : "";
+
+    const promptText = [
+      "Analizza questo cluster di scrittura manuale (mouse o tavoletta grafica) in caligraph-rs.",
+      "L'immagine è divisa in DUE fasce verticali allineate:",
+      "1) FASCIA SUPERIORE: inchiostro nero pulito ad alto contrasto senza etichette -> leggi qui OGNI parola o espressione completa nel suo contesto reale italiano o inglese (es. 'ciao', 'casa', 'come', 'caso', 'perché', 'buongiorno', 'grazie', 'tutto', 'appunti', 'scuola', 'f(x)=a+b'), anche se scritta male col mouse, tremolante, inclinata o in corsivo continuo.",
+      "2) FASCIA INFERIORE: gli stessi tratti colorati e numerati 1, 2, 3... -> usa questo riferimento per associare i numeri id (1..N) sia alle parole intere (campo 'words') sia ai singoli tratti ('stroke_corrections').",
+      "Coordinate normalizzate [0..1000], dimensioni e cinematica temporale dei tratti 1..N (order=ordine disegno, closed=loop chiuso, sx/sy->ex/ey=inizio->fine, dur_ms=durata):",
+      JSON.stringify(strokeSummary),
+      ...(cleanWebHint
+        ? [`Suggerimento secondario dal motore temporale del browser (verifica visivamente, correggi se errato): "${cleanWebHint}"`]
+        : []),
+      "",
+      "REGOLA PRIORITARIA 'words': dividi il cluster in parole o espressioni separate in ordine da sinistra a destra (o dall'alto in basso su più righe). Per ogni parola inserisci in 'words':",
+      "- text: la parola esatta leggibile in italiano/inglese (es. 'ciao', 'casa', 'perché', 'il', 'libro', 'sole', 'buongiorno'). Usa l'ordine dei tratti e la chiusura (closed=true per o/a/d/p/b/0/e) per disambiguare scrittura incerta col mouse. NON scrivere maiuscole casuali dentro parole minuscole (mai 'POMee', 'CoMe', 'soIe', 'aI', 'Iibro'): distingui 'i' (bassa o con puntino) da 'l' (asta alta senza puntino) e usa maiuscola iniziale solo se davvero evidente (nome proprio / lettera iniziale chiaramente più alta) o TUTTO MAIUSCOLO solo se tutte le lettere sono maiuscole. Se un elemento è un disegno/freccia/riquadro non testuale, imposta is_diagram=true.",
+      "- stroke_ids: lista ordinata di tutti gli id (1..N) della fascia inferiore che formano quella parola (anche se 1 solo tratto contiene più lettere legate in corsivo!). Ogni id 1..N deve appartenere al più a una voce in 'words'.",
+      "- is_diagram: false per testo/formule, true solo per frecce, riquadri, schemi o scarabocchi puri.",
+      "",
+      "REGOLA SCALA FONDAMENTALE: se coesistono più lettere o parole di dimensione normale uniforme e una sola lettera o parola molto più grande, NON ingrandire mai le lettere piccole: considera SEMPRE la maggioranza più piccola come scala normale (oversized_or_misplaced=false) e marca SOLO gli elementi giganti come oversized_or_misplaced=true con target_height_ratio=1.0 (o 1.55 se ascender/cap).",
+      "Nel campo 'glyph' di stroke_corrections indica un solo carattere rappresentativo del tratto (es. 'c', 'o', 'm', 'e', 'a', 's', 'à', 'è', 'é', 't', '=', '+', '?', '!', '.').",
+      "Ruoli consentiti:",
+      "- x_height: lettere minuscole basse incluse accentate (a,à,c,e,è,é,i-corpo,ì,m,n,o,ò,r,s,u,ù,v,w,x,z) -> target_height_ratio ~ 1.0",
+      "- ascender: minuscole alte (b,d,f,h,k,l,t) -> target_height_ratio ~ 1.55",
+      "- descender: minuscole con coda sotto baseline (g,j,p,q,y) -> target_height_ratio ~ 1.55",
+      "- cap: maiuscole (A-Z), cifre (0-9) o ?, ! -> target_height_ratio ~ 1.55",
+      "- operator: simboli matematici o punteggiatura (=,+,-,*,/,.,:,;) -> target_height_ratio ~ 0.55",
+      "- accent_dot: puntini di i/j, accenti, trattini orizzontali di t -> target_height_ratio ~ 0.25",
+      "- diagram: disegno libero, freccia o forma geometrica non testuale -> target_height_ratio ~ 1.0",
+      "",
+      "Restituisci sempre 'recognized_text', 'words', 'context_type', 'notes' e una voce in 'stroke_corrections' per OGNI id (1..N).",
+    ].join("\n");
+
+    const responseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        recognized_text: {
+          type: Type.STRING,
+          description: "La parola, frase o formula riconosciuta nel cluster.",
+        },
+        context_type: {
+          type: Type.STRING,
+          enum: ["word", "math", "note", "diagram"],
+        },
+        notes: {
+          type: Type.STRING,
+          description: "Breve sintesi (max 10 parole) della correzione contestuale.",
+        },
+        words: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              text: { type: Type.STRING },
+              stroke_ids: {
+                type: Type.ARRAY,
+                items: { type: Type.INTEGER },
+              },
+              is_diagram: { type: Type.BOOLEAN },
+            },
+            required: ["text", "stroke_ids", "is_diagram"],
+          },
+        },
+        stroke_corrections: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.INTEGER },
+              glyph: { type: Type.STRING },
+              role: {
+                type: Type.STRING,
+                enum: [
+                  "x_height",
+                  "ascender",
+                  "descender",
+                  "cap",
+                  "operator",
+                  "accent_dot",
+                  "diagram",
+                ],
+              },
+              oversized_or_misplaced: { type: Type.BOOLEAN },
+              target_height_ratio: { type: Type.NUMBER },
+            },
+            required: [
+              "id",
+              "glyph",
+              "role",
+              "oversized_or_misplaced",
+              "target_height_ratio",
+            ],
+          },
+        },
+      },
+      required: [
+        "recognized_text",
+        "context_type",
+        "notes",
+        "words",
+        "stroke_corrections",
+      ],
+    };
+
+    const contents = {
+      parts: [
+        {
+          inlineData: {
+            mimeType: "image/png",
+            data: cleanBase64,
+          },
+        },
+        { text: promptText },
+      ],
+    };
+
+    const systemInstruction =
+      "Sei un esperto di paleografia e riconoscimento calligrafico contestuale. Rispondi sempre in JSON compatto e preciso in italiano per il campo notes.";
+
+    try {
+      let response;
+      try {
+        response = await primaryAi.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: "application/json",
+            responseSchema,
+          },
+        });
+      } catch (primaryErr) {
+        if (!isFallbackableError(primaryErr)) {
+          throw primaryErr;
+        }
+        try {
+          response = await fallbackAi.models.generateContent({
+            model: "gemini-3.5-flash-lite",
+            contents,
+            config: {
+              systemInstruction,
+              responseMimeType: "application/json",
+              responseSchema,
+            },
+          });
+        } catch (fallbackErr) {
+          if (!isFallbackableError(fallbackErr)) {
+            throw fallbackErr;
+          }
+          await new Promise((r) => setTimeout(r, 380));
+          response = await fallbackAi.models.generateContent({
+            model: "gemini-3.5-flash-lite",
+            contents,
+            config: {
+              systemInstruction,
+              responseMimeType: "application/json",
+              responseSchema,
+            },
+          });
+        }
+      }
+
+      const rawJson = (response.text ?? "{}")
+        .trim()
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/, "");
+      let parsed: {
+        recognized_text?: string;
+        context_type?: "word" | "math" | "note" | "diagram";
+        notes?: string;
+        words?: Array<{
+          text: string;
+          stroke_ids: number[];
+          is_diagram?: boolean;
+        }>;
+        stroke_corrections?: Array<{
+          id: number;
+          glyph: string;
+          role: string;
+          oversized_or_misplaced: boolean;
+          target_height_ratio: number;
+        }>;
+      };
+      try {
+        parsed = JSON.parse(rawJson || "{}");
+      } catch {
+        res.status(502).json({ error: "Risposta AI non valida (JSON malformato)." });
+        return;
+      }
+
+      const validStrokeIdSet = new Set(validatedStrokes.map((s) => s.id));
+      const sanitizedWords = (Array.isArray(parsed.words) ? parsed.words : [])
+        .filter((w) => w && typeof w === "object")
+        .map((w) => ({
+          text: typeof w.text === "string" ? w.text.trim() : "",
+          stroke_ids: Array.isArray(w.stroke_ids)
+            ? [...new Set(w.stroke_ids.filter((id) => Number.isInteger(id) && validStrokeIdSet.has(id)))]
+            : [],
+          is_diagram: Boolean(w.is_diagram),
+        }))
+        .filter((w) => w.stroke_ids.length > 0 && (w.is_diagram || w.text.length > 0));
+
+      const sanitizedCorrections = (
+        Array.isArray(parsed.stroke_corrections) ? parsed.stroke_corrections : []
+      )
+        .filter((c) => c && typeof c === "object" && Number.isInteger(c.id) && validStrokeIdSet.has(c.id));
+
+      res.json({
+        cluster_id: body.cluster_id,
+        recognized_text: typeof parsed.recognized_text === "string" ? parsed.recognized_text.trim() : "",
+        context_type: parsed.context_type ?? "note",
+        notes: typeof parsed.notes === "string" ? parsed.notes.trim() : "",
+        words: sanitizedWords,
+        stroke_corrections: sanitizedCorrections,
+      });
+    } catch (err) {
+      const extracted = extractHttpStatus(err);
+      const status = extracted >= 400 && extracted <= 599 ? extracted : 502;
+      let message =
+        err instanceof Error ? err.message : "Errore chiamata Gemini AI.";
+      try {
+        const jsonStart = message.indexOf("{");
+        if (jsonStart >= 0) {
+          const parsedErr = JSON.parse(message.slice(jsonStart)) as {
+            error?: { message?: string };
+          };
+          if (parsedErr.error?.message) {
+            message = parsedErr.error.message;
+          }
+        }
+      } catch {
+        // Keep original message if not JSON-wrapped
+      }
+      res.status(status).json({ error: message });
+    }
+  });
+
+  if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      const indexFile = path.join(distDir, "index.html");
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send("Build not found");
+      }
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`caligraph-rs studio listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});

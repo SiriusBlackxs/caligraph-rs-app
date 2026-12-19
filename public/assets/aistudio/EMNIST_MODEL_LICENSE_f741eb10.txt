@@ -1,0 +1,10 @@
+EMNIST balanced 47-class CNN model (emnist_balanced.onnx)
+
+Source: https://github.com/shahriar-ahmed-seam/HandwrittenCharacterRecognition
+        (models/char_model.onnx, models/labels.json)
+License: MIT License, Copyright (c) 2026 Shahriar Ahmed Seam
+Training data: EMNIST Balanced (NIST), 47 classes, 28x28 grayscale.
+Input: [N, 28, 28, 1] float32 in [0, 1], white glyph on black.
+Output: 47 softmax probabilities.
+Labels: 0123456789 A-Z a b d e f g h n q r t
+Reported test accuracy: 89.8%.

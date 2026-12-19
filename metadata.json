@@ -1,0 +1,8 @@
+{
+  "name": "caligraph-rs",
+  "description": "Freeform GPU-accelerated calligraphic note-taking studio and native Rust Wayland/X11 crate.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
