@@ -1067,7 +1067,7 @@ test('synthesizeClusterWordsFromAi synthesizes 1-stroke cursive "ciao", accented
       { id: 10, points: perStroke },
       { id: 11, points: cheStroke },
     ],
-    'medium',
+    'strong',
     {
       cluster_id: 2,
       recognized_text: 'perché',
@@ -1954,7 +1954,7 @@ test('synthesizeClusterWordsFromAi keeps messy 11-stroke uppercase TRATTO clean 
 
   const out = synthesizeClusterWordsFromAi(
     rawTratto,
-    'medium',
+    'strong',
     {
       cluster_id: 77,
       recognized_text: 'TRATTO',
@@ -2006,4 +2006,93 @@ test('synthesizeClusterWordsFromAi keeps messy 11-stroke uppercase TRATTO clean 
     `Expected A crossbar center (${barCx.toFixed(1)}) inside A arch [${archBox[0].toFixed(1)}, ${archBox[2].toFixed(1)}]`,
   );
 });
+
+test('all-caps TROTA and CASA preserve uppercase T/O/C/S and drawn cap height in Medium mode', () => {
+  const mk = (id: number, pts: Array<[number, number]>) => ({
+    id,
+    points: pts.map(([x, y], i) => ({ x, y, pressure: 0.5, t_s: id * 0.5 + i * 0.02 })),
+  });
+  const trota = [
+    mk(1, [[100, 100], [150, 100]]),
+    mk(2, [[125, 100], [125, 170]]),
+    mk(3, [[175, 100], [175, 170]]),
+    mk(4, [[175, 100], [210, 105], [215, 125], [175, 138], [215, 172]]),
+    mk(5, [[250, 102], [232, 120], [230, 148], [248, 170], [270, 165], [278, 138], [272, 112], [250, 102]]),
+    mk(6, [[300, 102], [350, 102]]),
+    mk(7, [[325, 102], [325, 170]]),
+    mk(8, [[365, 172], [390, 102], [412, 172]]),
+    mk(9, [[373, 142], [405, 142]]),
+  ];
+  const trotaLowerBar = trota.map((s) =>
+    s.id === 1
+      ? mk(1, [[100, 108], [150, 108]])
+      : s.id === 6
+        ? mk(6, [[300, 110], [350, 110]])
+        : s,
+  );
+  const casa = [
+    mk(1, [[130, 105], [105, 112], [100, 140], [108, 168], [135, 168]]),
+    mk(2, [[150, 170], [175, 102], [198, 170]]),
+    mk(3, [[158, 142], [190, 142]]),
+    mk(4, [[245, 108], [220, 106], [218, 128], [248, 144], [245, 168], [215, 166]]),
+    mk(5, [[262, 170], [287, 102], [310, 170]]),
+    mk(6, [[270, 142], [302, 142]]),
+  ];
+
+  const medTrota = beautifyClusterWithGlyphs(trota, 'medium');
+  assert.equal(medTrota.recognized, 'TROTA');
+  assert.equal(beautifyClusterWithGlyphs(trotaLowerBar, 'medium').recognized, 'TROTA');
+  assert.equal(beautifyClusterWithGlyphs(casa, 'medium').recognized, 'CASA');
+
+  // Verify T crossbar stays at the top of the stem and cap height matches raw ~70px (no shrink/explosion)
+  const t1BarBox = boundingBox(medTrota.updates.find((u) => u.id === 1)!.points);
+  const t1StemBox = boundingBox(medTrota.updates.find((u) => u.id === 2)!.points);
+  assert.ok(Math.abs(t1BarBox[1] - t1StemBox[1]) <= 8, `Expected T crossbar near stem top, got barY=${t1BarBox[1]}, stemTop=${t1StemBox[1]}`);
+  const stemH = t1StemBox[3] - t1StemBox[1];
+  assert.ok(stemH >= 60 && stemH <= 80, `Expected preserved ~70px cap height, got ${stemH.toFixed(1)}`);
+
+  // AI-synthesized TROTA keeps drawn cap height even with a smaller page referenceXHeight (32px) or no ref
+  const aiRes = {
+    cluster_id: 1,
+    recognized_text: 'TROTA',
+    context_type: 'word' as const,
+    notes: '',
+    words: [{ text: 'TROTA', stroke_ids: [1, 2, 3, 4, 5, 6, 7, 8, 9], is_diagram: false }],
+    stroke_corrections: [],
+  };
+  for (const ref of [undefined, 32]) {
+    const synth = synthesizeClusterWordsFromAi(trota, 'medium', aiRes, ref);
+    const sBox = boundingBox(synth.updates.find((u) => u.id === 2)!.points);
+    const sH = sBox[3] - sBox[1];
+    assert.ok(sH >= 60 && sH <= 80, `Expected synth TROTA cap height ~70px (ref=${ref}), got ${sH.toFixed(1)}`);
+  }
+
+  // Faithful Medium mode: low-crossbar '+RO+A' strokes must keep each crossbar anchored to its own stem
+  // (never teleporting the second crossbar up onto 'O' like ΓRŌLA).
+  const lowBarTrota = [
+    mk(1, [[100, 128], [150, 126]]), // T1 low crossbar
+    mk(2, [[125, 100], [125, 170]]), // T1 stem
+    mk(3, [[175, 100], [175, 170]]), // R stem
+    mk(4, [[175, 100], [210, 105], [215, 125], [175, 138], [215, 172]]), // R loop+leg
+    mk(5, [[250, 102], [232, 120], [230, 148], [248, 170], [270, 165], [278, 138], [272, 112], [250, 102]]), // O
+    mk(6, [[300, 132], [350, 130]]), // T2 low crossbar
+    mk(7, [[325, 102], [325, 170]]), // T2 stem
+    mk(8, [[365, 172], [390, 102], [412, 172]]), // A peak
+    mk(9, [[373, 142], [405, 142]]), // A bar
+  ];
+  const medLow = synthesizeClusterWordsFromAi(lowBarTrota, 'medium', aiRes, 32);
+  const t1BarM = boundingBox(medLow.updates.find((u) => u.id === 1)!.points);
+  const t1StemM = boundingBox(medLow.updates.find((u) => u.id === 2)!.points);
+  const t2BarM = boundingBox(medLow.updates.find((u) => u.id === 6)!.points);
+  const t2StemM = boundingBox(medLow.updates.find((u) => u.id === 7)!.points);
+  const t1BarMidY = 0.5 * (t1BarM[1] + t1BarM[3]);
+  const t2BarMidY = 0.5 * (t2BarM[1] + t2BarM[3]);
+  const t1StemCx = 0.5 * (t1StemM[0] + t1StemM[2]);
+  const t2StemCx = 0.5 * (t2StemM[0] + t2StemM[2]);
+  assert.ok(t1BarM[0] <= t1StemCx && t1BarM[2] >= t1StemCx, 'T1 crossbar must stay across T1 stem');
+  assert.ok(t2BarM[0] <= t2StemCx && t2BarM[2] >= t2StemCx, 'T2 crossbar must stay across T2 stem');
+  assert.ok(t1BarMidY > t1StemM[1] + 10, 'T1 low crossbar must not jump to the top edge');
+  assert.ok(t2BarMidY > t2StemM[1] + 10, 'T2 low crossbar must not jump to the top edge');
+});
+
 

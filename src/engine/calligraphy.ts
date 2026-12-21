@@ -185,21 +185,21 @@ const STRENGTH_PROFILES: Record<BeautifyStrength, StrengthProfile> = {
     taperTips: 0.16,
   },
   medium: {
-    maxTiltDeg: 20,
-    deskewGain: 0.78,
-    slantGain: 0.62,
-    baselineGain: 0.80,
-    heightGain: 0.74,
-    outlierGain: 0.90,
-    spacingGain: 0.72,
-    glyphSynthGain: 0.72,
-    offlineMaxDist: 0.24,
-    idealizeOvalGain: 0.72,
+    maxTiltDeg: 18,
+    deskewGain: 0.68,
+    slantGain: 0.14,
+    baselineGain: 0.38,
+    heightGain: 0.32,
+    outlierGain: 0.86,
+    spacingGain: 0.08,
+    glyphSynthGain: 0,
+    offlineMaxDist: 0,
+    idealizeOvalGain: 0.42,
     fairingPasses: 2,
     rdpEps: 0.44,
     subdiv: 12,
-    nibContrast: 0.44,
-    taperTips: 0.30,
+    nibContrast: 0.46,
+    taperTips: 0.34,
   },
   strong: {
     maxTiltDeg: 28,
@@ -1235,13 +1235,15 @@ function beautifyClusterInternal(
     }
   }
 
-  const { xHeight, rawXHeight, baselineY } = estimateWordMetrics(
+  const estimatedMetrics = estimateWordMetrics(
     deskewedStrokes,
     hintMap,
     cy,
     referenceXHeight,
     prof.outlierGain,
   );
+  let xHeight = estimatedMetrics.xHeight;
+  const { rawXHeight, baselineY } = estimatedMetrics;
 
   // Standardized Calligraphic Glyph Synthesis (Medium & Strong)
   const synthesizedIds = new Set<number>();
@@ -1780,8 +1782,12 @@ function beautifyClusterInternal(
                 slots.push({ glyph: 'f', indices: [stemIdx, barIdx], fromMulti: true });
                 break;
               }
-              // Top bar (<= 22% from top) on tall stem -> capital 'T'
-              if (barRelY <= 0.22 && stemH >= xHeight * 1.1) {
+              // Top bar at the very top (<= 16%) is structurally capital 'T' even inside uniform all-caps words
+              // where stemH ≈ xHeight; allow up to 24% when the stem is noticeably taller than xHeight.
+              if (
+                (barRelY <= 0.16 && stemH >= xHeight * 0.72) ||
+                (barRelY <= 0.24 && stemH >= xHeight * 1.08)
+              ) {
                 usedIdx.add(i);
                 usedIdx.add(j);
                 slots.push({ glyph: 'T', indices: [barIdx, stemIdx], fromMulti: true });
@@ -2607,14 +2613,42 @@ function beautifyClusterInternal(
         }
 
         const letterSlots = slotMeta.filter((m) => m.isLetter);
+        const lookalikeCaps = new Set(['C', 'O', 'M', 'S', 'V', 'W', 'X', 'Z', 'K', 'N', 'U', 'Y']);
+        let clusterAllCaps = false;
         if (letterSlots.length >= 2) {
-          const isAllCaps = letterSlots.every((m) => {
+          const letterHeights = letterSlots.map((m) => m.h);
+          const minLH = Math.min(...letterHeights);
+          const maxLH = Math.max(...letterHeights);
+          const uniformLetterHeights = maxLH <= Math.max(minLH * 1.38, minLH + 12);
+          const upperCount = letterSlots.filter((m) => /^[A-Z]$/.test(extSlots[m.slotIdx].glyph)).length;
+          const strictUpperSlots = letterSlots.filter((m) => {
             const g = extSlots[m.slotIdx].glyph;
-            return /^[A-Z]$/.test(g) && m.h >= xHeight * 1.32;
+            return /^[A-Z]$/.test(g) && !lookalikeCaps.has(g);
           });
+          const hasOnlyUpper = upperCount === letterSlots.length;
+          const isAllCaps =
+            (hasOnlyUpper &&
+              (letterSlots.every((m) => m.h >= xHeight * 1.32) || uniformLetterHeights)) ||
+            (strictUpperSlots.length >= 2 &&
+              strictUpperSlots.length / letterSlots.length >= 0.5 &&
+              uniformLetterHeights);
 
-          if (!isAllCaps) {
-            const lookalikeCaps = new Set(['C', 'O', 'M', 'S', 'V', 'W', 'X', 'Z', 'K', 'N', 'U', 'Y']);
+          if (isAllCaps) {
+            clusterAllCaps = true;
+            for (const m of letterSlots) {
+              const slot = extSlots[m.slotIdx];
+              if (slot.fromHint) continue;
+              const upper = slot.glyph.toUpperCase();
+              if (
+                /^[a-z]$/.test(slot.glyph) &&
+                lookalikeCaps.has(upper) &&
+                hasGlyphTemplate(upper) &&
+                m.h >= maxLH * 0.72
+              ) {
+                slot.glyph = upper;
+              }
+            }
+          } else {
             const anyLaterLower = letterSlots
               .slice(1)
               .some((m) => /[a-zàèéìòù]/.test(extSlots[m.slotIdx].glyph));
@@ -2623,6 +2657,8 @@ function beautifyClusterInternal(
               const m = letterSlots[li];
               const slot = extSlots[m.slotIdx];
               if (slot.fromHint || !/^[A-Z]$/.test(slot.glyph)) continue;
+              // Never downgrade a geometrically verified top-bar 'T' into lowercase 't'
+              if (slot.glyph === 'T' && slot.fromMulti) continue;
 
               const relH = m.h / Math.max(xHeight, 12);
               if (slot.glyph === 'I' && li > 0) {
@@ -2656,6 +2692,14 @@ function beautifyClusterInternal(
                 }
               }
             }
+          }
+        }
+
+        // Preserve drawn cap height for uniform all-caps clusters instead of inflating by 1.55x
+        if (clusterAllCaps && letterSlots.length >= 2) {
+          const medCapH = medianOf(letterSlots.map((m) => m.h));
+          if (medCapH && medCapH >= 18) {
+            xHeight = Math.max(medCapH / 1.55, 16);
           }
         }
       }
@@ -3002,10 +3046,13 @@ export function synthesizeClusterWordsFromAi(
   });
   const hintMap = new Map<number, StrokeSemanticHint>(hints.map((h) => [h.id, h]));
 
-  if (strength === 'weak') {
-    const weakRes = beautifyCluster(strokes, 'weak', hints, referenceXHeight);
+  // Weak and Medium faithfully polish the user's authentic strokes without replacing
+  // letterforms or re-pairing crossbars onto neighboring letters. Full synthetic
+  // replacement is reserved for Strong mode.
+  if (strength === 'weak' || strength === 'medium') {
+    const polished = beautifyCluster(strokes, strength, hints, referenceXHeight);
     return {
-      updates: weakRes.map((r) => ({ id: r.id, points: r.points, hint: hintMap.get(r.id) })),
+      updates: polished.map((r) => ({ id: r.id, points: r.points, hint: hintMap.get(r.id) })),
       spawnedStrokes: [],
     };
   }
@@ -3184,6 +3231,11 @@ export function synthesizeClusterWordsFromAi(
     }
     const wordCenterX = 0.5 * (wMinX + wMaxX);
 
+    const trimmedSpanText = span.text.trim();
+    const isAllCapsSpan =
+      trimmedSpanText.length >= 2 &&
+      /[A-Z]/.test(trimmedSpanText) &&
+      !/[a-zàèéìòù]/.test(trimmedSpanText);
     const localMetrics = estimateWordMetrics(
       spanStrokes,
       hintMap,
@@ -3192,13 +3244,43 @@ export function synthesizeClusterWordsFromAi(
       prof.outlierGain,
     );
     let wordXHeight =
-      spanStrokes.length === 1 && span.text.trim().length >= 2
+      spanStrokes.length === 1 && trimmedSpanText.length >= 2
         ? clusterXHeight
         : localMetrics.xHeight > clusterXHeight * 1.42
           ? localMetrics.xHeight * (1 - prof.outlierGain) + clusterXHeight * prof.outlierGain
           : localMetrics.xHeight < clusterXHeight * 0.65
             ? clusterXHeight
             : localMetrics.xHeight * 0.45 + clusterXHeight * 0.55;
+    if (isAllCapsSpan && spanStrokes.length >= 2) {
+      const spanHeights = spanStrokes
+        .map((s) => {
+          const [, sy0, , sy1] = boundingBox(s.points);
+          return sy1 - sy0;
+        })
+        .filter((h) => h >= 12);
+      if (spanHeights.length > 0) {
+        const maxSH = Math.max(...spanHeights);
+        const capHeights = spanHeights.filter((h) => h >= maxSH * 0.55);
+        const medCapH = medianOf(capHeights.length > 0 ? capHeights : spanHeights);
+        if (medCapH && medCapH >= 18) {
+          const drawnCapX = Math.max(medCapH / 1.55, 16);
+          const hasPageRef =
+            typeof referenceXHeight === 'number' &&
+            Number.isFinite(referenceXHeight) &&
+            referenceXHeight >= 14;
+          if (hasPageRef && drawnCapX > referenceXHeight * 1.75) {
+            wordXHeight = Math.max(
+              drawnCapX * (1 - prof.outlierGain * 0.65) + referenceXHeight * (prof.outlierGain * 0.65),
+              16,
+            );
+          } else if (hasPageRef && drawnCapX < referenceXHeight * 0.52) {
+            wordXHeight = Math.max(drawnCapX * 0.5 + referenceXHeight * 0.5, 16);
+          } else {
+            wordXHeight = drawnCapX;
+          }
+        }
+      }
+    }
     wordXHeight = Math.max(wordXHeight, 16);
 
     const localMidY = 0.5 * (wMinY + wMaxY);

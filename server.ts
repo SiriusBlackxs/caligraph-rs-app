@@ -68,6 +68,29 @@ function extractHttpStatus(err: unknown): number {
   return 0;
 }
 
+function sanitizeAiText(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .normalize("NFC")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function sanitizeIncomingWebHint(raw: unknown): string {
+  const cleaned = sanitizeAiText(raw).slice(0, 120);
+  if (!cleaned || /[₀-₉⁰-⁹]/.test(cleaned)) return "";
+  for (const tok of cleaned.split(" ")) {
+    const lettersOnly = tok.replace(/[^A-Za-zÀ-Üà-ü]/g, "");
+    if (lettersOnly.length >= 3) {
+      if (/[a-zà-ü][A-ZÀ-Ü]/.test(lettersOnly)) return "";
+      if (/^[A-ZÀ-Ü].*[a-zà-ü].*[A-ZÀ-Ü]/.test(lettersOnly)) return "";
+      if (/^[A-ZÀ-Ü]{2,}[a-zà-ü]/.test(lettersOnly)) return "";
+    }
+  }
+  return cleaned;
+}
+
 function isFallbackableError(err: unknown): boolean {
   const status = extractHttpStatus(err);
   if (status === 429 || status === 503 || status === 504 || status === 500 || status === 408) {
@@ -80,6 +103,7 @@ function isFallbackableError(err: unknown): boolean {
       msg.includes("timeout") ||
       msg.includes("high demand") ||
       msg.includes("resource_exhausted") ||
+      msg.includes("quota") ||
       msg.includes("unavailable")
     );
   }
@@ -89,6 +113,116 @@ function isFallbackableError(err: unknown): boolean {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "4mb" }));
+
+  app.post("/api/ink-recognize", async (req, res) => {
+    const body = (req.body ?? {}) as {
+      width?: unknown;
+      height?: unknown;
+      language?: unknown;
+      strokes?: Array<{ xs?: unknown; ys?: unknown; ts?: unknown }>;
+    };
+    if (!Array.isArray(body.strokes) || body.strokes.length === 0) {
+      res.status(400).json({ error: "Richiesta non valida: serve almeno un tratto." });
+      return;
+    }
+
+    const width =
+      typeof body.width === "number" && Number.isFinite(body.width)
+        ? Math.max(32, Math.min(2400, Math.round(body.width)))
+        : 800;
+    const height =
+      typeof body.height === "number" && Number.isFinite(body.height)
+        ? Math.max(32, Math.min(1200, Math.round(body.height)))
+        : 240;
+    const language =
+      typeof body.language === "string" && /^[a-z]{2}(?:-[A-Z]{2})?$/.test(body.language.trim())
+        ? body.language.trim()
+        : "it";
+
+    const ink: number[][][] = [];
+    for (const s of body.strokes.slice(0, 64)) {
+      if (!s || !Array.isArray(s.xs) || !Array.isArray(s.ys) || !Array.isArray(s.ts)) {
+        res.status(400).json({ error: "Formato tratti non valido." });
+        return;
+      }
+      const len = Math.min(s.xs.length, s.ys.length, s.ts.length, 240);
+      if (len < 1) continue;
+      const xs: number[] = [];
+      const ys: number[] = [];
+      const ts: number[] = [];
+      for (let i = 0; i < len; i++) {
+        const x = Number(s.xs[i]);
+        const y = Number(s.ys[i]);
+        const t = Number(s.ts[i]);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(t)) continue;
+        xs.push(Math.round(x));
+        ys.push(Math.round(y));
+        ts.push(Math.max(0, Math.round(t)));
+      }
+      if (xs.length >= 1) {
+        ink.push([xs, ys, ts]);
+      }
+    }
+
+    if (ink.length === 0) {
+      res.status(400).json({ error: "Nessun punto valido nei tratti inviati." });
+      return;
+    }
+
+    const t0 = Date.now();
+    try {
+      const upstream = await fetch(
+        "https://www.google.com/inputtools/request?ime=handwriting&app=mobilesearch&cs=1&oe=UTF-8",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(4000),
+          body: JSON.stringify({
+            options: "enable_pre_space",
+            requests: [
+              {
+                writing_guide: {
+                  writing_area_width: width,
+                  writing_area_height: height,
+                },
+                ink,
+                language,
+              },
+            ],
+          }),
+        },
+      );
+
+      if (!upstream.ok) {
+        res.status(502).json({ error: `Motore handwriting non disponibile (${upstream.status}).` });
+        return;
+      }
+
+      const data = (await upstream.json()) as unknown;
+      const topCandidates =
+        Array.isArray(data) &&
+        data[0] === "SUCCESS" &&
+        Array.isArray(data[1]) &&
+        Array.isArray(data[1][0]) &&
+        Array.isArray(data[1][0][1])
+          ? (data[1][0][1] as unknown[])
+              .filter((c): c is string => typeof c === "string")
+              .map((c) => sanitizeAiText(c))
+              .filter((c) => c.length > 0)
+              .slice(0, 10)
+          : [];
+
+      res.json({
+        text: topCandidates[0] ?? "",
+        candidates: topCandidates,
+        engine: "google-ink",
+        elapsed_ms: Date.now() - t0,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Errore motore handwriting.";
+      res.status(502).json({ error: msg });
+    }
+  });
 
   app.post("/api/context-correct", async (req, res) => {
     const body = (req.body ?? {}) as ContextCorrectBody;
@@ -105,10 +239,10 @@ async function startServer() {
       return;
     }
 
-    const primaryAi = getGeminiClient(6500);
-    const heliumAi = getGeminiClient(4800);
-    const liteAi = getGeminiClient(3800);
-    if (!primaryAi || !heliumAi || !liteAi) {
+    const liteAi = getGeminiClient(9500);
+    const heliumAi = getGeminiClient(6000);
+    const hydrogenAi = getGeminiClient(6500);
+    if (!liteAi || !heliumAi || !hydrogenAi) {
       res.status(503).json({
         error: "GEMINI_API_KEY non configurata in Settings > Secrets.",
       });
@@ -174,22 +308,21 @@ async function startServer() {
       return entry;
     });
 
-    const cleanWebHint =
-      typeof body.web_hint === "string" ? body.web_hint.trim().slice(0, 120) : "";
+    const cleanWebHint = sanitizeIncomingWebHint(body.web_hint);
 
     const promptText = [
       "Analizza questo cluster di scrittura manuale (mouse o tavoletta grafica) in caligraph-rs.",
       "L'immagine è divisa in DUE fasce verticali allineate:",
-      "1) FASCIA SUPERIORE: inchiostro nero pulito ad alto contrasto senza etichette -> leggi qui OGNI parola o espressione completa nel suo contesto reale italiano o inglese (es. 'ciao', 'casa', 'come', 'caso', 'perché', 'buongiorno', 'grazie', 'tutto', 'appunti', 'scuola', 'f(x)=a+b'), anche se scritta male col mouse, tremolante, inclinata o in corsivo continuo.",
+      "1) FASCIA SUPERIORE: inchiostro nero pulito ad alto contrasto senza etichette -> leggi qui OGNI parola o espressione completa nel suo contesto reale italiano o inglese (es. 'ciao', 'casa', 'come', 'caso', 'TROTA', 'CASA', 'perché', 'buongiorno', 'grazie', 'tutto', 'appunti', 'scuola', 'f(x)=a+b'), anche se scritta col mouse, tremolante, inclinata o con trattini della 'T' un po' bassi.",
       "2) FASCIA INFERIORE: gli stessi tratti colorati e numerati 1, 2, 3... -> usa questo riferimento per associare i numeri id (1..N) sia alle parole intere (campo 'words') sia ai singoli tratti ('stroke_corrections').",
       "Coordinate normalizzate [0..1000], dimensioni e cinematica temporale dei tratti 1..N (order=ordine disegno, closed=loop chiuso, sx/sy->ex/ey=inizio->fine, dur_ms=durata):",
       JSON.stringify(strokeSummary),
       ...(cleanWebHint
-        ? [`Suggerimento secondario dal motore temporale del browser (verifica visivamente, correggi se errato): "${cleanWebHint}"`]
+        ? [`Suggerimento secondario dal motore temporale del browser (ignoralo completamente se non corrisponde chiaramente all'immagine): "${cleanWebHint}"`]
         : []),
       "",
       "REGOLA PRIORITARIA 'words': dividi il cluster in parole o espressioni separate in ordine da sinistra a destra (o dall'alto in basso su più righe). Per ogni parola inserisci in 'words':",
-      "- text: la parola esatta leggibile in italiano/inglese (es. 'ciao', 'casa', 'perché', 'il', 'libro', 'sole', 'buongiorno'). Usa l'ordine dei tratti e la chiusura (closed=true per o/a/d/p/b/0/e) per disambiguare scrittura incerta col mouse. NON scrivere maiuscole casuali dentro parole minuscole (mai 'POMee', 'CoMe', 'soIe', 'aI', 'Iibro'): distingui 'i' (bassa o con puntino) da 'l' (asta alta senza puntino) e usa maiuscola iniziale solo se davvero evidente (nome proprio / lettera iniziale chiaramente più alta) o TUTTO MAIUSCOLO solo se tutte le lettere sono maiuscole. Se un elemento è un disegno/freccia/riquadro non testuale, imposta is_diagram=true.",
+      "- text: la parola esatta leggibile in italiano/inglese (es. 'ciao', 'casa', 'TROTA', 'perché', 'il', 'libro', 'sole', 'buongiorno'). Usa l'ordine dei tratti e la chiusura (closed=true per o/a/d/p/b/0/e) per disambiguare scrittura incerta col mouse. NON scrivere maiuscole casuali dentro parole minuscole o miste assurde (mai 'TizoTA', 'POMee', 'CoMe', 'tRotA', 'soIe', 'aI', 'Iibro'): non spezzare una singola 'R' in 'iz' e NON inventare accenti circonflessi o diacritici non disegnati (mai 'TRÔTA' se non c'è un accento sopra la O). Distingui 'i' (bassa o con puntino) da 'l' (asta alta senza puntino) e usa maiuscola iniziale solo se davvero evidente o TUTTO MAIUSCOLO se le lettere sono stampatello maiuscolo. Se un elemento è un disegno/freccia/riquadro non testuale, imposta is_diagram=true.",
       "- stroke_ids: lista ordinata di tutti gli id (1..N) della fascia inferiore che formano quella parola (anche se 1 solo tratto contiene più lettere legate in corsivo!). Ogni id 1..N deve appartenere al più a una voce in 'words'.",
       "- is_diagram: false per testo/formule, true solo per frecce, riquadri, schemi o scarabocchi puri.",
       "",
@@ -204,8 +337,12 @@ async function startServer() {
       "- accent_dot: puntini di i/j, accenti, trattini orizzontali di t -> target_height_ratio ~ 0.25",
       "- diagram: disegno libero, freccia o forma geometrica non testuale -> target_height_ratio ~ 1.0",
       "",
-      "Restituisci sempre 'recognized_text', 'words', 'context_type', 'notes' e una voce in 'stroke_corrections' per OGNI id (1..N).",
+      body.strength === "strong"
+        ? "Restituisci sempre 'recognized_text', 'words', 'context_type' e 'notes'."
+        : "Restituisci sempre 'recognized_text', 'words', 'context_type', 'notes' e una voce in 'stroke_corrections' per OGNI id (1..N).",
     ].join("\n");
+
+    const isStrongMode = body.strength === "strong";
 
     const responseSchema = {
       type: Type.OBJECT,
@@ -237,45 +374,45 @@ async function startServer() {
             required: ["text", "stroke_ids", "is_diagram"],
           },
         },
-        stroke_corrections: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.INTEGER },
-              glyph: { type: Type.STRING },
-              role: {
-                type: Type.STRING,
-                enum: [
-                  "x_height",
-                  "ascender",
-                  "descender",
-                  "cap",
-                  "operator",
-                  "accent_dot",
-                  "diagram",
-                ],
+        ...(isStrongMode
+          ? {}
+          : {
+              stroke_corrections: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.INTEGER },
+                    glyph: { type: Type.STRING },
+                    role: {
+                      type: Type.STRING,
+                      enum: [
+                        "x_height",
+                        "ascender",
+                        "descender",
+                        "cap",
+                        "operator",
+                        "accent_dot",
+                        "diagram",
+                      ],
+                    },
+                    oversized_or_misplaced: { type: Type.BOOLEAN },
+                    target_height_ratio: { type: Type.NUMBER },
+                  },
+                  required: [
+                    "id",
+                    "glyph",
+                    "role",
+                    "oversized_or_misplaced",
+                    "target_height_ratio",
+                  ],
+                },
               },
-              oversized_or_misplaced: { type: Type.BOOLEAN },
-              target_height_ratio: { type: Type.NUMBER },
-            },
-            required: [
-              "id",
-              "glyph",
-              "role",
-              "oversized_or_misplaced",
-              "target_height_ratio",
-            ],
-          },
-        },
+            }),
       },
-      required: [
-        "recognized_text",
-        "context_type",
-        "notes",
-        "words",
-        "stroke_corrections",
-      ],
+      required: isStrongMode
+        ? ["recognized_text", "context_type", "notes", "words"]
+        : ["recognized_text", "context_type", "notes", "words", "stroke_corrections"],
     };
 
     const contents = {
@@ -296,19 +433,18 @@ async function startServer() {
     try {
       let response;
       try {
-        response = await primaryAi.models.generateContent({
-          model: "gemini-4-hydrogen",
+        response = await liteAi.models.generateContent({
+          model: "gemini-3.5-flash-lite",
           contents,
           config: {
             systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: "application/json",
             responseSchema,
           },
         });
-      } catch (primaryErr) {
-        if (!isFallbackableError(primaryErr)) {
-          throw primaryErr;
+      } catch (liteErr) {
+        if (!isFallbackableError(liteErr)) {
+          throw liteErr;
         }
         try {
           response = await heliumAi.models.generateContent({
@@ -325,12 +461,13 @@ async function startServer() {
           if (!isFallbackableError(heliumErr)) {
             throw heliumErr;
           }
-          await new Promise((r) => setTimeout(r, 250));
-          response = await liteAi.models.generateContent({
-            model: "gemini-3.5-flash-lite",
+          await new Promise((r) => setTimeout(r, 200));
+          response = await hydrogenAi.models.generateContent({
+            model: "gemini-4-hydrogen",
             contents,
             config: {
               systemInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               responseMimeType: "application/json",
               responseSchema,
             },
@@ -381,7 +518,7 @@ async function startServer() {
             }
           }
           return {
-            text: typeof w.text === "string" ? w.text.trim() : "",
+            text: sanitizeAiText(w.text),
             stroke_ids: uniqueIds,
             is_diagram: Boolean(w.is_diagram),
           };
@@ -395,9 +532,9 @@ async function startServer() {
 
       res.json({
         cluster_id: body.cluster_id,
-        recognized_text: typeof parsed.recognized_text === "string" ? parsed.recognized_text.trim() : "",
+        recognized_text: sanitizeAiText(parsed.recognized_text),
         context_type: parsed.context_type ?? "note",
-        notes: typeof parsed.notes === "string" ? parsed.notes.trim() : "",
+        notes: sanitizeAiText(parsed.notes),
         words: sanitizedWords,
         stroke_corrections: sanitizedCorrections,
       });

@@ -1,3 +1,4 @@
+import { hasErraticMixedCase, sanitizePlainText } from './digitalInk';
 import type { StrokePoint } from './types';
 
 interface NativeHandwritingPoint {
@@ -73,6 +74,20 @@ async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null
 }
 
 /**
+ * Filters out obviously corrupted or erratic mixed-case browser handwriting
+ * hints (e.g. "TizoTA", "tRotA", "POMee") so they cannot bias Gemini Vision.
+ */
+export function sanitizeWebHint(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = sanitizePlainText(raw).slice(0, 120);
+  if (!cleaned) return null;
+  // Reject stray subscript/superscript digits often emitted on noisy strokes
+  if (/[₀-₉⁰-⁹]/.test(cleaned)) return null;
+  if (cleaned.split(' ').some(hasErraticMixedCase)) return null;
+  return cleaned;
+}
+
+/**
  * Runs the browser's built-in temporal online handwriting recognizer (Chromium
  * `navigator.createHandwritingRecognizer`) when available on the user's device.
  * Gracefully returns null on unsupported browsers with zero errors.
@@ -80,9 +95,13 @@ async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null
 export async function recognizeWithWebHandwriting(
   strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
   inputType: 'mouse' | 'stylus' | 'touch' = 'stylus',
+  timeoutMs = 400,
 ): Promise<string | null> {
   if (strokes.length === 0) return null;
-  const recognizer = await getNativeRecognizer();
+  const recognizer = await Promise.race([
+    getNativeRecognizer(),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+  ]);
   const StrokeCtor = typeof window !== 'undefined' ? window.HandwritingStroke : undefined;
   if (!recognizer || !StrokeCtor) return null;
 
@@ -107,9 +126,12 @@ export async function recognizeWithWebHandwriting(
       }
       drawing.addStroke(hwStroke);
     }
-    const preds = await drawing.getPrediction();
+    const preds = await Promise.race([
+      drawing.getPrediction(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
     const top = preds?.[0]?.text?.trim();
-    return top && top.length > 0 ? top : null;
+    return sanitizeWebHint(top);
   } catch {
     return null;
   } finally {

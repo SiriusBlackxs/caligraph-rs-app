@@ -44,6 +44,7 @@ import { StylusOneEuroFilter } from '../engine/filters';
 import { collectOrphanedHiddenClusterStrokeIds, HistoryStack } from '../engine/history';
 import { applyPressureCurve, predictNextFrame, VelocityPressureEstimator } from '../engine/prediction';
 import { drawRibbonOnCanvas } from '../engine/ribbon';
+import { buildGoogleInkPayload, pickBestInkCandidate } from '../engine/digitalInk';
 import { recognizeWithWebHandwriting } from '../engine/webHandwriting';
 import {
   buildSmartNoteFromCluster,
@@ -758,11 +759,22 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const clusterAiResultsRef = useRef<Map<number, AiContextResult>>(new Map());
   const sessionEpochRef = useRef<number>(0);
   const activeAbortControllersRef = useRef<Set<AbortController>>(new Set());
+  const inFlightClusterIdsRef = useRef<Set<number>>(new Set());
+  const isMountedRef = useRef<boolean>(true);
+  const clusterTimerRef = useRef<number | null>(null);
+  const scheduleClusterCheckRef = useRef<() => void>(() => {});
   const latestAiRequestClusterIdRef = useRef<number | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const lastPenActivityMsRef = useRef<number>(0);
   const highlightsRef = useRef<SettleHighlight[]>([]);
   const dirtyRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const abortInFlightAiAndResetQueue = useCallback(() => {
     sessionEpochRef.current += 1;
@@ -770,6 +782,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       controller.abort();
     }
     activeAbortControllersRef.current.clear();
+    inFlightClusterIdsRef.current.clear();
+    if (clusterTimerRef.current !== null) {
+      window.clearTimeout(clusterTimerRef.current);
+      clusterTimerRef.current = null;
+    }
     latestAiRequestClusterIdRef.current = null;
     pendingClustersRef.current.clear();
     clusterAiResultsRef.current.clear();
@@ -800,6 +817,299 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       })),
     );
   }, []);
+
+  const requestClusterAiCorrection = useCallback(
+    (
+      clusterId: number,
+      input: Array<{ id: number; points: StrokePoint[] }>,
+      targetStrength: BeautifyStrength,
+      refXHeight?: number,
+    ) => {
+      if (input.length === 0 || inFlightClusterIdsRef.current.has(clusterId)) return;
+      const inputIds = new Set(input.map((s) => s.id));
+      const requestEpoch = sessionEpochRef.current;
+      inFlightClusterIdsRef.current.add(clusterId);
+      latestAiRequestClusterIdRef.current = clusterId;
+      setContextStatus('Riconoscimento testo...');
+      const controller = new AbortController();
+      activeAbortControllersRef.current.add(controller);
+      const timeoutId = window.setTimeout(() => controller.abort(), 16000);
+
+      const applyResolvedAiResult = (remappedResult: AiContextResult, engineLabel?: string) => {
+        if (!isMountedRef.current || requestEpoch !== sessionEpochRef.current) return;
+        clusterAiResultsRef.current.set(clusterId, remappedResult);
+        onUpdateClusterPayload(clusterId, remappedResult);
+
+        const activeRawGroup = strokesRef.current
+          .filter(
+            (s) =>
+              !s.deleted &&
+              !s.autoSpawned &&
+              s.clusterId === clusterId &&
+              s.mode === 'calligraphy' &&
+              s.tool !== 'highlighter' &&
+              inputIds.has(s.id),
+          )
+          .map((s) => ({ id: s.id, points: s.rawPoints }));
+
+        if (activeRawGroup.length > 0) {
+          const synthOut = synthesizeClusterWordsFromAi(
+            activeRawGroup,
+            strengthRef.current,
+            remappedResult,
+            refXHeight,
+          );
+          const refinedById = new Map(synthOut.updates.map((u) => [u.id, u.points]));
+          const hintById = new Map(
+            synthOut.updates
+              .filter((u): u is typeof u & { hint: StrokeSemanticHint } => Boolean(u.hint))
+              .map((u) => [u.id, u.hint]),
+          );
+          const strokeById = new Map(strokesRef.current.map((s) => [s.id, s]));
+          const createdSpawnedStrokes: CanvasStroke[] = synthOut.spawnedStrokes.map((sp) => {
+            const tpl = strokeById.get(sp.templateStrokeId);
+            const newId = nextStrokeIdRef.current++;
+            return {
+              id: newId,
+              mode: 'calligraphy',
+              tool: 'pen',
+              color: tpl?.color ?? inkRef.current,
+              baseWidth: tpl?.baseWidth ?? widthRef.current,
+              rawPoints: [],
+              displayPoints: sp.points,
+              isBeautified: true,
+              deleted: false,
+              usedSyntheticPressure: tpl?.usedSyntheticPressure ?? true,
+              clusterId,
+              autoSpawned: true,
+              semanticHint: sp.hint ? { ...sp.hint, id: newId } : undefined,
+            };
+          });
+
+          historyRef.current.updateBeautifyClusterPoints(
+            clusterId,
+            refinedById,
+            createdSpawnedStrokes,
+          );
+
+          setStrokes((prev) => {
+            const mapped = prev
+              .filter((s) => !(s.autoSpawned && s.clusterId === clusterId))
+              .map((s) => {
+                const nextPts = refinedById.get(s.id);
+                if (
+                  nextPts === undefined ||
+                  s.deleted ||
+                  s.clusterId !== clusterId ||
+                  s.mode !== 'calligraphy' ||
+                  s.tool === 'highlighter'
+                ) {
+                  return s;
+                }
+                return {
+                  ...s,
+                  displayPoints: nextPts,
+                  isBeautified: true,
+                  semanticHint: hintById.get(s.id) ?? s.semanticHint,
+                };
+              });
+            return createdSpawnedStrokes.length > 0
+              ? [...mapped, ...createdSpawnedStrokes]
+              : mapped;
+          });
+          dirtyRef.current = true;
+        }
+
+        if (latestAiRequestClusterIdRef.current === clusterId) {
+          const fixedCount = remappedResult.stroke_corrections.filter(
+            (c) => c.oversized_or_misplaced,
+          ).length;
+          if (remappedResult.recognized_text) {
+            setEditableCluster({
+              clusterId,
+              text: remappedResult.recognized_text,
+            });
+            setEditingWord(false);
+            setContextStatus(
+              fixedCount > 0
+                ? `Contesto: "${remappedResult.recognized_text}" · ${fixedCount} correzioni`
+                : engineLabel
+                  ? `${engineLabel}: "${remappedResult.recognized_text}"`
+                  : `Contesto: "${remappedResult.recognized_text}"`,
+            );
+          } else {
+            setEditableCluster(null);
+            setContextStatus(null);
+          }
+        }
+        if (
+          strengthRef.current === 'strong' &&
+          remappedResult.recognized_text &&
+          remappedResult.context_type !== 'diagram'
+        ) {
+          const sourceForNote = strokesRef.current
+            .filter(
+              (s) =>
+                !s.deleted &&
+                !s.autoSpawned &&
+                s.clusterId === clusterId &&
+                s.mode === 'calligraphy' &&
+                s.tool !== 'highlighter' &&
+                s.rawPoints.length >= 2,
+            )
+            .map((s) => ({ id: s.id, points: s.rawPoints }));
+          if (sourceForNote.length > 0) {
+            upsertSmartNote(
+              clusterId,
+              remappedResult.recognized_text,
+              sourceForNote,
+              refXHeight,
+              remappedResult.context_type === 'math',
+            );
+          }
+        }
+      };
+
+      const runPipeline = async () => {
+        // 1) Primary fast engine: Google Input Tools online digital-ink recognizer on real (x, y, t) strokes
+        const inkPayload = buildGoogleInkPayload(input, 'it');
+        if (inkPayload) {
+          try {
+            const inkRes = await fetch('/api/ink-recognize', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
+              body: JSON.stringify(inkPayload),
+            });
+            if (inkRes.ok) {
+              const inkJson = (await inkRes.json()) as {
+                text?: string;
+                candidates?: string[];
+                elapsed_ms?: number;
+              };
+              const picked = pickBestInkCandidate(
+                Array.isArray(inkJson.candidates) && inkJson.candidates.length > 0
+                  ? inkJson.candidates
+                  : inkJson.text
+                    ? [inkJson.text]
+                    : [],
+                input,
+              );
+              if (picked) {
+                if (picked.isDiagram) {
+                  applyResolvedAiResult({
+                    cluster_id: clusterId,
+                    recognized_text: '',
+                    context_type: 'diagram',
+                    notes: 'Tratto geometrico o separatore mantenuto.',
+                    words: [],
+                    stroke_corrections: [],
+                  });
+                  return;
+                }
+                if (picked.text) {
+                  applyResolvedAiResult(
+                    {
+                      cluster_id: clusterId,
+                      recognized_text: picked.text,
+                      context_type: picked.isMath ? 'math' : 'word',
+                      notes: `Riconoscimento tratti digitali (${Math.round(inkJson.elapsed_ms ?? 0)} ms)`,
+                      words: [
+                        {
+                          text: picked.text,
+                          stroke_ids: input.map((s) => s.id),
+                          is_diagram: false,
+                        },
+                      ],
+                      stroke_corrections: [],
+                    },
+                    'Riconosciuto',
+                  );
+                  return;
+                }
+              }
+            }
+          } catch (inkErr) {
+            if (inkErr instanceof Error && inkErr.name === 'AbortError') {
+              throw inkErr;
+            }
+            // Fall through smoothly to Gemini Vision fallback
+          }
+        }
+
+        // 2) Secondary fallback: Gemini Vision multimodal recognition
+        const snapshot = renderClusterContextSnapshot(input);
+        if (!snapshot) {
+          throw new Error('Impossibile acquisire lo snapshot del cluster.');
+        }
+        const inputKind = activeUsedSyntheticRef.current ? 'mouse' : 'stylus';
+        const webHint = await recognizeWithWebHandwriting(input, inputKind);
+        const res = await fetch('/api/context-correct', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            cluster_id: clusterId,
+            strength: targetStrength,
+            image_base64: snapshot.imageBase64,
+            strokes: snapshot.strokesMeta,
+            ...(webHint ? { web_hint: webHint } : {}),
+          }),
+        });
+        const aiResult = (await res.json()) as AiContextResult & { error?: string };
+        if (!res.ok) {
+          throw new Error(aiResult.error || `Errore ${res.status}`);
+        }
+        const mappedCorrections = (aiResult.stroke_corrections ?? []).map((c) => {
+          const cleanGlyph = (c.glyph ?? '').trim();
+          return {
+            ...c,
+            id: snapshot.indexToId.get(c.id) ?? c.id,
+            glyph: cleanGlyph.length === 1 ? cleanGlyph : '',
+          };
+        });
+        const mappedWords = (aiResult.words ?? []).map((w) => ({
+          text: (w.text ?? '').trim(),
+          stroke_ids: (w.stroke_ids ?? []).map((sid) => snapshot.indexToId.get(sid) ?? sid),
+          is_diagram: Boolean(w.is_diagram),
+        }));
+        applyResolvedAiResult({
+          ...aiResult,
+          words: mappedWords,
+          stroke_corrections: mappedCorrections,
+        });
+      };
+
+      void runPipeline()
+        .catch((err: unknown) => {
+          if (!isMountedRef.current || requestEpoch !== sessionEpochRef.current) return;
+          const isAbort = err instanceof Error && err.name === 'AbortError';
+          const msg = isAbort
+            ? 'Timeout riconoscimento (16s)'
+            : err instanceof Error
+              ? err.message
+              : 'Errore riconoscimento';
+          onUpdateClusterPayload(clusterId, undefined, msg);
+
+          // Never silently overwrite real handwriting with unreliable local guesses
+          // when both online engines fail or time out.
+          if (latestAiRequestClusterIdRef.current === clusterId) {
+            setEditableCluster(null);
+            setContextStatus(
+              isAbort
+                ? 'Riconoscimento lento — tratto mantenuto'
+                : 'Riconoscimento AI non disponibile — tratto mantenuto',
+            );
+          }
+        })
+        .finally(() => {
+          window.clearTimeout(timeoutId);
+          activeAbortControllersRef.current.delete(controller);
+          inFlightClusterIdsRef.current.delete(clusterId);
+        });
+    },
+    [historyRef, onUpdateClusterPayload, setStrokes, upsertSmartNote],
+  );
 
   const handleStrengthChange = useCallback(
     (nextStrength: BeautifyStrength) => {
@@ -898,21 +1208,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             allCreatedSpawned.push(spawned);
           }
         } else {
-          if (
-            nextStrength === 'strong' &&
-            editableCluster &&
-            editableCluster.clusterId === cid &&
-            editableCluster.text.trim().length > 0
-          ) {
-            upsertSmartNote(
-              cid,
-              editableCluster.text,
-              group.strokes,
-              clusterRefXHeight,
-              false,
-              group.template?.color,
-            );
-          }
           for (const item of beautifyCluster(
             group.strokes,
             nextStrength,
@@ -921,6 +1216,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           )) {
             updatedPts.set(item.id, item.points);
             cidPtsMap.set(item.id, item.points);
+          }
+          // When switching to Forte with Context AI enabled, request clean AI recognition
+          // for any uncached handwritten cluster instead of leaving it stuck or using rough guesses.
+          if (nextStrength === 'strong' && contextAiRef.current && cid > 0) {
+            requestClusterAiCorrection(cid, group.strokes, nextStrength, clusterRefXHeight);
           }
         }
         historyRef.current.updateBeautifyClusterPoints(cid, cidPtsMap, cidSpawned);
@@ -954,7 +1254,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       });
       dirtyRef.current = true;
     },
-    [computePageRefXHeight, editableCluster, historyRef, setStrength, setStrokes, upsertSmartNote],
+    [computePageRefXHeight, historyRef, requestClusterAiCorrection, setStrength, setStrokes, upsertSmartNote],
   );
 
   useEffect(() => {
@@ -1385,16 +1685,27 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     };
   }, [deleteSmartNote, handleDeleteSelection, handleRedo, handleUndo, setMode, syncCustomCursor]);
 
-  // Asynchronous background clustering timer + non-blocking Gemini Context AI refinement
+  // Demand-driven background clustering timer (zero idle wakeups when nothing is pending)
   useEffect(() => {
-    let disposed = false;
+    const scheduleNext = (delayMs = 45) => {
+      if (clusterTimerRef.current !== null || pendingClustersRef.current.size === 0) return;
+      clusterTimerRef.current = window.setTimeout(runTick, delayMs);
+    };
 
-    const timer = window.setInterval(() => {
-      if (pendingClustersRef.current.size === 0 || isDrawingRef.current) return;
+    const runTick = () => {
+      clusterTimerRef.current = null;
+      if (pendingClustersRef.current.size === 0) return;
+      if (isDrawingRef.current) {
+        scheduleNext(60);
+        return;
+      }
 
       const now = performance.now();
       // Never transform earlier strokes while the user is actively writing continuously
-      if (now - lastPenActivityMsRef.current < Math.min(settleDelayRef.current, 1200)) {
+      const waitQuiet = Math.min(settleDelayRef.current, 1200);
+      const quietElapsed = now - lastPenActivityMsRef.current;
+      if (quietElapsed < waitQuiet) {
+        scheduleNext(Math.max(40, Math.round(waitQuiet - quietElapsed)));
         return;
       }
 
@@ -1404,7 +1715,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         settleDelayRef.current,
       );
 
-      if (settled.length === 0) return;
+      if (settled.length === 0) {
+        if (pendingClustersRef.current.size > 0) scheduleNext(60);
+        return;
+      }
 
       const activeStrength = strengthRef.current;
 
@@ -1503,328 +1817,32 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
         // Phase 2: Holistic Word-First Gemini Vision recognition + whole-word calligraphic synthesis
         if (useContextAi && changes.length > 0) {
-          const snapshot = renderClusterContextSnapshot(input);
-          if (snapshot) {
-            const requestEpoch = sessionEpochRef.current;
-            latestAiRequestClusterIdRef.current = clusterId;
-            setContextStatus('Riconoscimento testo...');
-            const controller = new AbortController();
-            activeAbortControllersRef.current.add(controller);
-            const timeoutId = window.setTimeout(() => controller.abort(), 18000);
-            const inputKind = activeUsedSyntheticRef.current ? 'mouse' : 'stylus';
-            void recognizeWithWebHandwriting(input, inputKind)
-              .then((webHint) =>
-                fetch('/api/context-correct', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  signal: controller.signal,
-                  body: JSON.stringify({
-                    cluster_id: clusterId,
-                    strength: activeStrength,
-                    image_base64: snapshot.imageBase64,
-                    strokes: snapshot.strokesMeta,
-                    ...(webHint ? { web_hint: webHint } : {}),
-                  }),
-                }).then(async (res) => ({ res, webHint })),
-              )
-              .then(async ({ res, webHint }) => {
-                const json = (await res.json()) as AiContextResult & { error?: string };
-                if (!res.ok) {
-                  throw Object.assign(new Error(json.error || `Errore ${res.status}`), {
-                    webHint,
-                  });
-                }
-                return json;
-              })
-              .then((aiResult) => {
-                if (disposed || requestEpoch !== sessionEpochRef.current) return;
-                const mappedCorrections = (aiResult.stroke_corrections ?? []).map((c) => {
-                  const cleanGlyph = (c.glyph ?? '').trim();
-                  return {
-                    ...c,
-                    id: snapshot.indexToId.get(c.id) ?? c.id,
-                    glyph: cleanGlyph.length === 1 ? cleanGlyph : '',
-                  };
-                });
-                const mappedWords = (aiResult.words ?? []).map((w) => ({
-                  text: (w.text ?? '').trim(),
-                  stroke_ids: (w.stroke_ids ?? []).map((sid) => snapshot.indexToId.get(sid) ?? sid),
-                  is_diagram: Boolean(w.is_diagram),
-                }));
-                const remappedResult: AiContextResult = {
-                  ...aiResult,
-                  words: mappedWords,
-                  stroke_corrections: mappedCorrections,
-                };
-                clusterAiResultsRef.current.set(clusterId, remappedResult);
-                onUpdateClusterPayload(clusterId, remappedResult);
-
-                const activeRawGroup = strokesRef.current
-                  .filter(
-                    (s) =>
-                      !s.deleted &&
-                      !s.autoSpawned &&
-                      s.clusterId === clusterId &&
-                      s.mode === 'calligraphy' &&
-                      s.tool !== 'highlighter' &&
-                      updatesById.has(s.id),
-                  )
-                  .map((s) => ({ id: s.id, points: s.rawPoints }));
-
-                if (activeRawGroup.length > 0) {
-                  const synthOut = synthesizeClusterWordsFromAi(
-                    activeRawGroup,
-                    strengthRef.current,
-                    remappedResult,
-                    refXHeight,
-                  );
-                  const refinedById = new Map(synthOut.updates.map((u) => [u.id, u.points]));
-                  const hintById = new Map(
-                    synthOut.updates
-                      .filter((u): u is typeof u & { hint: StrokeSemanticHint } => Boolean(u.hint))
-                      .map((u) => [u.id, u.hint]),
-                  );
-                  const strokeById = new Map(strokesRef.current.map((s) => [s.id, s]));
-                  const createdSpawnedStrokes: CanvasStroke[] = synthOut.spawnedStrokes.map((sp) => {
-                    const tpl = strokeById.get(sp.templateStrokeId);
-                    const newId = nextStrokeIdRef.current++;
-                    return {
-                      id: newId,
-                      mode: 'calligraphy',
-                      tool: 'pen',
-                      color: tpl?.color ?? inkRef.current,
-                      baseWidth: tpl?.baseWidth ?? widthRef.current,
-                      rawPoints: [],
-                      displayPoints: sp.points,
-                      isBeautified: true,
-                      deleted: false,
-                      usedSyntheticPressure: tpl?.usedSyntheticPressure ?? true,
-                      clusterId,
-                      autoSpawned: true,
-                      semanticHint: sp.hint ? { ...sp.hint, id: newId } : undefined,
-                    };
-                  });
-
-                  historyRef.current.updateBeautifyClusterPoints(
-                    clusterId,
-                    refinedById,
-                    createdSpawnedStrokes,
-                  );
-
-                  setStrokes((prev) => {
-                    const mapped = prev.map((s) => {
-                      const nextPts = refinedById.get(s.id);
-                      if (
-                        nextPts === undefined ||
-                        s.deleted ||
-                        s.clusterId !== clusterId ||
-                        s.mode !== 'calligraphy' ||
-                        s.tool === 'highlighter'
-                      ) {
-                        return s;
-                      }
-                      return {
-                        ...s,
-                        displayPoints: nextPts,
-                        isBeautified: true,
-                        semanticHint: hintById.get(s.id) ?? s.semanticHint,
-                      };
-                    });
-                    return createdSpawnedStrokes.length > 0
-                      ? [...mapped, ...createdSpawnedStrokes]
-                      : mapped;
-                  });
-                  dirtyRef.current = true;
-                }
-
-                if (latestAiRequestClusterIdRef.current === clusterId) {
-                  const fixedCount = mappedCorrections.filter(
-                    (c) => c.oversized_or_misplaced,
-                  ).length;
-                  if (remappedResult.recognized_text) {
-                    setEditableCluster({
-                      clusterId,
-                      text: remappedResult.recognized_text,
-                    });
-                    setEditingWord(false);
-                    setContextStatus(
-                      fixedCount > 0
-                        ? `Contesto: "${remappedResult.recognized_text}" · ${fixedCount} correzioni`
-                        : `Contesto: "${remappedResult.recognized_text}"`,
-                    );
-                  } else {
-                    setEditableCluster(null);
-                    setContextStatus(null);
-                  }
-                }
-                if (
-                  strengthRef.current === 'strong' &&
-                  remappedResult.recognized_text &&
-                  remappedResult.context_type !== 'diagram'
-                ) {
-                  const sourceForNote = strokesRef.current
-                    .filter(
-                      (s) =>
-                        !s.deleted &&
-                        !s.autoSpawned &&
-                        s.clusterId === clusterId &&
-                        s.mode === 'calligraphy' &&
-                        s.tool !== 'highlighter' &&
-                        s.rawPoints.length >= 2,
-                    )
-                    .map((s) => ({ id: s.id, points: s.rawPoints }));
-                  if (sourceForNote.length > 0) {
-                    upsertSmartNote(
-                      clusterId,
-                      remappedResult.recognized_text,
-                      sourceForNote,
-                      refXHeight,
-                      remappedResult.context_type === 'math',
-                    );
-                  }
-                }
-              })
-              .catch((err: unknown) => {
-                if (disposed || requestEpoch !== sessionEpochRef.current) return;
-                const isAbort = err instanceof Error && err.name === 'AbortError';
-                const webHint =
-                  typeof err === 'object' && err !== null && 'webHint' in err
-                    ? ((err as { webHint?: string | null }).webHint ?? null)
-                    : null;
-                const msg = isAbort
-                  ? 'Timeout richiesta Gemini (18s)'
-                  : err instanceof Error
-                    ? err.message
-                    : 'Errore contesto AI';
-                onUpdateClusterPayload(clusterId, undefined, msg);
-
-                // Fallback: prefer native Web Handwriting API hint when available, else offline lexicon beautifier
-                const activeRawGroup = strokesRef.current
-                  .filter(
-                    (s) =>
-                      !s.deleted &&
-                      !s.autoSpawned &&
-                      s.clusterId === clusterId &&
-                      s.mode === 'calligraphy' &&
-                      s.tool !== 'highlighter' &&
-                      updatesById.has(s.id),
-                  )
-                  .map((s) => ({ id: s.id, points: s.rawPoints }));
-                if (activeRawGroup.length > 0 && webHint) {
-                  const fallbackAi: AiContextResult = {
-                    cluster_id: clusterId,
-                    recognized_text: webHint,
-                    context_type: 'word',
-                    notes: 'Riconoscimento locale browser',
-                    words: [{ text: webHint, stroke_ids: activeRawGroup.map((s) => s.id), is_diagram: false }],
-                    stroke_corrections: [],
-                  };
-                  const synthOut = synthesizeClusterWordsFromAi(
-                    activeRawGroup,
-                    strengthRef.current,
-                    fallbackAi,
-                    refXHeight,
-                  );
-                  const refinedById = new Map(synthOut.updates.map((u) => [u.id, u.points]));
-                  const strokeById = new Map(strokesRef.current.map((s) => [s.id, s]));
-                  const createdSpawnedStrokes: CanvasStroke[] = synthOut.spawnedStrokes.map((sp) => {
-                    const tpl = strokeById.get(sp.templateStrokeId);
-                    const newId = nextStrokeIdRef.current++;
-                    return {
-                      id: newId,
-                      mode: 'calligraphy',
-                      tool: 'pen',
-                      color: tpl?.color ?? inkRef.current,
-                      baseWidth: tpl?.baseWidth ?? widthRef.current,
-                      rawPoints: [],
-                      displayPoints: sp.points,
-                      isBeautified: true,
-                      deleted: false,
-                      usedSyntheticPressure: tpl?.usedSyntheticPressure ?? true,
-                      clusterId,
-                      autoSpawned: true,
-                      semanticHint: sp.hint ? { ...sp.hint, id: newId } : undefined,
-                    };
-                  });
-                  historyRef.current.updateBeautifyClusterPoints(clusterId, refinedById, createdSpawnedStrokes);
-                  setStrokes((prev) => {
-                    const mapped = prev.map((s) => {
-                      const nextPts = refinedById.get(s.id);
-                      if (nextPts === undefined || s.deleted || s.clusterId !== clusterId || s.mode !== 'calligraphy' || s.tool === 'highlighter') {
-                        return s;
-                      }
-                      return { ...s, displayPoints: nextPts, isBeautified: true };
-                    });
-                    return createdSpawnedStrokes.length > 0 ? [...mapped, ...createdSpawnedStrokes] : mapped;
-                  });
-                  dirtyRef.current = true;
-                  if (latestAiRequestClusterIdRef.current === clusterId) {
-                    setEditableCluster({ clusterId, text: webHint });
-                    setContextStatus(`Riconosciuto: "${webHint}"`);
-                  }
-                  if (strengthRef.current === 'strong') {
-                    upsertSmartNote(clusterId, webHint, activeRawGroup, refXHeight);
-                  }
-                } else if (activeRawGroup.length > 0) {
-                  const fallbackRes = beautifyClusterWithGlyphs(
-                    activeRawGroup,
-                    strengthRef.current,
-                    undefined,
-                    refXHeight,
-                  );
-                  const fallbackById = new Map(fallbackRes.updates.map((r) => [r.id, r.points]));
-                  historyRef.current.updateBeautifyClusterPoints(clusterId, fallbackById);
-                  setStrokes((prev) =>
-                    prev.map((s) => {
-                      const nextPts = fallbackById.get(s.id);
-                      if (
-                        !nextPts ||
-                        s.deleted ||
-                        s.clusterId !== clusterId ||
-                        s.mode !== 'calligraphy' ||
-                        s.tool === 'highlighter'
-                      ) {
-                        return s;
-                      }
-                      return { ...s, displayPoints: nextPts, isBeautified: true };
-                    }),
-                  );
-                  dirtyRef.current = true;
-                  if (latestAiRequestClusterIdRef.current === clusterId) {
-                    if (fallbackRes.recognized) {
-                      setEditableCluster({ clusterId, text: fallbackRes.recognized });
-                      setContextStatus(`Riconosciuto: "${fallbackRes.recognized}"`);
-                    } else {
-                      setEditableCluster(null);
-                      setContextStatus(null);
-                    }
-                  }
-                  if (strengthRef.current === 'strong' && fallbackRes.recognized) {
-                    upsertSmartNote(clusterId, fallbackRes.recognized, activeRawGroup, refXHeight);
-                  }
-                } else if (latestAiRequestClusterIdRef.current === clusterId) {
-                  setEditableCluster(null);
-                  setContextStatus(null);
-                }
-              })
-              .finally(() => {
-                window.clearTimeout(timeoutId);
-                activeAbortControllersRef.current.delete(controller);
-              });
-          }
+          requestClusterAiCorrection(clusterId, input, activeStrength, refXHeight);
         }
       }
-    }, 35);
+      if (pendingClustersRef.current.size > 0) {
+        scheduleNext(60);
+      }
+    };
+
+    scheduleClusterCheckRef.current = () => scheduleNext(45);
+    if (pendingClustersRef.current.size > 0) {
+      scheduleNext(45);
+    }
 
     return () => {
-      disposed = true;
-      window.clearInterval(timer);
+      scheduleClusterCheckRef.current = () => {};
+      if (clusterTimerRef.current !== null) {
+        window.clearTimeout(clusterTimerRef.current);
+        clusterTimerRef.current = null;
+      }
       for (const controller of activeAbortControllersRef.current) {
         controller.abort();
       }
       activeAbortControllersRef.current.clear();
+      inFlightClusterIdsRef.current.clear();
     };
-  }, [computePageRefXHeight, historyRef, onClusterPayload, onUpdateClusterPayload, setStrokes]);
+  }, [computePageRefXHeight, historyRef, onClusterPayload, requestClusterAiCorrection, setStrokes, upsertSmartNote]);
 
   // High-DPI ResizeObserver + on-demand / active-stroke rAF render loop
   useEffect(() => {
@@ -1894,13 +1912,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             const ox = (((centerX + p.x) % step) + step) % step;
             const oy = (((centerY + p.y) % step) + step) % step;
             ctx.fillStyle = 'rgba(100, 116, 139, 0.28)';
+            ctx.beginPath();
             for (let gx = ox; gx < cssW; gx += step) {
               for (let gy = oy; gy < cssH; gy += step) {
-                ctx.beginPath();
+                ctx.moveTo(gx + 1.15, gy);
                 ctx.arc(gx, gy, 1.15, 0, Math.PI * 2);
-                ctx.fill();
               }
             }
+            ctx.fill();
           } else if (bg === 'lined') {
             const step = Math.max(34 * z, 12);
             const oy = (((centerY + p.y) % step) + step) % step;
@@ -1953,6 +1972,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               centerX,
               centerY,
               0.34,
+              cssW,
+              cssH,
             );
           }
 
@@ -1996,6 +2017,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               centerX,
               centerY,
               1,
+              cssW,
+              cssH,
             );
           }
 
@@ -2776,6 +2799,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         points: rawPts,
         completedAtMs: nowUp,
       });
+      scheduleClusterCheckRef.current();
     }
     dirtyRef.current = true;
   };

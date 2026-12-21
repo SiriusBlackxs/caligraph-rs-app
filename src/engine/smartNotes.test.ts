@@ -10,6 +10,13 @@ import {
   resolveNoteFontCss,
 } from './smartNotes';
 import { applyPressureCurve } from './prediction';
+import {
+  buildGoogleInkPayload,
+  detectMathExpression,
+  isLikelyNonTextStroke,
+  pickBestInkCandidate,
+} from './digitalInk';
+import { sanitizeWebHint } from './webHandwriting';
 import { HistoryStack } from './history';
 import { buildXoppXml } from './xopp';
 import type { StrokePoint } from './types';
@@ -138,5 +145,56 @@ test('buildXoppXml exports standalone Smart Notes as escaped XML <text> nodes', 
     },
   ]);
   assert.ok(xml.includes('<text font="Sans" size="20.8" x="120.00" y="200.00" color="#18181bff">A &amp; B &lt;C&gt;</text>'));
+});
+
+test('sanitizeWebHint rejects erratic mixed-case and subscript glitches while keeping valid words', () => {
+  assert.equal(sanitizeWebHint('TizoTA'), null);
+  assert.equal(sanitizeWebHint('tRotA'), null);
+  assert.equal(sanitizeWebHint('POMee'), null);
+  assert.equal(sanitizeWebHint('TrOtA'), null);
+  assert.equal(sanitizeWebHint('Ti₂₀TA'), null);
+  assert.equal(sanitizeWebHint('   '), null);
+  assert.equal(sanitizeWebHint('TROTA'), 'TROTA');
+  assert.equal(sanitizeWebHint('casa'), 'casa');
+  assert.equal(sanitizeWebHint('perché'), 'perché');
+  assert.equal(sanitizeWebHint('Buongiorno amici'), 'Buongiorno amici');
+  assert.equal(sanitizeWebHint('f(x)=a+b'), 'f(x)=a+b');
+});
+
+test('digitalInk normalizes strokes, filters erratic casing, detects math, and skips divider lines', () => {
+  const payload = buildGoogleInkPayload([
+    { points: [pt(-200, -50, 10), pt(-200, 40, 14)] },
+    { points: [pt(-220, -20, 12), pt(-180, -20, 18)] },
+  ]);
+  assert.ok(payload);
+  assert.equal(payload.language, 'it');
+  assert.equal(payload.strokes.length, 2);
+  // Timestamps must be strictly non-decreasing across strokes
+  assert.ok(payload.strokes[0].ts[0] <= payload.strokes[0].ts[1]);
+  assert.ok(payload.strokes[1].ts[0] >= payload.strokes[0].ts[1]);
+  // Coordinates are shifted positive with padding
+  assert.ok(payload.strokes[1].xs[0] >= 16);
+
+  const sampleWord = [{ points: [pt(0, 0), pt(40, 60)] }];
+  assert.deepEqual(pickBestInkCandidate(['TizoTA', 'TROTA', 'trota'], sampleWord), {
+    text: 'TROTA',
+    isDiagram: false,
+    isMath: false,
+  });
+  assert.deepEqual(pickBestInkCandidate(['f(x)=a+b'], sampleWord), {
+    text: 'f(x)=a+b',
+    isDiagram: false,
+    isMath: true,
+  });
+  assert.equal(detectMathExpression('2+2=4'), true);
+  assert.equal(detectMathExpression('ciao'), false);
+
+  const divider = [{ points: [pt(0, 50), pt(220, 52)] }];
+  assert.equal(isLikelyNonTextStroke(divider), true);
+  assert.deepEqual(pickBestInkCandidate(['_'], divider), {
+    text: '',
+    isDiagram: true,
+    isMath: false,
+  });
 });
 

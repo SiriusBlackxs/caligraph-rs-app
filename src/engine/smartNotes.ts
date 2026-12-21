@@ -39,7 +39,7 @@ export const NOTE_FONT_OPTIONS: Array<{
   },
 ];
 
-export function getNoteFontMeta(style: NoteFontStyle) {
+function getNoteFontMeta(style: NoteFontStyle) {
   return NOTE_FONT_OPTIONS.find((o) => o.id === style) ?? NOTE_FONT_OPTIONS[0];
 }
 
