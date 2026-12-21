@@ -22,11 +22,11 @@ export const NOTE_FONT_OPTIONS: Array<{
   {
     id: 'kalam',
     label: 'Stampatello',
-    title: 'Stampatello ordinato da quaderno (Kalam)',
-    family: '"Kalam", cursive',
+    title: 'Stampatello ordinato da quaderno (Patrick Hand)',
+    family: '"Patrick Hand", "Plus Jakarta Sans", sans-serif',
     weight: '400',
     italic: false,
-    scale: 0.96,
+    scale: 1.04,
   },
   {
     id: 'cormorant',
@@ -92,6 +92,26 @@ export function estimateStrokeTiltRad(
   return Math.max(-maxTilt, Math.min(maxTilt, angle * 0.35));
 }
 
+export function computeMedianNoteFontSize(
+  notes: ReadonlyArray<SmartNote>,
+  excludeClusterId?: number,
+): number | undefined {
+  const sizes = notes
+    .filter(
+      (n) =>
+        n.sourceStrokeIds.length > 0 &&
+        !n.isMath &&
+        (excludeClusterId === undefined || n.clusterId !== excludeClusterId) &&
+        Number.isFinite(n.fontSize) &&
+        n.fontSize >= 16,
+    )
+    .map((n) => n.fontSize)
+    .sort((a, b) => a - b);
+  if (sizes.length === 0) return undefined;
+  const mid = Math.floor(sizes.length / 2);
+  return sizes.length % 2 === 1 ? sizes[mid] : (sizes[mid - 1] + sizes[mid]) * 0.5;
+}
+
 export function buildSmartNoteFromCluster(
   id: number,
   clusterId: number,
@@ -100,6 +120,7 @@ export function buildSmartNoteFromCluster(
   color: string,
   referenceXHeight?: number,
   isMath = false,
+  pageAnchorFontSize?: number,
 ): SmartNote | null {
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (!cleaned || strokes.length === 0) return null;
@@ -123,16 +144,37 @@ export function buildSmartNoteFromCluster(
 
   const spanX = Math.max(maxX - minX, 24);
   const spanY = Math.max(maxY - minY, 20);
-  // Derive readable fontSize anchored to page reference x-height when available so
-  // paragraphs and concept-map nodes stay visually uniform.
-  const baseFromSpan = spanY * 0.92;
-  const baseFromRef =
-    referenceXHeight && referenceXHeight >= 14 ? referenceXHeight * 1.55 : baseFromSpan;
-  const blendedSize =
-    referenceXHeight && referenceXHeight >= 14
-      ? baseFromRef * 0.7 + Math.min(Math.max(baseFromSpan, baseFromRef * 0.78), baseFromRef * 1.32) * 0.3
-      : baseFromSpan;
-  const fontSize = Math.round(Math.max(22, Math.min(blendedSize, 72)));
+
+  // Normalize vertical span by letter-zone structure so x-height-only words ("casa")
+  // and tall words ("TRATTO", "giallo") produce consistent visual sizing.
+  const hasAscOrCap = /[bdfhkltA-ZÀ-Ü0-9?!]/.test(cleaned);
+  const hasDesc = /[fgjpqy]/.test(cleaned);
+  const zoneFactor = isMath
+    ? 1.55
+    : hasAscOrCap && hasDesc
+      ? 1.85
+      : hasAscOrCap || hasDesc
+        ? 1.38
+        : 1.0;
+  const xHeightFromSpan = spanY / zoneFactor;
+  const baseFromSpan = xHeightFromSpan * 1.15;
+
+  // Keep page paragraphs and concept-map nodes visually uniform by anchoring to
+  // existing user Smart Notes first, falling back to page reference x-height.
+  const anchorFromRef =
+    referenceXHeight && referenceXHeight >= 14 ? referenceXHeight * 1.48 : null;
+  const anchorSize =
+    !isMath && pageAnchorFontSize && pageAnchorFontSize >= 24
+      ? pageAnchorFontSize
+      : anchorFromRef;
+
+  const blendedSize = anchorSize
+    ? anchorSize * 0.78 +
+      Math.min(Math.max(baseFromSpan, anchorSize * 0.85), anchorSize * 1.16) * 0.22
+    : baseFromSpan;
+  const minSize = 30;
+  const maxSize = isMath ? 52 : 48;
+  const fontSize = Math.round(Math.max(minSize, Math.min(blendedSize, maxSize)));
 
   // Level lines neatly for easy reading (tiny organic tilt <= 3.5° for multi-stroke lines)
   const angleRad = cleaned.length <= 2 ? 0 : estimateStrokeTiltRad(strokes);

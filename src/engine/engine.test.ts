@@ -6,10 +6,12 @@ import { VelocityPressureEstimator, predictNextFrame } from './prediction';
 import {
   beautifyCluster,
   beautifyClusterWithGlyphs,
+  boundingBox,
   estimateReferenceXHeight,
   extractSettledClusterGroups,
   smoothClusterWithoutReplacement,
   synthesizeClusterWordsFromAi,
+  type ClusterInputStroke,
   type PendingStrokeEntry,
 } from './calligraphy';
 import { classifyStrokeCandidates, classifyStrokeOffline, getGlyphDefinition, instantiateGlyphStrokes } from './glyphs';
@@ -1909,3 +1911,99 @@ test('multi-stroke priority rules, slanted jittered Italian words, and corner-pr
   const minX = Math.min(...zSmooth[0].points.map((p) => p.x));
   assert.ok(maxX <= 86 && minX >= 34, `Expected sharp 'Z' corners without ballooning, got x=[${minX.toFixed(1)}, ${maxX.toFixed(1)}]`);
 });
+
+test('synthesizeClusterWordsFromAi keeps messy 11-stroke uppercase TRATTO clean and properly ordered in Medium mode', () => {
+  const mk = (pts: Array<[number, number]>, t0 = 0): StrokePoint[] =>
+    pts.map(([x, y], i) => ({ x, y, pressure: 0.55, t_s: t0 + i * 0.015 }));
+
+  // Reproduces real mouse-drawn "TRATTO" with wide crossbars and messy R loop + jagged A arch
+  const rawTratto: ClusterInputStroke[] = [
+    // T1
+    { id: 1, points: mk([[40, 106], [104, 100]], 0.0) },
+    { id: 2, points: mk([[70, 102], [62, 182]], 0.1) },
+    // R (messy pinched loop + leg)
+    { id: 3, points: mk([[118, 102], [116, 178]], 0.2) },
+    {
+      id: 4,
+      points: mk(
+        [[118, 104], [148, 106], [156, 126], [136, 144], [146, 134], [134, 148], [158, 176], [174, 182]],
+        0.3,
+      ),
+    },
+    // A (jagged mouse arch + wide crossbar)
+    {
+      id: 5,
+      points: mk([[182, 180], [190, 140], [202, 104], [228, 100], [244, 138], [246, 176]], 0.5),
+    },
+    { id: 6, points: mk([[184, 146], [248, 136]], 0.6) },
+    // T2
+    { id: 7, points: mk([[266, 122], [350, 122]], 0.7) },
+    { id: 8, points: mk([[296, 102], [290, 178]], 0.8) },
+    // T3
+    { id: 9, points: mk([[348, 124], [434, 122]], 0.9) },
+    { id: 10, points: mk([[370, 104], [362, 178]], 1.0) },
+    // O
+    {
+      id: 11,
+      points: mk(
+        [[436, 108], [418, 128], [418, 166], [438, 186], [462, 176], [472, 146], [462, 114], [436, 108]],
+        1.1,
+      ),
+    },
+  ];
+
+  const out = synthesizeClusterWordsFromAi(
+    rawTratto,
+    'medium',
+    {
+      cluster_id: 77,
+      recognized_text: 'TRATTO',
+      context_type: 'word',
+      words: [{ text: 'TRATTO', stroke_ids: rawTratto.map((s) => s.id), is_diagram: false }],
+      stroke_corrections: rawTratto.map((s) => ({
+        id: s.id,
+        glyph: '',
+        role: 'cap',
+        oversized_or_misplaced: false,
+        target_height_ratio: 1.55,
+      })),
+    },
+    48,
+  );
+
+  assert.equal(out.updates.length, 11);
+  assert.equal(out.spawnedStrokes.length, 0);
+
+  // Every stroke must retain real smoothed coordinates
+  for (const u of out.updates) {
+    assert.ok(u.points.length >= 4, `Stroke ${u.id} collapsed`);
+  }
+
+  // Group output by synthesized character index — verify strictly ordered left-to-right T < R < A < T < T < O
+  const byGlyphX: Record<string, number[]> = { T: [], R: [], A: [], O: [] };
+  for (const u of out.updates) {
+    const ch = u.hint?.glyph;
+    if (!ch || !(ch in byGlyphX)) continue;
+    const [x0, , x1] = boundingBox(u.points);
+    byGlyphX[ch].push(0.5 * (x0 + x1));
+  }
+  const avg = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / Math.max(arr.length, 1);
+  assert.equal(byGlyphX.R.length, 2);
+  assert.equal(byGlyphX.A.length, 2);
+  assert.equal(byGlyphX.O.length, 1);
+  assert.ok(avg(byGlyphX.R) < avg(byGlyphX.A), `Expected R (${avg(byGlyphX.R).toFixed(1)}) left of A (${avg(byGlyphX.A).toFixed(1)})`);
+  assert.ok(avg(byGlyphX.A) < byGlyphX.O[0], `Expected A left of O`);
+
+  // A's crossbar must stay horizontally inside A's arch span (never floating outside between A and T)
+  const aParts = out.updates.filter((u) => u.hint?.glyph === 'A').map((u) => boundingBox(u.points));
+  const aHeights = aParts.map((b) => b[3] - b[1]);
+  const archIdx = aHeights[0] >= aHeights[1] ? 0 : 1;
+  const barIdx = 1 - archIdx;
+  const archBox = aParts[archIdx];
+  const barCx = 0.5 * (aParts[barIdx][0] + aParts[barIdx][2]);
+  assert.ok(
+    barCx >= archBox[0] && barCx <= archBox[2],
+    `Expected A crossbar center (${barCx.toFixed(1)}) inside A arch [${archBox[0].toFixed(1)}, ${archBox[2].toFixed(1)}]`,
+  );
+});
+

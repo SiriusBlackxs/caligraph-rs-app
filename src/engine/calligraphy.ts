@@ -17,7 +17,7 @@ import type {
   StrokeSemanticHint,
 } from './types';
 
-interface ClusterInputStroke {
+export interface ClusterInputStroke {
   id: number;
   points: StrokePoint[];
 }
@@ -3367,36 +3367,93 @@ export function synthesizeClusterWordsFromAi(
     const parts = w.parts;
     const sameStrokeCount = parts.length === strokeIds.length;
 
-    // Shape-matched assignment when counts match so 't' crossbars and 'i' dots never swap with stems
+    // Shape-matched & X-normalized assignment when counts match so adjacent letters
+    // (e.g. R vs A vs T in "TRATTO") and crossbars/dots never cross-swap across the word.
     const pairedStrokeIds: number[] = new Array<number>(Math.min(strokeIds.length, parts.length));
     const usedStrokeIdx = new Set<number>();
     const strokeFeatures = strokeIds.map((id) => {
       const st = strokeById.get(id);
       if (!st || st.points.length === 0) {
-        return { cx: 0, cy: 0, w: 0, h: 0, minY: 0, maxY: 0, minX: 0 };
+        return { cx: 0, cy: 0, w: 0, h: 0, minY: 0, maxY: 0, minX: 0, maxX: 0, closed: false };
       }
       const [bx0, by0, bx1, by1] = boundingBox(st.points);
-      return { cx: 0.5 * (bx0 + bx1), cy: 0.5 * (by0 + by1), w: bx1 - bx0, h: by1 - by0, minY: by0, maxY: by1, minX: bx0 };
+      const diag = Math.max(Math.hypot(bx1 - bx0, by1 - by0), 1);
+      const endDist = Math.hypot(
+        st.points[st.points.length - 1].x - st.points[0].x,
+        st.points[st.points.length - 1].y - st.points[0].y,
+      );
+      return {
+        cx: 0.5 * (bx0 + bx1),
+        cy: 0.5 * (by0 + by1),
+        w: bx1 - bx0,
+        h: by1 - by0,
+        minY: by0,
+        maxY: by1,
+        minX: bx0,
+        maxX: bx1,
+        closed: endDist / diag <= 0.30,
+      };
     });
 
     if (sameStrokeCount && strokeIds.length >= 2) {
       const partFeatures = parts.map((part) => {
         const [bx0, by0, bx1, by1] = boundingBox(part.points);
-        return { cx: 0.5 * (bx0 + bx1), cy: 0.5 * (by0 + by1), w: bx1 - bx0, h: by1 - by0, minY: by0, maxY: by1 };
+        const diag = Math.max(Math.hypot(bx1 - bx0, by1 - by0), 1);
+        const endDist =
+          part.points.length >= 2
+            ? Math.hypot(
+                part.points[part.points.length - 1].x - part.points[0].x,
+                part.points[part.points.length - 1].y - part.points[0].y,
+              )
+            : diag;
+        return {
+          cx: 0.5 * (bx0 + bx1),
+          cy: 0.5 * (by0 + by1),
+          w: bx1 - bx0,
+          h: by1 - by0,
+          minY: by0,
+          maxY: by1,
+          minX: bx0,
+          maxX: bx1,
+          closed: endDist / diag <= 0.30,
+        };
       });
+
+      const sSpanMinX = Math.min(...strokeFeatures.map((f) => f.minX));
+      const sSpanMaxX = Math.max(...strokeFeatures.map((f) => f.maxX));
+      const sSpanW = Math.max(sSpanMaxX - sSpanMinX, 1);
+      const pSpanMinX = Math.min(...partFeatures.map((f) => f.minX));
+      const pSpanMaxX = Math.max(...partFeatures.map((f) => f.maxX));
+      const pSpanW = Math.max(pSpanMaxX - pSpanMinX, 1);
+
       const pairs: Array<{ si: number; pi: number; cost: number }> = [];
       for (let si = 0; si < strokeIds.length; si++) {
         const sf = strokeFeatures[si];
+        const sNormX = (sf.cx - sSpanMinX) / sSpanW;
+        const sAspect = Math.min(Math.max(sf.w / Math.max(sf.h, 4), 0.1), 8);
         for (let pi = 0; pi < parts.length; pi++) {
           const pf = partFeatures[pi];
-          const horizCost = Math.abs(sf.cx - pf.cx) / Math.max(w.wordXHeight, 12);
+          const pNormX = (pf.cx - pSpanMinX) / pSpanW;
+          const pAspect = Math.min(Math.max(pf.w / Math.max(pf.h, 4), 0.1), 8);
+          const normHorizCost = Math.abs(sNormX - pNormX) * Math.max(parts.length * 0.75, 2.2);
           const vertCost = Math.abs(sf.cy - pf.cy) / Math.max(w.wordXHeight, 12);
+          const aspectPenalty = Math.abs(Math.log(sAspect / pAspect)) * 0.85;
           const sIsFlat = sf.h < Math.max(w.wordXHeight * 0.42, 12) && sf.w >= sf.h * 1.25;
           const pIsFlat = pf.h < Math.max(w.wordXHeight * 0.42, 12) && pf.w >= pf.h * 1.25;
           const sIsDot = sf.h < w.wordXHeight * 0.36 && sf.w < w.wordXHeight * 0.42;
           const pIsDot = pf.h < w.wordXHeight * 0.36 && pf.w < w.wordXHeight * 0.42;
-          const shapePenalty = (sIsFlat !== pIsFlat ? 2.5 : 0) + (sIsDot !== pIsDot ? 2.8 : 0);
-          pairs.push({ si, pi, cost: horizCost + vertCost * 0.85 + shapePenalty });
+          const sIsTallThin = sf.h >= w.wordXHeight * 0.85 && sf.w <= sf.h * 0.40;
+          const pIsTallThin = pf.h >= w.wordXHeight * 0.85 && pf.w <= pf.h * 0.40;
+          const shapePenalty =
+            (sIsFlat !== pIsFlat ? 3.2 : 0) +
+            (sIsDot !== pIsDot ? 3.4 : 0) +
+            (sIsTallThin !== pIsTallThin ? 2.2 : 0) +
+            (sf.closed !== pf.closed ? 1.4 : 0);
+          pairs.push({
+            si,
+            pi,
+            cost: normHorizCost + vertCost * 0.85 + aspectPenalty + shapePenalty,
+          });
         }
       }
       pairs.sort((a, b) => a.cost - b.cost);
@@ -3423,34 +3480,44 @@ export function synthesizeClusterWordsFromAi(
         ? pairedStrokeIds
         : sortedStrokeIds;
 
+    // Pre-compute Medium-mode morphs atomically: never mix shifted raw mouse strokes
+    // with clean vector templates inside the same word (eliminates Franken-words like ⌇∏∏─TTO).
+    let mediumResolvedParts: StrokePoint[][] | null = null;
+    if (sameStrokeCount && prof.glyphSynthGain < 0.95) {
+      const candidateMorphed: StrokePoint[][] = [];
+      let allMatchedCleanly = true;
+      for (let i = 0; i < parts.length; i++) {
+        const sid = orderedStrokeIds[i];
+        const part = parts[i];
+        const rawSt = strokeById.get(sid);
+        if (!rawSt) {
+          allMatchedCleanly = false;
+          break;
+        }
+        const morphed = morphStrokeTowardTemplate(rawSt.points, part.points, prof, w.wordXHeight);
+        if (!morphed) {
+          allMatchedCleanly = false;
+          break;
+        }
+        candidateMorphed.push(
+          reconstructCalligraphicBezier(
+            fairPolyline(morphed, 1),
+            prof.subdiv,
+            prof.nibContrast,
+            prof.taperTips,
+          ),
+        );
+      }
+      if (allMatchedCleanly) {
+        mediumResolvedParts = candidateMorphed;
+      }
+    }
+
     for (let i = 0; i < orderedStrokeIds.length; i++) {
       const sid = orderedStrokeIds[i];
       if (i < parts.length) {
         const part = parts[i];
-        let outPts = part.points;
-        if (sameStrokeCount && prof.glyphSynthGain < 0.95) {
-          const rawSt = strokeById.get(sid);
-          if (rawSt) {
-            const morphed = morphStrokeTowardTemplate(rawSt.points, part.points, prof, w.wordXHeight);
-            if (morphed) {
-              outPts = reconstructCalligraphicBezier(
-                morphed,
-                prof.subdiv,
-                prof.nibContrast,
-                prof.taperTips,
-              );
-            } else {
-              // Medium mode preserves user's letterform aligned to target bounds instead of overwriting
-              const aligned = alignUserStrokeToTemplateBounds(rawSt.points, part.points, prof);
-              outPts = reconstructCalligraphicBezier(
-                aligned,
-                prof.subdiv,
-                prof.nibContrast,
-                prof.taperTips,
-              );
-            }
-          }
-        }
+        const outPts = mediumResolvedParts ? mediumResolvedParts[i] : part.points;
         const safeRole = part.role;
         const targetHeightRatio =
           safeRole === 'x_height'

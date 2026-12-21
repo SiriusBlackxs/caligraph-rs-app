@@ -1,4 +1,21 @@
-import type { StrokePoint } from './types';
+import type { PressureCurveMode, StrokePoint } from './types';
+
+/**
+ * Remaps normalized stylus pressure [0..1] according to the user's tactile curve:
+ * - soft: fuller lines with light touch (gamma < 1)
+ * - normal: linear response
+ * - firm: fine lines until pressing harder (gamma > 1)
+ */
+export function applyPressureCurve(pressure: number, curve: PressureCurveMode): number {
+  const clamped = Math.min(Math.max(pressure, 0.08), 1.0);
+  if (curve === 'soft') {
+    return Math.min(Math.max(Math.pow(clamped, 0.62), 0.14), 1.0);
+  }
+  if (curve === 'firm') {
+    return Math.min(Math.max(Math.pow(clamped, 1.58), 0.08), 1.0);
+  }
+  return clamped;
+}
 
 export class VelocityPressureEstimator {
   private smoothedPressure = 0.65;

@@ -1,5 +1,14 @@
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
-import type { CanvasBackground, CanvasStroke, StrokePoint } from './types';
+import type { CanvasBackground, CanvasStroke, SmartNote, StrokePoint } from './types';
+
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
 
 function normalizeHexRgba(hex: string, defaultAlpha = 'ff'): string {
   const clean = hex.replace(/^#/, '');
@@ -23,8 +32,12 @@ function normalizeHexRgba(hex: string, defaultAlpha = 'ff'): string {
 export function buildXoppXml(
   strokes: readonly CanvasStroke[],
   bg: CanvasBackground,
+  smartNotes?: readonly SmartNote[],
 ): string {
   const active = strokes.filter((s) => !s.deleted && s.displayPoints.length > 0);
+  const standaloneNotes = (smartNotes ?? []).filter(
+    (n) => n.sourceStrokeIds.length === 0 && n.text.trim().length > 0,
+  );
 
   let minX = 0;
   let minY = 0;
@@ -39,6 +52,13 @@ export function buildXoppXml(
       if (p.x + 32 > maxX) maxX = p.x + 32;
       if (p.y + 32 > maxY) maxY = p.y + 32;
     }
+  }
+  for (const n of standaloneNotes) {
+    if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
+    if (n.x - 32 < minX) minX = n.x - 32;
+    if (n.y - n.fontSize - 16 < minY) minY = n.y - n.fontSize - 16;
+    if (n.x + Math.max(n.maxWidth, 160) > maxX) maxX = n.x + Math.max(n.maxWidth, 160);
+    if (n.y + 32 > maxY) maxY = n.y + 32;
   }
 
   const pageW = Math.max(maxX - minX, 595.276);
@@ -90,6 +110,17 @@ export function buildXoppXml(
     );
   }
 
+  for (const n of standaloneNotes) {
+    if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
+    const rgba = normalizeHexRgba(n.color, 'ff');
+    const size = Math.max(10, Math.min(72, n.fontSize * 0.65));
+    const tx = (n.x - minX).toFixed(2);
+    const ty = (n.y - minY).toFixed(2);
+    lines.push(
+      `<text font="Sans" size="${size.toFixed(1)}" x="${tx}" y="${ty}" color="${rgba}">${escapeXml(n.text)}</text>`,
+    );
+  }
+
   lines.push('</layer>', '</page>', '</xournal>');
   return lines.join('\n') + '\n';
 }
@@ -97,8 +128,9 @@ export function buildXoppXml(
 export function encodeXoppGzip(
   strokes: readonly CanvasStroke[],
   bg: CanvasBackground,
+  smartNotes?: readonly SmartNote[],
 ): Uint8Array {
-  const xml = buildXoppXml(strokes, bg);
+  const xml = buildXoppXml(strokes, bg, smartNotes);
   return gzipSync(strToU8(xml));
 }
 

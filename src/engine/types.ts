@@ -45,6 +45,7 @@ export interface AiContextResult {
 export type CanvasTool =
   | 'pen'
   | 'highlighter'
+  | 'text'
   | 'eraser'
   | 'select'
   | 'line'
@@ -52,6 +53,8 @@ export type CanvasTool =
   | 'rect'
   | 'ellipse'
   | 'pan';
+
+export type PressureCurveMode = 'soft' | 'normal' | 'firm';
 
 type StrokeTool = 'pen' | 'highlighter';
 
@@ -99,6 +102,8 @@ export interface CanvasStroke {
 export type HistoryAction =
   | { type: 'add_stroke'; id: number }
   | { type: 'delete_strokes'; ids: number[] }
+  | { type: 'add_smart_note'; note: SmartNote }
+  | { type: 'delete_smart_note'; note: SmartNote; sourceIds: number[] }
   | { type: 'move_strokes'; ids: number[]; dx: number; dy: number }
   | {
       type: 'beautify_cluster';
@@ -110,6 +115,25 @@ export type HistoryAction =
       }>;
       spawnedStrokes?: CanvasStroke[];
     };
+
+export interface NotebookPage {
+  id: string;
+  title: string;
+  strokes: CanvasStroke[];
+  smartNotes: SmartNote[];
+}
+
+export interface Notebook {
+  id: string;
+  title: string;
+  updatedAt: number;
+  background: CanvasBackground;
+  mode: DrawMode;
+  strength: BeautifyStrength;
+  noteStyle: NoteFontStyle;
+  showOriginalInk: boolean;
+  pages: NotebookPage[];
+}
 
 export interface AiClusterPayload {
   protocol: 'caligraph-ai-v1';

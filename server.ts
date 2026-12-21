@@ -36,12 +36,18 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 
-function getGeminiClient(timeoutMs = 8000): GoogleGenAI | null {
+const geminiClientCache = new Map<number, { key: string; client: GoogleGenAI }>();
+
+function getGeminiClient(timeoutMs = 6500): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     return null;
   }
-  return new GoogleGenAI({
+  const cached = geminiClientCache.get(timeoutMs);
+  if (cached && cached.key === apiKey) {
+    return cached.client;
+  }
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       timeout: timeoutMs,
@@ -50,6 +56,8 @@ function getGeminiClient(timeoutMs = 8000): GoogleGenAI | null {
       },
     },
   });
+  geminiClientCache.set(timeoutMs, { key: apiKey, client });
+  return client;
 }
 
 function extractHttpStatus(err: unknown): number {
@@ -97,9 +105,10 @@ async function startServer() {
       return;
     }
 
-    const primaryAi = getGeminiClient(8500);
-    const fallbackAi = getGeminiClient(9000);
-    if (!primaryAi || !fallbackAi) {
+    const primaryAi = getGeminiClient(6500);
+    const heliumAi = getGeminiClient(4800);
+    const liteAi = getGeminiClient(3800);
+    if (!primaryAi || !heliumAi || !liteAi) {
       res.status(503).json({
         error: "GEMINI_API_KEY non configurata in Settings > Secrets.",
       });
@@ -292,7 +301,7 @@ async function startServer() {
           contents,
           config: {
             systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: "application/json",
             responseSchema,
           },
@@ -302,21 +311,22 @@ async function startServer() {
           throw primaryErr;
         }
         try {
-          response = await fallbackAi.models.generateContent({
-            model: "gemini-3.5-flash-lite",
+          response = await heliumAi.models.generateContent({
+            model: "gemini-helium",
             contents,
             config: {
               systemInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
               responseMimeType: "application/json",
               responseSchema,
             },
           });
-        } catch (fallbackErr) {
-          if (!isFallbackableError(fallbackErr)) {
-            throw fallbackErr;
+        } catch (heliumErr) {
+          if (!isFallbackableError(heliumErr)) {
+            throw heliumErr;
           }
-          await new Promise((r) => setTimeout(r, 380));
-          response = await fallbackAi.models.generateContent({
+          await new Promise((r) => setTimeout(r, 250));
+          response = await liteAi.models.generateContent({
             model: "gemini-3.5-flash-lite",
             contents,
             config: {
@@ -357,15 +367,25 @@ async function startServer() {
       }
 
       const validStrokeIdSet = new Set(validatedStrokes.map((s) => s.id));
+      const claimedWordStrokeIds = new Set<number>();
       const sanitizedWords = (Array.isArray(parsed.words) ? parsed.words : [])
         .filter((w) => w && typeof w === "object")
-        .map((w) => ({
-          text: typeof w.text === "string" ? w.text.trim() : "",
-          stroke_ids: Array.isArray(w.stroke_ids)
-            ? [...new Set(w.stroke_ids.filter((id) => Number.isInteger(id) && validStrokeIdSet.has(id)))]
-            : [],
-          is_diagram: Boolean(w.is_diagram),
-        }))
+        .map((w) => {
+          const uniqueIds: number[] = [];
+          if (Array.isArray(w.stroke_ids)) {
+            for (const id of w.stroke_ids) {
+              if (Number.isInteger(id) && validStrokeIdSet.has(id) && !claimedWordStrokeIds.has(id)) {
+                claimedWordStrokeIds.add(id);
+                uniqueIds.push(id);
+              }
+            }
+          }
+          return {
+            text: typeof w.text === "string" ? w.text.trim() : "",
+            stroke_ids: uniqueIds,
+            is_diagram: Boolean(w.is_diagram),
+          };
+        })
         .filter((w) => w.stroke_ids.length > 0 && (w.is_diagram || w.text.length > 0));
 
       const sanitizedCorrections = (
