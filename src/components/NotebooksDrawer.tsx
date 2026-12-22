@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { BookOpen, Check, FilePlus2, FolderPlus, Pencil, Trash2, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { BookOpen, Check, Download, FilePlus2, FolderPlus, Pencil, Trash2, Upload, X } from 'lucide-react';
 import type { Notebook } from '../engine/types';
 
 interface NotebooksDrawerProps {
@@ -15,6 +15,8 @@ interface NotebooksDrawerProps {
   onSelectPage: (pageId: string) => void;
   onAddPage: () => void;
   onDeletePage: (pageId: string) => void;
+  onExportBackup?: () => void;
+  onImportBackup?: (file: File) => void;
 }
 
 export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
@@ -30,9 +32,12 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   onSelectPage,
   onAddPage,
   onDeletePage,
+  onExportBackup,
+  onImportBackup,
 }) => {
   const [editingNbId, setEditingNbId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState<string>('');
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -244,6 +249,44 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
             </section>
           )}
         </div>
+
+        {(onExportBackup || onImportBackup) && (
+          <div className="p-3 border-t border-neutral-800 bg-neutral-950/60 flex items-center gap-2">
+            {onExportBackup && (
+              <button
+                type="button"
+                onClick={onExportBackup}
+                className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg border border-neutral-700 bg-neutral-900 text-neutral-200 hover:bg-neutral-800 font-medium transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-amber-400" />
+                Backup
+              </button>
+            )}
+            {onImportBackup && (
+              <>
+                <input
+                  ref={backupInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (file) onImportBackup(file);
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => backupInputRef.current?.click()}
+                  className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg border border-neutral-700 bg-neutral-900 text-neutral-200 hover:bg-neutral-800 font-medium transition-colors cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5 text-amber-400" />
+                  Ripristina
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </aside>
     </div>
   );

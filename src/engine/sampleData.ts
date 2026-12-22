@@ -15,7 +15,7 @@ function makeWavePoints(
 
 export function createDemoStrokes(
   bg: CanvasBackground,
-  strength: BeautifyStrength = 'medium',
+  strength: BeautifyStrength = 'weak',
 ): CanvasStroke[] {
   const ink = bg === 'dark' ? '#f4f4f5' : '#18181b';
   const accent = bg === 'dark' ? '#f59e0b' : '#b45309';

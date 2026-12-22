@@ -35,7 +35,7 @@ export const RustSourcesView: React.FC = () => {
 
   const handleDownloadZip = () => {
     const zipBytes = buildRustCrateZip();
-    const blob = new Blob([zipBytes.buffer as ArrayBuffer], { type: 'application/zip' });
+    const blob = new Blob([new Uint8Array(zipBytes)], { type: 'application/zip' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

@@ -1,4 +1,10 @@
-import type { StrokePoint } from './types';
+import type { StrokeLineStyle, StrokePoint } from './types';
+
+export interface DrawRibbonOptions {
+  isHighlighter?: boolean;
+  compositeOp?: GlobalCompositeOperation;
+  lineStyle?: StrokeLineStyle;
+}
 
 interface RibbonPolygon {
   left: Array<{ x: number; y: number }>;
@@ -105,6 +111,7 @@ export function drawRibbonOnCanvas(
   alpha = 1,
   viewW?: number,
   viewH?: number,
+  options?: DrawRibbonOptions,
 ): number {
   if (points.length === 0) return 0;
 
@@ -156,13 +163,25 @@ export function drawRibbonOnCanvas(
   }
   if (screenPts.length === 0) return 0;
 
+  const isHl = Boolean(options?.isHighlighter || alpha < 0.72);
+  const lineStyle = options?.lineStyle ?? 'solid';
+
   ctx.save();
   ctx.fillStyle = color;
   ctx.strokeStyle = color;
   ctx.globalAlpha = alpha;
+  if (options?.compositeOp) {
+    ctx.globalCompositeOperation = options.compositeOp;
+  }
 
   if (screenPts.length === 1) {
     const p = screenPts[0];
+    if (isHl) {
+      const halfW = Math.max(baseWidth * 0.5 * zoom, 3);
+      ctx.fillRect(p.x - halfW * 0.45, p.y - halfW, halfW * 0.9, halfW * 2);
+      ctx.restore();
+      return 6;
+    }
     const r = Math.max(baseWidth * p.pressure * 0.5 * zoom, 0.75);
     ctx.beginPath();
     ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
@@ -171,14 +190,35 @@ export function drawRibbonOnCanvas(
     return 10;
   }
 
-  // Translucent highlighter: single stroke pass avoids dark double-alpha overlap seams
-  if (alpha < 0.99) {
+  // Authentic Xournal++ chisel highlighter: flat marker ends, uniform band width, zero overlap seams
+  if (isHl) {
+    ctx.lineCap = 'butt';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(baseWidth * zoom, 4);
+    ctx.beginPath();
+    ctx.moveTo(screenPts[0].x, screenPts[0].y);
+    for (let i = 1; i < screenPts.length; i++) {
+      ctx.lineTo(screenPts[i].x, screenPts[i].y);
+    }
+    ctx.stroke();
+    ctx.restore();
+    return Math.max((screenPts.length - 1) * 2, 2);
+  }
+
+  // Dashed or dotted Xournal++ pen & geometric strokes
+  if (lineStyle !== 'solid') {
     let sumP = 0;
     for (let i = 0; i < screenPts.length; i++) sumP += screenPts[i].pressure;
     const avgP = sumP / Math.max(screenPts.length, 1);
-    ctx.lineCap = 'round';
+    const strokeW = Math.max(baseWidth * avgP * zoom, 1.1);
+    ctx.lineWidth = strokeW;
+    ctx.lineCap = lineStyle === 'dashed' ? 'butt' : 'round';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = Math.max(baseWidth * avgP * zoom, 2);
+    ctx.setLineDash(
+      lineStyle === 'dashed'
+        ? [Math.max(strokeW * 3.4, 8), Math.max(strokeW * 2.2, 6)]
+        : [0.5, Math.max(strokeW * 2.4, 5)],
+    );
     ctx.beginPath();
     ctx.moveTo(screenPts[0].x, screenPts[0].y);
     for (let i = 1; i < screenPts.length; i++) {

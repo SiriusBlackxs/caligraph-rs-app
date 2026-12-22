@@ -1,5 +1,5 @@
 import React from 'react';
-import type { CanvasTool } from '../engine/types';
+import type { CanvasTool, EraserMode } from '../engine/types';
 
 export type PointerProfileMode = 'auto' | 'mouse' | 'tablet';
 export type ActivePointerKind = 'mouse' | 'tablet';
@@ -16,6 +16,9 @@ interface CanvasCursorProps {
   inkColor: string;
   highlighterColor: string;
   baseWidth: number;
+  highlighterWidth?: number;
+  eraserMode?: EraserMode;
+  eraserRadius?: number;
   zoom: number;
 }
 
@@ -36,6 +39,9 @@ export const CanvasCursor: React.FC<CanvasCursorProps> = React.memo(
     inkColor,
     highlighterColor,
     baseWidth,
+    highlighterWidth = 22,
+    eraserMode = 'stroke',
+    eraserRadius = 16,
     zoom,
   }) => {
     // Primary foreground + subtle contrast halo keep the cursor legible over
@@ -45,9 +51,10 @@ export const CanvasCursor: React.FC<CanvasCursorProps> = React.memo(
     const accent = isDark ? '#fbbf24' : '#d97706';
 
     const inkRadius = Math.max(2.2, Math.min(9.5, baseWidth * zoom * 0.62));
-    const eraseRadius = Math.max(13, Math.min(52, Math.max(14, 6 * zoom)));
-    const hlHalfLen = Math.max(9, Math.min(24, baseWidth * zoom * 2.4));
-    const hlHalfThick = Math.max(2.8, Math.min(7, baseWidth * zoom * 0.72));
+    const eraseRadius = Math.max(6, Math.min(54, eraserRadius * zoom));
+    const isPrecisionEraser = eraserMode === 'precision';
+    const hlHalfLen = Math.max(8, Math.min(28, highlighterWidth * zoom * 0.52));
+    const hlHalfThick = Math.max(2.6, Math.min(7.5, highlighterWidth * zoom * 0.16));
 
     const isShape = SHAPE_TOOLS.has(tool);
     const gap = Math.max(5.5, inkRadius + 3.5);
@@ -107,21 +114,35 @@ export const CanvasCursor: React.FC<CanvasCursorProps> = React.memo(
               <g>
                 <circle
                   r={eraseRadius}
-                  fill={isDark ? 'rgba(248, 250, 252, 0.08)' : 'rgba(24, 24, 27, 0.06)'}
+                  fill={
+                    isPrecisionEraser
+                      ? isDark
+                        ? 'rgba(251, 191, 36, 0.12)'
+                        : 'rgba(217, 119, 6, 0.10)'
+                      : isDark
+                        ? 'rgba(248, 250, 252, 0.08)'
+                        : 'rgba(24, 24, 27, 0.06)'
+                  }
                   stroke={haloStroke}
                   strokeWidth={2.6}
-                  strokeDasharray="4 3"
+                  strokeDasharray={isPrecisionEraser ? undefined : '4 3'}
                 />
                 <circle
                   r={eraseRadius}
                   fill="none"
-                  stroke={primaryStroke}
-                  strokeOpacity={0.9}
-                  strokeWidth={1.2}
-                  strokeDasharray="4 3"
+                  stroke={isPrecisionEraser ? accent : primaryStroke}
+                  strokeOpacity={0.92}
+                  strokeWidth={1.3}
+                  strokeDasharray={isPrecisionEraser ? undefined : '4 3'}
                 />
-                <path d="M -3.5 0 H 3.5 M 0 -3.5 V 3.5" stroke={haloStroke} strokeWidth={2.4} strokeLinecap="round" />
-                <path d="M -3.5 0 H 3.5 M 0 -3.5 V 3.5" stroke={primaryStroke} strokeWidth={1} strokeLinecap="round" />
+                {isPrecisionEraser ? (
+                  <circle r={1.6} fill={accent} stroke={haloStroke} strokeWidth={0.9} />
+                ) : (
+                  <>
+                    <path d="M -3.5 0 H 3.5 M 0 -3.5 V 3.5" stroke={haloStroke} strokeWidth={2.4} strokeLinecap="round" />
+                    <path d="M -3.5 0 H 3.5 M 0 -3.5 V 3.5" stroke={primaryStroke} strokeWidth={1} strokeLinecap="round" />
+                  </>
+                )}
               </g>
             ) : isShape ? (
               <g>
@@ -201,20 +222,30 @@ export const CanvasCursor: React.FC<CanvasCursorProps> = React.memo(
                 <g ref={pressureGroupRef}>
                   <circle
                     r={eraseRadius}
-                    fill={isDark ? 'rgba(248, 250, 252, 0.1)' : 'rgba(24, 24, 27, 0.07)'}
+                    fill={
+                      isPrecisionEraser
+                        ? isDark
+                          ? 'rgba(251, 191, 36, 0.14)'
+                          : 'rgba(217, 119, 6, 0.12)'
+                        : isDark
+                          ? 'rgba(248, 250, 252, 0.1)'
+                          : 'rgba(24, 24, 27, 0.07)'
+                    }
                     stroke={haloStroke}
                     strokeWidth={2.5}
+                    strokeDasharray={isPrecisionEraser ? undefined : '4 3'}
                   />
                   <circle
                     r={eraseRadius}
                     fill="none"
-                    stroke={primaryStroke}
-                    strokeOpacity={0.85}
-                    strokeWidth={1.3}
+                    stroke={isPrecisionEraser ? accent : primaryStroke}
+                    strokeOpacity={0.9}
+                    strokeWidth={1.35}
+                    strokeDasharray={isPrecisionEraser ? undefined : '4 3'}
                   />
                 </g>
                 <g ref={nibBodyRef}>
-                  <circle r={2} fill={primaryStroke} opacity={0.7} />
+                  <circle r={isPrecisionEraser ? 1.8 : 2} fill={isPrecisionEraser ? accent : primaryStroke} opacity={0.8} />
                 </g>
               </g>
             ) : isShape ? (

@@ -1,25 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BookOpen,
-  Brain,
   ChevronLeft,
   ChevronRight,
-  Circle,
-  Eraser,
-  Hand,
-  Highlighter,
-  Minus,
-  MousePointer2,
-  MoveUpRight,
   PenTool,
   Plus,
   Redo2,
-  RotateCcw,
   SlidersHorizontal,
   Sparkles,
-  Square,
   Trash2,
-  Type,
   Undo2,
   X,
   ZoomIn,
@@ -30,6 +18,15 @@ import {
   type ActivePointerKind,
   type PointerProfileMode,
 } from './CanvasCursor';
+import { CanvasSettingsPopover } from './CanvasSettingsPopover';
+import { CanvasToolRail } from './CanvasToolRail';
+import {
+  ColorWheelPopover,
+  HIGHLIGHTER_WIDTH_OPTIONS,
+  XOURNAL_HIGHLIGHTER_PRESETS,
+  XOURNAL_PEN_PRESETS_DARK,
+  XOURNAL_PEN_PRESETS_LIGHT,
+} from './ColorWheelPopover';
 import {
   beautifyCluster,
   beautifyClusterWithGlyphs,
@@ -37,14 +34,27 @@ import {
   estimateReferenceXHeight,
   extractSettledClusterGroups,
   smoothClusterWithoutReplacement,
-  synthesizeClusterWordsFromAi,
   type PendingStrokeEntry,
 } from '../engine/calligraphy';
 import { StylusOneEuroFilter } from '../engine/filters';
 import { collectOrphanedHiddenClusterStrokeIds, HistoryStack } from '../engine/history';
+import { appendLassoPoint, polygonContainsStroke, type Point2D } from '../engine/lasso';
+import {
+  clearPersonalLexiconStorage,
+  isInPersonalLexicon,
+  learnPersonalPhrase,
+  loadPersonalLexicon,
+  savePersonalLexicon,
+} from '../engine/personalLexicon';
 import { applyPressureCurve, predictNextFrame, VelocityPressureEstimator } from '../engine/prediction';
 import { drawRibbonOnCanvas } from '../engine/ribbon';
-import { buildGoogleInkPayload, pickBestInkCandidate } from '../engine/digitalInk';
+import {
+  buildGoogleInkPayload,
+  detectMathExpression,
+  findPreviousLineContext,
+  rankInkCandidates,
+} from '../engine/digitalInk';
+import { isKnownLexiconWord } from '../engine/lexicon';
 import { recognizeWithWebHandwriting } from '../engine/webHandwriting';
 import {
   buildSmartNoteFromCluster,
@@ -62,6 +72,11 @@ import {
   hitTestStroke,
 } from '../engine/shapes';
 import { buildAiClusterPayload } from '../engine/aiBridge';
+import {
+  ERASER_SIZE_OPTIONS,
+  splitPointsByCircle,
+  splitStrokeByCapsule,
+} from '../engine/eraser';
 import type {
   AiClusterPayload,
   AiContextResult,
@@ -70,9 +85,13 @@ import type {
   CanvasStroke,
   CanvasTool,
   DrawMode,
+  EraserMode,
   NoteFontStyle,
   PressureCurveMode,
+  RecognitionLang,
+  SelectMode,
   SmartNote,
+  StrokeLineStyle,
   StrokePoint,
   StrokeSemanticHint,
 } from '../engine/types';
@@ -88,6 +107,8 @@ interface CanvasWorkspaceProps {
   setShowOriginalInk: (show: boolean) => void;
   background: CanvasBackground;
   setBackground: (bg: CanvasBackground) => void;
+  backgroundImage?: string;
+  setBackgroundImage?: (img: string | undefined) => void;
   mode: DrawMode;
   setMode: (mode: DrawMode) => void;
   strength: BeautifyStrength;
@@ -122,31 +143,44 @@ interface SettleHighlight {
   createdAtMs: number;
 }
 
-const INK_SWATCHES_DARK = [
-  { label: 'Bianco Gesso', value: '#f4f4f5' },
-  { label: 'Ambra Calda', value: '#f59e0b' },
-  { label: 'Ciano Ghiaccio', value: '#38bdf8' },
-  { label: 'Corallo', value: '#fb7185' },
+const QUICK_PEN_DARK = [
+  XOURNAL_PEN_PRESETS_DARK[0],
+  XOURNAL_PEN_PRESETS_DARK[3],
+  XOURNAL_PEN_PRESETS_DARK[6],
+  XOURNAL_PEN_PRESETS_DARK[9],
+  XOURNAL_PEN_PRESETS_DARK[10],
+  XOURNAL_PEN_PRESETS_DARK[11],
 ];
 
-const INK_SWATCHES_LIGHT = [
-  { label: 'Inchiostro Nero', value: '#18181b' },
-  { label: 'Seppia', value: '#92400e' },
-  { label: 'Blu Stilografica', value: '#1d4ed8' },
-  { label: 'Bordeaux', value: '#be123c' },
+const QUICK_PEN_LIGHT = [
+  XOURNAL_PEN_PRESETS_LIGHT[0],
+  XOURNAL_PEN_PRESETS_LIGHT[2],
+  XOURNAL_PEN_PRESETS_LIGHT[4],
+  XOURNAL_PEN_PRESETS_LIGHT[7],
+  XOURNAL_PEN_PRESETS_LIGHT[9],
+  XOURNAL_PEN_PRESETS_LIGHT[11],
 ];
 
-const HIGHLIGHTER_SWATCHES = [
-  { label: 'Giallo Evidenziatore', value: '#facc15' },
-  { label: 'Ciano Evidenziatore', value: '#38bdf8' },
-  { label: 'Rosa Evidenziatore', value: '#f472b6' },
-  { label: 'Verde Evidenziatore', value: '#4ade80' },
+const QUICK_HIGHLIGHTER = [
+  XOURNAL_HIGHLIGHTER_PRESETS[0],
+  XOURNAL_HIGHLIGHTER_PRESETS[2],
+  XOURNAL_HIGHLIGHTER_PRESETS[4],
+  XOURNAL_HIGHLIGHTER_PRESETS[5],
+  XOURNAL_HIGHLIGHTER_PRESETS[6],
+  XOURNAL_HIGHLIGHTER_PRESETS[7],
+];
+
+const PEN_WIDTH_OPTIONS = [
+  { label: 'XS', title: 'Extra sottile', w: 1.6 },
+  { label: 'S', title: 'Sottile', w: 2.3 },
+  { label: 'M', title: 'Medio', w: 3.2 },
+  { label: 'L', title: 'Largo', w: 4.5 },
+  { label: 'XL', title: 'Extra largo', w: 6.4 },
 ];
 
 const STRENGTH_OPTIONS: Array<{ id: BeautifyStrength; label: string; title: string }> = [
   { id: 'weak', label: 'Debole', title: 'Tuo tratto naturale: leggero riordino e curva fluida' },
-  { id: 'medium', label: 'Medio', title: 'Calligrafia fluida: leviga e rifinisce il tuo tratto' },
-  { id: 'strong', label: 'Forte', title: 'Appunti ordinati: trasforma il testo riconosciuto in bella scrittura leggibile' },
+  { id: 'strong', label: 'Forte', title: 'Appunti ordinati: riconoscimento Google Digital Ink in bella scrittura leggibile' },
 ];
 
 const TOOL_LABELS: Record<CanvasTool, string> = {
@@ -164,7 +198,6 @@ const TOOL_LABELS: Record<CanvasTool, string> = {
 
 const STRENGTH_LABELS: Record<BeautifyStrength, string> = {
   weak: 'Debole',
-  medium: 'Medio',
   strong: 'Forte',
 };
 
@@ -398,6 +431,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   setShowOriginalInk,
   background,
   setBackground,
+  backgroundImage,
+  setBackgroundImage,
   mode,
   setMode,
   strength,
@@ -426,10 +461,84 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const [tool, setTool] = useState<CanvasTool>('pen');
+  const [selectMode, setSelectMode] = useState<SelectMode>('rect');
+  const [eraserMode, setEraserMode] = useState<EraserMode>(() => {
+    try {
+      const saved = window.localStorage.getItem('caligraph.eraserMode');
+      if (saved === 'stroke' || saved === 'precision') return saved;
+    } catch {
+      // Ignore storage failures
+    }
+    return 'stroke';
+  });
+  const [eraserRadius, setEraserRadius] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('caligraph.eraserRadius'));
+      if ([8, 16, 26, 40].includes(saved)) return saved;
+    } catch {
+      // Ignore storage failures
+    }
+    return 16;
+  });
+  const [recognitionLang, setRecognitionLang] = useState<RecognitionLang>(() => {
+    try {
+      const saved = window.localStorage.getItem('caligraph.recognitionLang');
+      if (saved === 'it' || saved === 'en') return saved;
+    } catch {
+      // Ignore storage failures
+    }
+    return 'it';
+  });
+  const [personalLexicon, setPersonalLexicon] = useState<Set<string>>(() =>
+    loadPersonalLexicon(),
+  );
   const [inkColor, setInkColor] = useState<string>(
     background === 'dark' ? '#f4f4f5' : '#18181b',
   );
-  const [highlighterColor, setHighlighterColor] = useState<string>('#facc15');
+  const [highlighterColor, setHighlighterColor] = useState<string>('#fde047');
+  const [highlighterWidth, setHighlighterWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('caligraph.highlighterWidth'));
+      if ([14, 22, 30, 40].includes(saved)) return saved;
+    } catch {
+      // Ignore storage failures
+    }
+    return 22;
+  });
+  const [highlighterOpacity, setHighlighterOpacity] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('caligraph.highlighterOpacity'));
+      if (Number.isFinite(saved) && saved >= 0.18 && saved <= 0.65) return saved;
+    } catch {
+      // Ignore storage failures
+    }
+    return 0.4;
+  });
+  const [penLineStyle, setPenLineStyle] = useState<StrokeLineStyle>(() => {
+    try {
+      const saved = window.localStorage.getItem('caligraph.penLineStyle');
+      if (saved === 'solid' || saved === 'dashed' || saved === 'dotted') return saved;
+    } catch {
+      // Ignore storage failures
+    }
+    return 'solid';
+  });
+  const [recentColors, setRecentColors] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('caligraph.recentColors');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((c): c is string => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c)).slice(0, 6);
+        }
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    return [];
+  });
+  const [colorPickerOpen, setColorPickerOpen] = useState<boolean>(false);
+  const colorPickerRef = useRef<HTMLDivElement | null>(null);
   const [baseWidth, setBaseWidth] = useState<number>(3.2);
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -646,6 +755,70 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     };
   }, [settingsOpen]);
 
+  useEffect(() => {
+    if (!colorPickerOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (colorPickerRef.current && !colorPickerRef.current.contains(e.target as Node)) {
+        setColorPickerOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setColorPickerOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [colorPickerOpen]);
+
+  const handleHighlighterWidthChange = useCallback((w: number) => {
+    setHighlighterWidth(w);
+    try {
+      window.localStorage.setItem('caligraph.highlighterWidth', String(w));
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const handleEraserModeChange = useCallback((nextMode: EraserMode) => {
+    setEraserMode(nextMode);
+    try {
+      window.localStorage.setItem('caligraph.eraserMode', nextMode);
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const handleEraserRadiusChange = useCallback((radius: number) => {
+    setEraserRadius(radius);
+    try {
+      window.localStorage.setItem('caligraph.eraserRadius', String(radius));
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const handleHighlighterOpacityChange = useCallback((op: number) => {
+    const clamped = Math.max(0.18, Math.min(0.65, op));
+    setHighlighterOpacity(clamped);
+    try {
+      window.localStorage.setItem('caligraph.highlighterOpacity', String(clamped));
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const handlePenLineStyleChange = useCallback((style: StrokeLineStyle) => {
+    setPenLineStyle(style);
+    try {
+      window.localStorage.setItem('caligraph.penLineStyle', style);
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
   // Refs for zero-allocation 144Hz pointer & animation loop
   const strokesRef = useRef<CanvasStroke[]>(strokes);
   strokesRef.current = strokes;
@@ -677,6 +850,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   inkRef.current = inkColor;
   const highlighterRef = useRef(highlighterColor);
   highlighterRef.current = highlighterColor;
+  const highlighterWidthRef = useRef(highlighterWidth);
+  highlighterWidthRef.current = highlighterWidth;
+  const highlighterOpacityRef = useRef(highlighterOpacity);
+  highlighterOpacityRef.current = highlighterOpacity;
+  const penLineStyleRef = useRef<StrokeLineStyle>(penLineStyle);
+  penLineStyleRef.current = penLineStyle;
+  const hlSnappedRef = useRef<boolean>(false);
   const widthRef = useRef(baseWidth);
   widthRef.current = baseWidth;
   const settleDelayRef = useRef(settleDelayMs);
@@ -720,6 +900,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         return [...prev, built];
       });
       dirtyRef.current = true;
+      scheduleRenderRef.current();
     },
     [setSmartNotes],
   );
@@ -729,6 +910,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const isDrawingRef = useRef<boolean>(false);
   const isErasingRef = useRef<boolean>(false);
   const erasedIdsRef = useRef<Set<number>>(new Set());
+  const precisionOriginalRemovedRef = useRef<Set<number>>(new Set());
+  const precisionAddedIdsRef = useRef<Set<number>>(new Set());
+  const lastEraserPosRef = useRef<Point2D | null>(null);
+  const eraserModeRef = useRef<EraserMode>(eraserMode);
+  eraserModeRef.current = eraserMode;
+  const eraserRadiusRef = useRef<number>(eraserRadius);
+  eraserRadiusRef.current = eraserRadius;
   const shapeDragRef = useRef<{
     x0: number;
     y0: number;
@@ -738,7 +926,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   } | null>(null);
   const selectedIdsRef = useRef<number[]>(selectedIds);
   selectedIdsRef.current = selectedIds;
-  const selectMarqueeRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const selectModeRef = useRef<SelectMode>(selectMode);
+  selectModeRef.current = selectMode;
+  const recognitionLangRef = useRef<RecognitionLang>(recognitionLang);
+  recognitionLangRef.current = recognitionLang;
+  const personalLexiconRef = useRef<Set<string>>(personalLexicon);
+  personalLexiconRef.current = personalLexicon;
+  const bgImageElRef = useRef<HTMLImageElement | null>(null);
+  const editingNoteCancelledRef = useRef<boolean>(false);
+  const selectMarqueeRef = useRef<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+    lasso?: Point2D[];
+  } | null>(null);
   const moveSelectionRef = useRef<{
     lastX: number;
     lastY: number;
@@ -757,6 +959,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const nextClusterIdRef = useRef<number>(10);
   const pendingClustersRef = useRef<Map<number, PendingStrokeEntry>>(new Map());
   const clusterAiResultsRef = useRef<Map<number, AiContextResult>>(new Map());
+  const clusterAlternativesRef = useRef<Map<number, string[]>>(new Map());
   const sessionEpochRef = useRef<number>(0);
   const activeAbortControllersRef = useRef<Set<AbortController>>(new Set());
   const inFlightClusterIdsRef = useRef<Set<number>>(new Set());
@@ -767,7 +970,82 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const activePointerIdRef = useRef<number | null>(null);
   const lastPenActivityMsRef = useRef<number>(0);
   const highlightsRef = useRef<SettleHighlight[]>([]);
+  const staticCacheCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const staticCacheDirtyRef = useRef<boolean>(true);
   const dirtyRef = useRef<boolean>(true);
+  const scheduleRenderRef = useRef<() => void>(() => {});
+  const markDirty = useCallback(() => {
+    staticCacheDirtyRef.current = true;
+    dirtyRef.current = true;
+    scheduleRenderRef.current();
+  }, []);
+  const markOverlayDirty = useCallback(() => {
+    dirtyRef.current = true;
+    scheduleRenderRef.current();
+  }, []);
+
+  const handleRecognitionLangChange = useCallback((lang: RecognitionLang) => {
+    setRecognitionLang(lang);
+    try {
+      window.localStorage.setItem('caligraph.recognitionLang', lang);
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const handleClearPersonalLexicon = useCallback(() => {
+    setPersonalLexicon(new Set());
+    clearPersonalLexiconStorage();
+  }, []);
+
+  const handleAttachBackgroundImage = useCallback(
+    (file: File) => {
+      if (!setBackgroundImage) return;
+      const objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1400;
+          const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+          const w = Math.max(1, Math.round(img.naturalWidth * scale));
+          const h = Math.max(1, Math.round(img.naturalHeight * scale));
+          const off = document.createElement('canvas');
+          off.width = w;
+          off.height = h;
+          const ctx = off.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, w, h);
+            const dataUrl = off.toDataURL('image/jpeg', 0.78);
+            setBackgroundImage(dataUrl);
+          }
+        } finally {
+          URL.revokeObjectURL(objUrl);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+      };
+      img.src = objUrl;
+    },
+    [setBackgroundImage],
+  );
+
+  useEffect(() => {
+    if (!backgroundImage) {
+      bgImageElRef.current = null;
+      markDirty();
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      bgImageElRef.current = img;
+      markDirty();
+    };
+    img.src = backgroundImage;
+    return () => {
+      img.onload = null;
+    };
+  }, [backgroundImage, markDirty]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -790,6 +1068,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     latestAiRequestClusterIdRef.current = null;
     pendingClustersRef.current.clear();
     clusterAiResultsRef.current.clear();
+    clusterAlternativesRef.current.clear();
     setContextStatus(null);
     setEditableCluster(null);
     setEditingWord(false);
@@ -826,7 +1105,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       refXHeight?: number,
     ) => {
       if (input.length === 0 || inFlightClusterIdsRef.current.has(clusterId)) return;
-      const inputIds = new Set(input.map((s) => s.id));
       const requestEpoch = sessionEpochRef.current;
       inFlightClusterIdsRef.current.add(clusterId);
       latestAiRequestClusterIdRef.current = clusterId;
@@ -840,84 +1118,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         clusterAiResultsRef.current.set(clusterId, remappedResult);
         onUpdateClusterPayload(clusterId, remappedResult);
 
-        const activeRawGroup = strokesRef.current
-          .filter(
-            (s) =>
-              !s.deleted &&
-              !s.autoSpawned &&
-              s.clusterId === clusterId &&
-              s.mode === 'calligraphy' &&
-              s.tool !== 'highlighter' &&
-              inputIds.has(s.id),
-          )
-          .map((s) => ({ id: s.id, points: s.rawPoints }));
-
-        if (activeRawGroup.length > 0) {
-          const synthOut = synthesizeClusterWordsFromAi(
-            activeRawGroup,
-            strengthRef.current,
-            remappedResult,
-            refXHeight,
-          );
-          const refinedById = new Map(synthOut.updates.map((u) => [u.id, u.points]));
-          const hintById = new Map(
-            synthOut.updates
-              .filter((u): u is typeof u & { hint: StrokeSemanticHint } => Boolean(u.hint))
-              .map((u) => [u.id, u.hint]),
-          );
-          const strokeById = new Map(strokesRef.current.map((s) => [s.id, s]));
-          const createdSpawnedStrokes: CanvasStroke[] = synthOut.spawnedStrokes.map((sp) => {
-            const tpl = strokeById.get(sp.templateStrokeId);
-            const newId = nextStrokeIdRef.current++;
-            return {
-              id: newId,
-              mode: 'calligraphy',
-              tool: 'pen',
-              color: tpl?.color ?? inkRef.current,
-              baseWidth: tpl?.baseWidth ?? widthRef.current,
-              rawPoints: [],
-              displayPoints: sp.points,
-              isBeautified: true,
-              deleted: false,
-              usedSyntheticPressure: tpl?.usedSyntheticPressure ?? true,
-              clusterId,
-              autoSpawned: true,
-              semanticHint: sp.hint ? { ...sp.hint, id: newId } : undefined,
-            };
-          });
-
-          historyRef.current.updateBeautifyClusterPoints(
-            clusterId,
-            refinedById,
-            createdSpawnedStrokes,
-          );
-
-          setStrokes((prev) => {
-            const mapped = prev
-              .filter((s) => !(s.autoSpawned && s.clusterId === clusterId))
-              .map((s) => {
-                const nextPts = refinedById.get(s.id);
-                if (
-                  nextPts === undefined ||
-                  s.deleted ||
-                  s.clusterId !== clusterId ||
-                  s.mode !== 'calligraphy' ||
-                  s.tool === 'highlighter'
-                ) {
-                  return s;
-                }
-                return {
-                  ...s,
-                  displayPoints: nextPts,
-                  isBeautified: true,
-                  semanticHint: hintById.get(s.id) ?? s.semanticHint,
-                };
-              });
-            return createdSpawnedStrokes.length > 0
-              ? [...mapped, ...createdSpawnedStrokes]
-              : mapped;
-          });
-          dirtyRef.current = true;
+        const hasAutoSpawned = strokesRef.current.some(
+          (s) => s.autoSpawned && s.clusterId === clusterId,
+        );
+        if (hasAutoSpawned) {
+          setStrokes((prev) => prev.filter((s) => !(s.autoSpawned && s.clusterId === clusterId)));
+          markDirty();
         }
 
         if (latestAiRequestClusterIdRef.current === clusterId) {
@@ -971,8 +1177,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       };
 
       const runPipeline = async () => {
-        // 1) Primary fast engine: Google Input Tools online digital-ink recognizer on real (x, y, t) strokes
-        const inkPayload = buildGoogleInkPayload(input, 'it');
+        // 1) Primary fast engine: free Google Digital Ink on real (x, y, t) strokes
+        //    enhanced with same-line pre_context and local IT/EN lexicon reranking
+        const clusterBounds = boundingBox(input.flatMap((s) => s.points));
+        const preContext = Number.isFinite(clusterBounds[0])
+          ? findPreviousLineContext(smartNotesRef.current, clusterId, clusterBounds)
+          : '';
+        const inkPayload = buildGoogleInkPayload(
+          input,
+          recognitionLangRef.current,
+          preContext || undefined,
+        );
         if (inkPayload) {
           try {
             const inkRes = await fetch('/api/ink-recognize', {
@@ -987,16 +1202,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 candidates?: string[];
                 elapsed_ms?: number;
               };
-              const picked = pickBestInkCandidate(
+              const isKnownWithPersonal = (w: string) =>
+                isKnownLexiconWord(w) || isInPersonalLexicon(personalLexiconRef.current, w);
+              const ranked = rankInkCandidates(
                 Array.isArray(inkJson.candidates) && inkJson.candidates.length > 0
                   ? inkJson.candidates
                   : inkJson.text
                     ? [inkJson.text]
                     : [],
                 input,
+                isKnownWithPersonal,
               );
-              if (picked) {
-                if (picked.isDiagram) {
+              if (ranked) {
+                if (ranked.isDiagram) {
+                  clusterAlternativesRef.current.delete(clusterId);
                   applyResolvedAiResult({
                     cluster_id: clusterId,
                     recognized_text: '',
@@ -1007,16 +1226,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   });
                   return;
                 }
-                if (picked.text) {
+                if (ranked.text) {
+                  if (ranked.alternatives.length > 0) {
+                    clusterAlternativesRef.current.set(clusterId, ranked.alternatives);
+                  } else {
+                    clusterAlternativesRef.current.delete(clusterId);
+                  }
                   applyResolvedAiResult(
                     {
                       cluster_id: clusterId,
-                      recognized_text: picked.text,
-                      context_type: picked.isMath ? 'math' : 'word',
+                      recognized_text: ranked.text,
+                      context_type: ranked.isMath ? 'math' : 'word',
                       notes: `Riconoscimento tratti digitali (${Math.round(inkJson.elapsed_ms ?? 0)} ms)`,
                       words: [
                         {
-                          text: picked.text,
+                          text: ranked.text,
                           stroke_ids: input.map((s) => s.id),
                           is_diagram: false,
                         },
@@ -1108,7 +1332,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           inFlightClusterIdsRef.current.delete(clusterId);
         });
     },
-    [historyRef, onUpdateClusterPayload, setStrokes, upsertSmartNote],
+    [markDirty, onUpdateClusterPayload, setStrokes, upsertSmartNote],
   );
 
   const handleStrengthChange = useCallback(
@@ -1148,82 +1372,43 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       if (groups.size === 0) return;
 
       const updatedPts = new Map<number, StrokePoint[]>();
-      const updatedHints = new Map<number, StrokeSemanticHint>();
-      const strokeById = new Map(strokesRef.current.map((s) => [s.id, s]));
       const processedCids = new Set<number>();
-      const allCreatedSpawned: CanvasStroke[] = [];
 
       for (const [cid, group] of groups.entries()) {
         processedCids.add(cid);
         const clusterRefXHeight = computePageRefXHeight(new Set(group.strokes.map((s) => s.id)));
         const cachedAi = clusterAiResultsRef.current.get(cid);
         const cidPtsMap = new Map<number, StrokePoint[]>();
-        const cidSpawned: CanvasStroke[] = [];
 
-        if (cachedAi) {
-          if (
-            nextStrength === 'strong' &&
-            cachedAi.recognized_text &&
-            cachedAi.context_type !== 'diagram'
-          ) {
-            upsertSmartNote(
-              cid,
-              cachedAi.recognized_text,
-              group.strokes,
-              clusterRefXHeight,
-              cachedAi.context_type === 'math',
-              group.template?.color,
-            );
-          }
-          const synthOut = synthesizeClusterWordsFromAi(
-            group.strokes,
-            nextStrength,
-            cachedAi,
-            clusterRefXHeight,
-          );
-          for (const u of synthOut.updates) {
-            updatedPts.set(u.id, u.points);
-            cidPtsMap.set(u.id, u.points);
-            if (u.hint) updatedHints.set(u.id, u.hint);
-          }
-          for (const sp of synthOut.spawnedStrokes) {
-            const tpl = strokeById.get(sp.templateStrokeId) ?? group.template;
-            const newId = nextStrokeIdRef.current++;
-            const spawned: CanvasStroke = {
-              id: newId,
-              mode: 'calligraphy',
-              tool: 'pen',
-              color: tpl?.color ?? inkRef.current,
-              baseWidth: tpl?.baseWidth ?? widthRef.current,
-              rawPoints: [],
-              displayPoints: sp.points,
-              isBeautified: true,
-              deleted: false,
-              usedSyntheticPressure: tpl?.usedSyntheticPressure ?? true,
-              clusterId: cid,
-              autoSpawned: true,
-              semanticHint: sp.hint ? { ...sp.hint, id: newId } : undefined,
-            };
-            cidSpawned.push(spawned);
-            allCreatedSpawned.push(spawned);
-          }
-        } else {
-          for (const item of beautifyCluster(
-            group.strokes,
-            nextStrength,
-            group.hints,
-            clusterRefXHeight,
-          )) {
-            updatedPts.set(item.id, item.points);
-            cidPtsMap.set(item.id, item.points);
-          }
-          // When switching to Forte with Context AI enabled, request clean AI recognition
-          // for any uncached handwritten cluster instead of leaving it stuck or using rough guesses.
-          if (nextStrength === 'strong' && contextAiRef.current && cid > 0) {
+        // Always keep underlying ink cleanly smoothed without spawning zombie vector strokes
+        for (const item of beautifyCluster(
+          group.strokes,
+          'weak',
+          group.hints,
+          clusterRefXHeight,
+        )) {
+          updatedPts.set(item.id, item.points);
+          cidPtsMap.set(item.id, item.points);
+        }
+
+        if (nextStrength === 'strong') {
+          if (cachedAi) {
+            if (cachedAi.recognized_text && cachedAi.context_type !== 'diagram') {
+              upsertSmartNote(
+                cid,
+                cachedAi.recognized_text,
+                group.strokes,
+                clusterRefXHeight,
+                cachedAi.context_type === 'math',
+                group.template?.color,
+              );
+            }
+          } else if (contextAiRef.current && cid > 0) {
+            // Request Google Digital Ink recognition for any uncached cluster when switching to Forte
             requestClusterAiCorrection(cid, group.strokes, nextStrength, clusterRefXHeight);
           }
         }
-        historyRef.current.updateBeautifyClusterPoints(cid, cidPtsMap, cidSpawned);
+        historyRef.current.updateBeautifyClusterPoints(cid, cidPtsMap, []);
       }
 
       const removedSpawnedIds = new Set(
@@ -1238,23 +1423,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         setSelectedIds((prev) => prev.filter((id) => !removedSpawnedIds.has(id)));
       }
 
-      setStrokes((prev) => {
-        const mapped = prev
+      setStrokes((prev) =>
+        prev
           .filter((s) => !(s.autoSpawned && processedCids.has(s.clusterId ?? -1)))
           .map((s) => {
             const pts = updatedPts.get(s.id);
-            if (!pts) return s;
-            return {
-              ...s,
-              displayPoints: pts,
-              semanticHint: updatedHints.get(s.id) ?? s.semanticHint,
-            };
-          });
-        return allCreatedSpawned.length > 0 ? [...mapped, ...allCreatedSpawned] : mapped;
-      });
-      dirtyRef.current = true;
+            return pts ? { ...s, displayPoints: pts } : s;
+          }),
+      );
+      markDirty();
     },
-    [computePageRefXHeight, historyRef, requestClusterAiCorrection, setStrength, setStrokes, upsertSmartNote],
+    [computePageRefXHeight, historyRef, markDirty, requestClusterAiCorrection, setStrength, setStrokes, upsertSmartNote],
   );
 
   useEffect(() => {
@@ -1266,7 +1445,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (maxClusterId >= nextClusterIdRef.current) {
       nextClusterIdRef.current = maxClusterId + 1;
     }
-    dirtyRef.current = true;
+    markDirty();
   }, [strokes]);
 
   const prevIsDarkRef = useRef<boolean>(background === 'dark');
@@ -1290,7 +1469,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       setEditingNoteId(null);
       setNewTextPos(null);
       setHistoryTick((t) => t + 1);
-      dirtyRef.current = true;
+      markDirty();
     }
   }, [abortInFlightAiAndResetQueue, docGeneration]);
 
@@ -1303,7 +1482,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   }, [newTextPos]);
 
   useEffect(() => {
-    dirtyRef.current = true;
+    markDirty();
   }, [background, hidden, zoom, pan, selectedIds, selectedNoteId, noteStyle, showOriginalInk, smartNotes, strength]);
 
   // Preload Smart Note fonts and repaint canvas whenever fonts finish loading
@@ -1311,7 +1490,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (typeof document === 'undefined' || !('fonts' in document)) return;
     let active = true;
     const triggerRedraw = () => {
-      if (active) dirtyRef.current = true;
+      if (active) markDirty();
     };
     for (const opt of NOTE_FONT_OPTIONS) {
       void document.fonts.load(resolveNoteFontCss(opt.id, 36)).then(triggerRedraw, () => {});
@@ -1329,7 +1508,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     let active = true;
     void document.fonts.load(resolveNoteFontCss(noteStyle, 36)).then(
       () => {
-        if (active) dirtyRef.current = true;
+        if (active) markDirty();
       },
       () => {},
     );
@@ -1378,7 +1557,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             return n;
           }),
         );
-        dirtyRef.current = true;
+        markDirty();
       }
     },
     [background, inkColor, setBackground, setSmartNotes, setStrokes],
@@ -1399,6 +1578,32 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       setStrokes((prev) =>
         prev.map((s) => (idSet.has(s.id) ? { ...s, deleted: false } : s)),
       );
+      if (action.removedSmartNotes && action.removedSmartNotes.length > 0) {
+        const restored = action.removedSmartNotes;
+        setSmartNotes((prev) => {
+          const existing = new Set(prev.map((n) => n.id));
+          return [...prev, ...restored.filter((n) => !existing.has(n.id))];
+        });
+      }
+      markDirty();
+    } else if (action.type === 'erase_segments') {
+      const remSet = new Set(action.removedIds);
+      const addSet = new Set(action.addedIds);
+      setStrokes((prev) =>
+        prev.map((s) => {
+          if (remSet.has(s.id)) return { ...s, deleted: false };
+          if (addSet.has(s.id)) return { ...s, deleted: true };
+          return s;
+        }),
+      );
+      if (action.removedSmartNotes && action.removedSmartNotes.length > 0) {
+        const restored = action.removedSmartNotes;
+        setSmartNotes((prev) => {
+          const existing = new Set(prev.map((n) => n.id));
+          return [...prev, ...restored.filter((n) => !existing.has(n.id))];
+        });
+      }
+      markDirty();
     } else if (action.type === 'delete_smart_note') {
       setSmartNotes((prev) =>
         prev.some((n) => n.id === action.note.id) ? prev : [...prev, action.note],
@@ -1409,11 +1614,35 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           prev.map((s) => (srcSet.has(s.id) ? { ...s, deleted: false } : s)),
         );
       }
-      dirtyRef.current = true;
+      markDirty();
     } else if (action.type === 'add_smart_note') {
       setSmartNotes((prev) => prev.filter((n) => n.id !== action.note.id));
       setSelectedNoteId((cur) => (cur === action.note.id ? null : cur));
-      dirtyRef.current = true;
+      markDirty();
+    } else if (action.type === 'edit_smart_note') {
+      setSmartNotes((prev) =>
+        prev.map((n) =>
+          n.id === action.id
+            ? { ...n, text: action.prevText, isMath: action.prevIsMath }
+            : n,
+        ),
+      );
+      markDirty();
+    } else if (action.type === 'style_strokes') {
+      const changeMap = new Map(action.changes.map((c) => [c.id, c]));
+      setStrokes((prev) =>
+        prev.map((s) => {
+          const ch = changeMap.get(s.id);
+          return ch ? { ...s, color: ch.prevColor, baseWidth: ch.prevWidth } : s;
+        }),
+      );
+      if (action.noteColorChange) {
+        const nc = action.noteColorChange;
+        setSmartNotes((prev) =>
+          prev.map((n) => (n.id === nc.id ? { ...n, color: nc.prevColor } : n)),
+        );
+      }
+      markDirty();
     } else if (action.type === 'move_strokes') {
       const idSet = new Set(action.ids);
       setStrokes((prev) =>
@@ -1438,6 +1667,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     } else if (action.type === 'beautify_cluster') {
       const map = new Map(action.changes.map((c) => [c.id, c.rawPoints]));
       const spawnedSet = new Set((action.spawnedStrokes ?? []).map((sp) => sp.id));
+      const clusterNote = smartNotesRef.current.find(
+        (n) => n.clusterId === action.clusterId && n.sourceStrokeIds.length > 0,
+      );
+      if (clusterNote) {
+        action.removedSmartNote = clusterNote;
+        setSmartNotes((prev) => prev.filter((n) => n.id !== clusterNote.id));
+        setSelectedNoteId((cur) => (cur === clusterNote.id ? null : cur));
+      }
       setStrokes((prev) =>
         prev.map((s) => {
           if (spawnedSet.has(s.id)) return { ...s, deleted: true };
@@ -1445,9 +1682,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           return raw ? { ...s, displayPoints: raw, isBeautified: false } : s;
         }),
       );
+      markDirty();
     }
     setHistoryTick((t) => t + 1);
-  }, [historyRef, setStrokes]);
+  }, [historyRef, setSmartNotes, setStrokes]);
 
   const handleRedo = useCallback(() => {
     const action = historyRef.current.popRedo();
@@ -1465,6 +1703,31 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       setStrokes((prev) =>
         prev.map((s) => (idSet.has(s.id) ? { ...s, deleted: true } : s)),
       );
+      if (action.removedSmartNotes && action.removedSmartNotes.length > 0) {
+        const remSet = new Set(action.removedSmartNotes.map((n) => n.id));
+        setSmartNotes((prev) => prev.filter((n) => !remSet.has(n.id)));
+        setSelectedNoteId((cur) => (cur !== null && remSet.has(cur) ? null : cur));
+      }
+      markDirty();
+    } else if (action.type === 'erase_segments') {
+      const remSet = new Set(action.removedIds);
+      const addSet = new Set(action.addedIds);
+      for (const id of action.removedIds) {
+        pendingClustersRef.current.delete(id);
+      }
+      setStrokes((prev) =>
+        prev.map((s) => {
+          if (remSet.has(s.id)) return { ...s, deleted: true };
+          if (addSet.has(s.id)) return { ...s, deleted: false };
+          return s;
+        }),
+      );
+      if (action.removedSmartNotes && action.removedSmartNotes.length > 0) {
+        const remNoteSet = new Set(action.removedSmartNotes.map((n) => n.id));
+        setSmartNotes((prev) => prev.filter((n) => !remNoteSet.has(n.id)));
+        setSelectedNoteId((cur) => (cur !== null && remNoteSet.has(cur) ? null : cur));
+      }
+      markDirty();
     } else if (action.type === 'delete_smart_note') {
       setSmartNotes((prev) => prev.filter((n) => n.id !== action.note.id));
       if (action.sourceIds.length > 0) {
@@ -1474,12 +1737,36 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         );
       }
       setSelectedNoteId((cur) => (cur === action.note.id ? null : cur));
-      dirtyRef.current = true;
+      markDirty();
     } else if (action.type === 'add_smart_note') {
       setSmartNotes((prev) =>
         prev.some((n) => n.id === action.note.id) ? prev : [...prev, action.note],
       );
-      dirtyRef.current = true;
+      markDirty();
+    } else if (action.type === 'edit_smart_note') {
+      setSmartNotes((prev) =>
+        prev.map((n) =>
+          n.id === action.id
+            ? { ...n, text: action.nextText, isMath: action.nextIsMath }
+            : n,
+        ),
+      );
+      markDirty();
+    } else if (action.type === 'style_strokes') {
+      const changeMap = new Map(action.changes.map((c) => [c.id, c]));
+      setStrokes((prev) =>
+        prev.map((s) => {
+          const ch = changeMap.get(s.id);
+          return ch ? { ...s, color: ch.nextColor, baseWidth: ch.nextWidth } : s;
+        }),
+      );
+      if (action.noteColorChange) {
+        const nc = action.noteColorChange;
+        setSmartNotes((prev) =>
+          prev.map((n) => (n.id === nc.id ? { ...n, color: nc.nextColor } : n)),
+        );
+      }
+      markDirty();
     } else if (action.type === 'move_strokes') {
       const idSet = new Set(action.ids);
       setStrokes((prev) =>
@@ -1517,9 +1804,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           .map((sp) => ({ ...sp, deleted: false }));
         return missing.length > 0 ? [...mapped, ...missing] : mapped;
       });
+      if (action.removedSmartNote) {
+        const restored = action.removedSmartNote;
+        action.removedSmartNote = undefined;
+        setSmartNotes((prev) =>
+          prev.some((n) => n.id === restored.id) ? prev : [...prev, restored],
+        );
+      }
+      markDirty();
     }
     setHistoryTick((t) => t + 1);
-  }, [historyRef, setStrokes]);
+  }, [historyRef, setSmartNotes, setStrokes]);
 
   const handleDeleteSelection = useCallback(() => {
     const ids = selectedIdsRef.current;
@@ -1529,12 +1824,24 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     for (const id of expandedIds) {
       pendingClustersRef.current.delete(id);
     }
+    const orphanedNotes = smartNotesRef.current.filter(
+      (n) => n.sourceStrokeIds.length > 0 && n.sourceStrokeIds.every((sid) => idSet.has(sid)),
+    );
+    if (orphanedNotes.length > 0) {
+      const remIds = new Set(orphanedNotes.map((n) => n.id));
+      setSmartNotes((prev) => prev.filter((n) => !remIds.has(n.id)));
+      setSelectedNoteId((cur) => (cur !== null && remIds.has(cur) ? null : cur));
+    }
     setStrokes((prev) => prev.map((s) => (idSet.has(s.id) ? { ...s, deleted: true } : s)));
-    historyRef.current.push({ type: 'delete_strokes', ids: expandedIds });
+    historyRef.current.push({
+      type: 'delete_strokes',
+      ids: expandedIds,
+      ...(orphanedNotes.length > 0 ? { removedSmartNotes: orphanedNotes } : {}),
+    });
     setSelectedIds([]);
     setHistoryTick((t) => t + 1);
-    dirtyRef.current = true;
-  }, [historyRef, setStrokes]);
+    markDirty();
+  }, [historyRef, markDirty, setSmartNotes, setStrokes]);
 
   const handleBeautifySelection = useCallback(() => {
     const ids = new Set(selectedIdsRef.current);
@@ -1555,7 +1862,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       .map((s) => s.semanticHint)
       .filter((h): h is StrokeSemanticHint => Boolean(h));
     const refXHeight = computePageRefXHeight(ids);
-    const beautified = beautifyCluster(input, strengthRef.current, hints, refXHeight);
+    const beautified = beautifyCluster(input, 'weak', hints, refXHeight);
     const byId = new Map(beautified.map((b) => [b.id, b.points]));
 
     const changes = targetStrokes
@@ -1586,9 +1893,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       );
       historyRef.current.push({ type: 'beautify_cluster', clusterId, changes });
       setHistoryTick((t) => t + 1);
-      dirtyRef.current = true;
+      markDirty();
+      if (strengthRef.current === 'strong' && contextAiRef.current) {
+        requestClusterAiCorrection(clusterId, input, 'strong', refXHeight);
+      }
     }
-  }, [computePageRefXHeight, historyRef, setStrokes]);
+  }, [computePageRefXHeight, historyRef, markDirty, requestClusterAiCorrection, setStrokes]);
 
   const deleteSmartNote = useCallback(
     (note: SmartNote) => {
@@ -1601,7 +1911,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       historyRef.current.push({ type: 'delete_smart_note', note, sourceIds });
       setSelectedNoteId((cur) => (cur === note.id ? null : cur));
       setHistoryTick((t) => t + 1);
-      dirtyRef.current = true;
+      markDirty();
     },
     [historyRef, setSmartNotes, setStrokes],
   );
@@ -1616,7 +1926,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     setSmartNotes([]);
     onClearNotice?.();
     setHistoryTick((t) => t + 1);
-    dirtyRef.current = true;
+    markDirty();
   }, [abortInFlightAiAndResetQueue, historyRef, onClearNotice, setSmartNotes, setStrokes]);
 
   // Keyboard shortcuts
@@ -1653,8 +1963,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         else if (k === 'p') setTool('pen');
         else if (k === 'h') setTool('highlighter');
         else if (k === 't') setTool('text');
-        else if (k === 'e') setTool('eraser');
-        else if (k === 'v') setTool('select');
+        else if (k === 'e') {
+          if (e.shiftKey) {
+            handleEraserModeChange(eraserModeRef.current === 'stroke' ? 'precision' : 'stroke');
+          }
+          setTool('eraser');
+        }
+        else if (k === 'v') {
+          if (e.shiftKey) {
+            setSelectMode('lasso');
+          } else {
+            setSelectMode('rect');
+          }
+          setTool('select');
+        }
         else if (k === 'l') setTool('line');
         else if (k === 'a') setTool('arrow');
         else if (k === 'r') setTool('rect');
@@ -1813,10 +2135,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           });
           setHistoryTick((t) => t + 1);
         }
-        dirtyRef.current = true;
+        markDirty();
 
-        // Phase 2: Holistic Word-First Gemini Vision recognition + whole-word calligraphic synthesis
-        if (useContextAi && changes.length > 0) {
+        // Phase 2: Recognize via Google Digital Ink (with Gemini Vision fallback) only in Forte mode
+        if (useContextAi && activeStrength === 'strong' && changes.length > 0) {
           requestClusterAiCorrection(clusterId, input, activeStrength, refXHeight);
         }
       }
@@ -1856,7 +2178,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const dpr = window.devicePixelRatio || 1;
       canvas.width = Math.max(1, Math.floor(rect.width * dpr));
       canvas.height = Math.max(1, Math.floor(rect.height * dpr));
-      dirtyRef.current = true;
+      markDirty();
     };
 
     const observer = new ResizeObserver(resize);
@@ -1865,11 +2187,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
     let rafId = 0;
 
+    const scheduleRender = () => {
+      if (rafId !== 0 || hiddenRef.current) return;
+      rafId = window.requestAnimationFrame(render);
+    };
+    scheduleRenderRef.current = scheduleRender;
+
     const render = () => {
-      if (hiddenRef.current) {
-        rafId = window.requestAnimationFrame(render);
-        return;
-      }
+      rafId = 0;
+      if (hiddenRef.current) return;
       const now = performance.now();
       const hasHighlights =
         highlightsRef.current.length > 0 &&
@@ -1895,152 +2221,194 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           const p = panRef.current;
           const bg = bgRef.current;
 
+          // Offscreen static-layer cache: redraw background + committed strokes + notes only when mutated
+          let cacheCanvas = staticCacheCanvasRef.current;
+          if (!cacheCanvas) {
+            cacheCanvas = document.createElement('canvas');
+            staticCacheCanvasRef.current = cacheCanvas;
+            staticCacheDirtyRef.current = true;
+          }
+          if (cacheCanvas.width !== canvas.width || cacheCanvas.height !== canvas.height) {
+            cacheCanvas.width = canvas.width;
+            cacheCanvas.height = canvas.height;
+            staticCacheDirtyRef.current = true;
+          }
+
+          const hlComposite: GlobalCompositeOperation = bg === 'dark' ? 'screen' : 'multiply';
+
+          if (staticCacheDirtyRef.current) {
+            staticCacheDirtyRef.current = false;
+            const cCtx = cacheCanvas.getContext('2d');
+            if (cCtx) {
+              cCtx.save();
+              cCtx.setTransform(1, 0, 0, 1, 0, 0);
+              cCtx.scale(dpr, dpr);
+
+              if (bg === 'dark') {
+                cCtx.fillStyle = '#0c0e13';
+              } else if (bg === 'paper' || bg === 'lined') {
+                cCtx.fillStyle = '#faf9f5';
+              } else {
+                cCtx.fillStyle = '#fcfbf7';
+              }
+              cCtx.fillRect(0, 0, cssW, cssH);
+
+              if (bg === 'dotted') {
+                const step = Math.max(28 * z, 10);
+                const ox = (((centerX + p.x) % step) + step) % step;
+                const oy = (((centerY + p.y) % step) + step) % step;
+                cCtx.fillStyle = 'rgba(100, 116, 139, 0.28)';
+                cCtx.beginPath();
+                for (let gx = ox; gx < cssW; gx += step) {
+                  for (let gy = oy; gy < cssH; gy += step) {
+                    cCtx.moveTo(gx + 1.15, gy);
+                    cCtx.arc(gx, gy, 1.15, 0, Math.PI * 2);
+                  }
+                }
+                cCtx.fill();
+              } else if (bg === 'lined') {
+                const step = Math.max(34 * z, 12);
+                const oy = (((centerY + p.y) % step) + step) % step;
+                cCtx.strokeStyle = 'rgba(59, 130, 246, 0.16)';
+                cCtx.lineWidth = 1;
+                cCtx.beginPath();
+                for (let gy = oy; gy < cssH; gy += step) {
+                  cCtx.moveTo(0, gy);
+                  cCtx.lineTo(cssW, gy);
+                }
+                cCtx.stroke();
+
+                const marginX = centerX - 280 * z + p.x;
+                if (marginX >= 0 && marginX <= cssW) {
+                  cCtx.strokeStyle = 'rgba(239, 68, 68, 0.22)';
+                  cCtx.beginPath();
+                  cCtx.moveTo(marginX, 0);
+                  cCtx.lineTo(marginX, cssH);
+                  cCtx.stroke();
+                }
+              } else if (bg === 'graph') {
+                const step = Math.max(28 * z, 10);
+                const ox = (((centerX + p.x) % step) + step) % step;
+                const oy = (((centerY + p.y) % step) + step) % step;
+                cCtx.strokeStyle = 'rgba(100, 116, 139, 0.17)';
+                cCtx.lineWidth = 1;
+                cCtx.beginPath();
+                for (let gx = ox; gx < cssW; gx += step) {
+                  cCtx.moveTo(gx, 0);
+                  cCtx.lineTo(gx, cssH);
+                }
+                for (let gy = oy; gy < cssH; gy += step) {
+                  cCtx.moveTo(0, gy);
+                  cCtx.lineTo(cssW, gy);
+                }
+                cCtx.stroke();
+              }
+
+              // Annotatable background image centered in world space
+              const bgImg = bgImageElRef.current;
+              if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
+                const fitScale = Math.min(920 / bgImg.naturalWidth, 680 / bgImg.naturalHeight, 1.5);
+                const drawW = bgImg.naturalWidth * fitScale * z;
+                const drawH = bgImg.naturalHeight * fitScale * z;
+                const drawX = centerX + p.x - drawW * 0.5;
+                const drawY = centerY + p.y - drawH * 0.5;
+                cCtx.save();
+                cCtx.globalAlpha = bg === 'dark' ? 0.9 : 0.96;
+                cCtx.drawImage(bgImg, drawX, drawY, drawW, drawH);
+                cCtx.restore();
+              }
+
+              // Highlighters beneath ink strokes (multiply on paper, screen on dark)
+              for (const s of strokesRef.current) {
+                if (s.deleted || s.tool !== 'highlighter') continue;
+                drawRibbonOnCanvas(
+                  cCtx,
+                  s.displayPoints,
+                  s.baseWidth >= 8 ? s.baseWidth : s.baseWidth * 4.5,
+                  s.color,
+                  z,
+                  p.x,
+                  p.y,
+                  centerX,
+                  centerY,
+                  s.opacity ?? 0.4,
+                  cssW,
+                  cssH,
+                  { isHighlighter: true, compositeOp: hlComposite },
+                );
+              }
+
+              const notesList = smartNotesRef.current;
+              const activeForteTypography = !showOriginalInkRef.current && strengthRef.current === 'strong';
+              let hiddenStrokeIds: Set<number> | null = null;
+              let hiddenClusterIds: Set<number> | null = null;
+              if (activeForteTypography && notesList.length > 0) {
+                for (const n of notesList) {
+                  if (n.sourceStrokeIds.length > 0) {
+                    if (hiddenClusterIds === null) hiddenClusterIds = new Set<number>();
+                    if (hiddenStrokeIds === null) hiddenStrokeIds = new Set<number>();
+                    hiddenClusterIds.add(n.clusterId);
+                    for (const id of n.sourceStrokeIds) hiddenStrokeIds.add(id);
+                  }
+                }
+              }
+
+              for (const s of strokesRef.current) {
+                if (s.deleted || s.tool === 'highlighter') continue;
+                if (
+                  hiddenStrokeIds !== null &&
+                  (hiddenStrokeIds.has(s.id) ||
+                    (s.autoSpawned &&
+                      s.clusterId !== undefined &&
+                      hiddenClusterIds !== null &&
+                      hiddenClusterIds.has(s.clusterId)))
+                ) {
+                  continue;
+                }
+                drawRibbonOnCanvas(
+                  cCtx,
+                  s.displayPoints,
+                  s.baseWidth,
+                  s.color,
+                  z,
+                  p.x,
+                  p.y,
+                  centerX,
+                  centerY,
+                  1,
+                  cssW,
+                  cssH,
+                  s.lineStyle && s.lineStyle !== 'solid' ? { lineStyle: s.lineStyle } : undefined,
+                );
+              }
+
+              for (const note of smartNotesRef.current) {
+                const isStandalone = note.sourceStrokeIds.length === 0;
+                if (!isStandalone && (showOriginalInkRef.current || strengthRef.current !== 'strong')) {
+                  continue;
+                }
+                drawSmartNoteOnCanvas(
+                  cCtx,
+                  note,
+                  noteStyleRef.current,
+                  z,
+                  p.x,
+                  p.y,
+                  centerX,
+                  centerY,
+                  bg === 'dark',
+                  selectedNoteIdRef.current === note.id,
+                );
+              }
+              cCtx.restore();
+            }
+          }
+
+          // Blit cached static layer onto visible canvas before drawing live overlays
           ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(cacheCanvas, 0, 0);
           ctx.scale(dpr, dpr);
-
-          if (bg === 'dark') {
-            ctx.fillStyle = '#0c0e13';
-          } else if (bg === 'paper' || bg === 'lined') {
-            ctx.fillStyle = '#faf9f5';
-          } else {
-            ctx.fillStyle = '#fcfbf7';
-          }
-          ctx.fillRect(0, 0, cssW, cssH);
-
-          if (bg === 'dotted') {
-            const step = Math.max(28 * z, 10);
-            const ox = (((centerX + p.x) % step) + step) % step;
-            const oy = (((centerY + p.y) % step) + step) % step;
-            ctx.fillStyle = 'rgba(100, 116, 139, 0.28)';
-            ctx.beginPath();
-            for (let gx = ox; gx < cssW; gx += step) {
-              for (let gy = oy; gy < cssH; gy += step) {
-                ctx.moveTo(gx + 1.15, gy);
-                ctx.arc(gx, gy, 1.15, 0, Math.PI * 2);
-              }
-            }
-            ctx.fill();
-          } else if (bg === 'lined') {
-            const step = Math.max(34 * z, 12);
-            const oy = (((centerY + p.y) % step) + step) % step;
-            ctx.strokeStyle = 'rgba(59, 130, 246, 0.16)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            for (let gy = oy; gy < cssH; gy += step) {
-              ctx.moveTo(0, gy);
-              ctx.lineTo(cssW, gy);
-            }
-            ctx.stroke();
-
-            const marginX = centerX - 280 * z + p.x;
-            if (marginX >= 0 && marginX <= cssW) {
-              ctx.strokeStyle = 'rgba(239, 68, 68, 0.22)';
-              ctx.beginPath();
-              ctx.moveTo(marginX, 0);
-              ctx.lineTo(marginX, cssH);
-              ctx.stroke();
-            }
-          } else if (bg === 'graph') {
-            const step = Math.max(28 * z, 10);
-            const ox = (((centerX + p.x) % step) + step) % step;
-            const oy = (((centerY + p.y) % step) + step) % step;
-            ctx.strokeStyle = 'rgba(100, 116, 139, 0.17)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            for (let gx = ox; gx < cssW; gx += step) {
-              ctx.moveTo(gx, 0);
-              ctx.lineTo(gx, cssH);
-            }
-            for (let gy = oy; gy < cssH; gy += step) {
-              ctx.moveTo(0, gy);
-              ctx.lineTo(cssW, gy);
-            }
-            ctx.stroke();
-          }
-
-          // Render highlighters beneath ink strokes so text stays crisp
-          for (const s of strokesRef.current) {
-            if (s.deleted || s.tool !== 'highlighter') continue;
-            drawRibbonOnCanvas(
-              ctx,
-              s.displayPoints,
-              s.baseWidth * 3.8,
-              s.color,
-              z,
-              p.x,
-              p.y,
-              centerX,
-              centerY,
-              0.34,
-              cssW,
-              cssH,
-            );
-          }
-
-          // Track raw strokes replaced by Smart Notes (only hidden when Forte typography view is active)
-          const notesList = smartNotesRef.current;
-          const activeForteTypography = !showOriginalInkRef.current && strengthRef.current === 'strong';
-          let hiddenStrokeIds: Set<number> | null = null;
-          let hiddenClusterIds: Set<number> | null = null;
-          if (activeForteTypography && notesList.length > 0) {
-            for (const n of notesList) {
-              if (n.sourceStrokeIds.length > 0) {
-                if (hiddenClusterIds === null) hiddenClusterIds = new Set<number>();
-                if (hiddenStrokeIds === null) hiddenStrokeIds = new Set<number>();
-                hiddenClusterIds.add(n.clusterId);
-                for (const id of n.sourceStrokeIds) hiddenStrokeIds.add(id);
-              }
-            }
-          }
-
-          // Committed pen & geometric shape strokes
-          for (const s of strokesRef.current) {
-            if (s.deleted || s.tool === 'highlighter') continue;
-            if (
-              hiddenStrokeIds !== null &&
-              (hiddenStrokeIds.has(s.id) ||
-                (s.autoSpawned &&
-                  s.clusterId !== undefined &&
-                  hiddenClusterIds !== null &&
-                  hiddenClusterIds.has(s.clusterId)))
-            ) {
-              continue;
-            }
-            drawRibbonOnCanvas(
-              ctx,
-              s.displayPoints,
-              s.baseWidth,
-              s.color,
-              z,
-              p.x,
-              p.y,
-              centerX,
-              centerY,
-              1,
-              cssW,
-              cssH,
-            );
-          }
-
-          // Render crisp handwritten Smart Notes (in Forte mode, or standalone demo/typed notes)
-          for (const note of smartNotesRef.current) {
-            const isStandalone = note.sourceStrokeIds.length === 0;
-            if (!isStandalone && (showOriginalInkRef.current || strengthRef.current !== 'strong')) {
-              continue;
-            }
-            drawSmartNoteOnCanvas(
-              ctx,
-              note,
-              noteStyleRef.current,
-              z,
-              p.x,
-              p.y,
-              centerX,
-              centerY,
-              bg === 'dark',
-              selectedNoteIdRef.current === note.id,
-            );
-          }
 
           // Transient cluster settle highlight
           if (highlightsRef.current.length > 0) {
@@ -2077,14 +2445,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             drawRibbonOnCanvas(
               ctx,
               previewPts,
-              isHl ? widthRef.current * 3.8 : widthRef.current,
+              isHl ? highlighterWidthRef.current : widthRef.current,
               isHl ? highlighterRef.current : inkRef.current,
               z,
               p.x,
               p.y,
               centerX,
               centerY,
-              isHl ? 0.34 : 1,
+              isHl ? highlighterOpacityRef.current : 1,
+              undefined,
+              undefined,
+              isHl
+                ? { isHighlighter: true, compositeOp: hlComposite }
+                : penLineStyleRef.current !== 'solid'
+                  ? { lineStyle: penLineStyleRef.current }
+                  : undefined,
             );
           }
 
@@ -2111,6 +2486,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               centerX,
               centerY,
               0.88,
+              undefined,
+              undefined,
+              penLineStyleRef.current !== 'solid'
+                ? { lineStyle: penLineStyleRef.current }
+                : undefined,
             );
           }
 
@@ -2147,21 +2527,34 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
           const marquee = selectMarqueeRef.current;
           if (marquee) {
-            const mx0 = Math.min(marquee.x0, marquee.x1);
-            const my0 = Math.min(marquee.y0, marquee.y1);
-            const mx1 = Math.max(marquee.x0, marquee.x1);
-            const my1 = Math.max(marquee.y0, marquee.y1);
-            const rx = centerX + mx0 * z + p.x;
-            const ry = centerY + my0 * z + p.y;
-            const rw = (mx1 - mx0) * z;
-            const rh = (my1 - my0) * z;
             ctx.save();
             ctx.fillStyle = 'rgba(56, 189, 248, 0.10)';
             ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
-            ctx.lineWidth = 1.25;
+            ctx.lineWidth = 1.4;
             ctx.setLineDash([4, 3]);
-            ctx.fillRect(rx, ry, rw, rh);
-            ctx.strokeRect(rx, ry, rw, rh);
+            if (marquee.lasso && marquee.lasso.length >= 2) {
+              ctx.beginPath();
+              for (let i = 0; i < marquee.lasso.length; i++) {
+                const vx = centerX + marquee.lasso[i].x * z + p.x;
+                const vy = centerY + marquee.lasso[i].y * z + p.y;
+                if (i === 0) ctx.moveTo(vx, vy);
+                else ctx.lineTo(vx, vy);
+              }
+              ctx.closePath();
+              ctx.fill();
+              ctx.stroke();
+            } else {
+              const mx0 = Math.min(marquee.x0, marquee.x1);
+              const my0 = Math.min(marquee.y0, marquee.y1);
+              const mx1 = Math.max(marquee.x0, marquee.x1);
+              const my1 = Math.max(marquee.y0, marquee.y1);
+              const rx = centerX + mx0 * z + p.x;
+              const ry = centerY + my0 * z + p.y;
+              const rw = (mx1 - mx0) * z;
+              const rh = (my1 - my0) * z;
+              ctx.fillRect(rx, ry, rw, rh);
+              ctx.strokeRect(rx, ry, rw, rh);
+            }
             ctx.restore();
           }
 
@@ -2169,12 +2562,25 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }
       }
 
-      rafId = window.requestAnimationFrame(render);
+      if (
+        dirtyRef.current ||
+        isDrawingRef.current ||
+        shapeDragRef.current !== null ||
+        selectMarqueeRef.current !== null ||
+        moveSelectionRef.current !== null ||
+        hasHighlights
+      ) {
+        scheduleRender();
+      }
     };
 
-    rafId = window.requestAnimationFrame(render);
+    scheduleRender();
     return () => {
-      window.cancelAnimationFrame(rafId);
+      scheduleRenderRef.current = () => {};
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       observer.disconnect();
     };
   }, []);
@@ -2192,7 +2598,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   };
 
   const eraseAt = (wx: number, wy: number) => {
-    const threshold = Math.max(14 / zoomRef.current, 6);
     const activeForteTypography = !showOriginalInkRef.current && strengthRef.current === 'strong';
     let hiddenStrokeIds: Set<number> | null = null;
     let hiddenClusterIds: Set<number> | null = null;
@@ -2206,6 +2611,72 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }
       }
     }
+
+    if (eraserModeRef.current === 'precision') {
+      const radius = Math.max(4, eraserRadiusRef.current);
+      const prevPos = lastEraserPosRef.current;
+      lastEraserPosRef.current = { x: wx, y: wy };
+
+      let changed = false;
+      const replacements: CanvasStroke[] = [];
+      const removedHere = new Set<number>();
+
+      for (const s of strokesRef.current) {
+        if (s.deleted || s.displayPoints.length === 0) continue;
+        if (
+          hiddenStrokeIds !== null &&
+          (hiddenStrokeIds.has(s.id) ||
+            (s.autoSpawned &&
+              s.clusterId !== undefined &&
+              hiddenClusterIds !== null &&
+              hiddenClusterIds.has(s.clusterId)))
+        ) {
+          continue;
+        }
+        const split = prevPos
+          ? splitStrokeByCapsule(s.displayPoints, prevPos.x, prevPos.y, wx, wy, radius)
+          : splitPointsByCircle(s.displayPoints, wx, wy, radius);
+
+        if (!split.hit) continue;
+
+        changed = true;
+        removedHere.add(s.id);
+        pendingClustersRef.current.delete(s.id);
+        if (!precisionAddedIdsRef.current.has(s.id)) {
+          precisionOriginalRemovedRef.current.add(s.id);
+        }
+
+        for (const seg of split.segments) {
+          const newId = nextStrokeIdRef.current++;
+          precisionAddedIdsRef.current.add(newId);
+          replacements.push({
+            ...s,
+            id: newId,
+            rawPoints: seg,
+            displayPoints: seg,
+            deleted: false,
+            isBeautified: s.isBeautified,
+            clusterId: undefined,
+            autoSpawned: undefined,
+            semanticHint: undefined,
+          });
+        }
+      }
+
+      if (changed) {
+        const nextStrokes = [
+          ...strokesRef.current.map((s) => (removedHere.has(s.id) ? { ...s, deleted: true } : s)),
+          ...replacements,
+        ];
+        // Update ref synchronously so rapid 144Hz pointer events never double-split stale strokes
+        strokesRef.current = nextStrokes;
+        setStrokes(nextStrokes);
+        markDirty();
+      }
+      return;
+    }
+
+    const threshold = Math.max(eraserRadiusRef.current, 10 / zoomRef.current, 6);
     const newlyErased: number[] = [];
     for (const s of strokesRef.current) {
       if (s.deleted || erasedIdsRef.current.has(s.id)) continue;
@@ -2227,8 +2698,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
     if (newlyErased.length > 0) {
       const hitSet = new Set(newlyErased);
-      setStrokes((prev) => prev.map((s) => (hitSet.has(s.id) ? { ...s, deleted: true } : s)));
-      dirtyRef.current = true;
+      const nextStrokes = strokesRef.current.map((s) => (hitSet.has(s.id) ? { ...s, deleted: true } : s));
+      strokesRef.current = nextStrokes;
+      setStrokes(nextStrokes);
+      markDirty();
     }
     if (!showOriginalInkRef.current) {
       const hitNote = smartNotesRef.current.find(
@@ -2298,6 +2771,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (activeTool === 'eraser') {
       isErasingRef.current = true;
       erasedIdsRef.current = new Set();
+      precisionOriginalRemovedRef.current = new Set();
+      precisionAddedIdsRef.current = new Set();
+      lastEraserPosRef.current = null;
       eraseAt(world.x, world.y);
       return;
     }
@@ -2315,7 +2791,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           setSelectedIds([]);
           setSelectedNoteId(hitNote.id);
           dragNoteRef.current = { noteId: hitNote.id, lastX: world.x, lastY: world.y };
-          dirtyRef.current = true;
+          markDirty();
           return;
         }
         setSelectedNoteId(null);
@@ -2348,7 +2824,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             totalDx: 0,
             totalDy: 0,
           };
-          dirtyRef.current = true;
+          markDirty();
           return;
         }
       }
@@ -2357,8 +2833,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         y0: world.y,
         x1: world.x,
         y1: world.y,
+        ...(selectModeRef.current === 'lasso' ? { lasso: [{ x: world.x, y: world.y }] } : {}),
       };
-      dirtyRef.current = true;
+      markOverlayDirty();
       return;
     }
 
@@ -2370,7 +2847,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         y1: world.y,
         constrain: e.shiftKey,
       };
-      dirtyRef.current = true;
+      markOverlayDirty();
       return;
     }
 
@@ -2379,6 +2856,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     activePointsRef.current = [];
     activeRawPointsRef.current = [];
     activeUsedSyntheticRef.current = false;
+    hlSnappedRef.current = false;
     lastRawWorldRef.current = { x: world.x, y: world.y };
     if (e.pointerType === 'pen') {
       filterRef.current.configure(5.5, 0.08, 7.0);
@@ -2413,7 +2891,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       pressure: filtered.pressure,
       t_s: tS,
     });
-    dirtyRef.current = true;
+    markOverlayDirty();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -2453,7 +2931,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         setSmartNotes((prev) =>
           prev.map((n) => (n.id === targetId ? { ...n, x: n.x + dx, y: n.y + dy } : n)),
         );
-        dirtyRef.current = true;
+        markDirty();
       }
       return;
     }
@@ -2479,19 +2957,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               : s,
           ),
         );
-        dirtyRef.current = true;
+        markDirty();
       }
       return;
     }
 
     if (selectMarqueeRef.current) {
       const world = screenToWorld(e.clientX, e.clientY);
+      const cur = selectMarqueeRef.current;
       selectMarqueeRef.current = {
-        ...selectMarqueeRef.current,
+        ...cur,
         x1: world.x,
         y1: world.y,
+        ...(cur.lasso ? { lasso: appendLassoPoint(cur.lasso, world.x, world.y, 4) } : {}),
       };
-      dirtyRef.current = true;
+      markOverlayDirty();
       return;
     }
 
@@ -2503,7 +2983,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         y1: world.y,
         constrain: e.shiftKey,
       };
-      dirtyRef.current = true;
+      markOverlayDirty();
       return;
     }
 
@@ -2517,6 +2997,26 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       (ev) => Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY) && (ev.clientX !== 0 || ev.clientY !== 0),
     );
     const events = validCoalesced.length > 0 ? validCoalesced : [e.nativeEvent];
+
+    // Hold Shift while highlighting to snap to a ruler-straight line (horizontal by default when close)
+    if (e.shiftKey && toolRef.current === 'highlighter' && activeRawPointsRef.current.length > 0) {
+      const origin = activeRawPointsRef.current[0];
+      const world = screenToWorld(e.clientX, e.clientY);
+      const dx = world.x - origin.x;
+      const dy = world.y - origin.y;
+      const tx = world.x;
+      const ty = Math.abs(dy) < Math.abs(dx) * 0.45 ? origin.y : world.y;
+      const tS = Math.max(lastSampleTsRef.current + 0.008, (e.timeStamp - startTimeRef.current) / 1000);
+      lastSampleTsRef.current = tS;
+      hlSnappedRef.current = true;
+      activePointsRef.current = [
+        origin,
+        { x: tx, y: ty, pressure: 0.65, t_s: tS },
+      ];
+      lastRawWorldRef.current = { x: tx, y: ty };
+      markOverlayDirty();
+      return;
+    }
 
     for (let idx = 0; idx < events.length; idx++) {
       const ev = events[idx];
@@ -2574,7 +3074,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         });
       }
     }
-    dirtyRef.current = true;
+    markOverlayDirty();
   };
 
   const finishStroke = (e?: React.PointerEvent<HTMLCanvasElement>) => {
@@ -2590,6 +3090,54 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
     if (isErasingRef.current) {
       isErasingRef.current = false;
+      lastEraserPosRef.current = null;
+
+      if (precisionOriginalRemovedRef.current.size > 0 || precisionAddedIdsRef.current.size > 0) {
+        const tempAddedSet = precisionAddedIdsRef.current;
+        const removedOrigIds = Array.from(precisionOriginalRemovedRef.current);
+        precisionOriginalRemovedRef.current = new Set();
+        precisionAddedIdsRef.current = new Set();
+
+        const survivingAddedIds: number[] = [];
+        const deadTempIds = new Set<number>();
+        for (const s of strokesRef.current) {
+          if (tempAddedSet.has(s.id)) {
+            if (s.deleted) {
+              deadTempIds.add(s.id);
+            } else {
+              survivingAddedIds.push(s.id);
+            }
+          }
+        }
+
+        const expandedRemovedIds = collectOrphanedHiddenClusterStrokeIds(
+          strokesRef.current,
+          removedOrigIds,
+        );
+        const extraRemovedSet = new Set(expandedRemovedIds);
+        if (deadTempIds.size > 0 || expandedRemovedIds.length > removedOrigIds.length) {
+          for (const id of expandedRemovedIds) {
+            pendingClustersRef.current.delete(id);
+          }
+          const cleaned = strokesRef.current
+            .filter((s) => !deadTempIds.has(s.id))
+            .map((s) => (extraRemovedSet.has(s.id) ? { ...s, deleted: true } : s));
+          strokesRef.current = cleaned;
+          setStrokes(cleaned);
+          markDirty();
+        }
+
+        if (expandedRemovedIds.length > 0 || survivingAddedIds.length > 0) {
+          historyRef.current.push({
+            type: 'erase_segments',
+            removedIds: expandedRemovedIds,
+            addedIds: survivingAddedIds,
+          });
+          setHistoryTick((t) => t + 1);
+        }
+        return;
+      }
+
       const erasedIds = Array.from(erasedIdsRef.current);
       erasedIdsRef.current = new Set();
       if (erasedIds.length > 0) {
@@ -2600,7 +3148,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             pendingClustersRef.current.delete(id);
           }
           setStrokes((prev) => prev.map((s) => (extraSet.has(s.id) ? { ...s, deleted: true } : s)));
-          dirtyRef.current = true;
+          markDirty();
         }
         historyRef.current.push({ type: 'delete_strokes', ids: expandedIds });
         setHistoryTick((t) => t + 1);
@@ -2620,7 +3168,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         });
         setHistoryTick((t) => t + 1);
       }
-      dirtyRef.current = true;
+      markDirty();
       return;
     }
 
@@ -2628,7 +3176,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const m = selectMarqueeRef.current;
       selectMarqueeRef.current = null;
       const dist = Math.hypot(m.x1 - m.x0, m.y1 - m.y0);
-      if (dist < 6) {
+      if (m.lasso && m.lasso.length >= 3) {
+        const hits: number[] = [];
+        for (const s of strokesRef.current) {
+          if (s.deleted || s.displayPoints.length === 0) continue;
+          if (polygonContainsStroke(s.displayPoints, m.lasso)) {
+            hits.push(s.id);
+          }
+        }
+        setSelectedIds(hits);
+      } else if (dist < 6) {
         const thresh = Math.max(14 / zoomRef.current, 6);
         const hit = [...strokesRef.current]
           .reverse()
@@ -2649,7 +3206,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }
         setSelectedIds(hits);
       }
-      dirtyRef.current = true;
+      markDirty();
       return;
     }
 
@@ -2680,21 +3237,51 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             isBeautified: false,
             deleted: false,
             usedSyntheticPressure: false,
+            lineStyle: penLineStyleRef.current,
           };
           setStrokes((prev) => [...prev, stroke]);
           historyRef.current.push({ type: 'add_stroke', id });
           setHistoryTick((t) => t + 1);
         }
       }
-      dirtyRef.current = true;
+      markDirty();
       return;
     }
 
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
 
+    const isHlTool = toolRef.current === 'highlighter';
+    const wasHlSnapped = isHlTool && (Boolean(e?.shiftKey) || hlSnappedRef.current);
+    hlSnappedRef.current = false;
+
     // Capture the final pointerup endpoint so fast short mouse/stylus strokes never lose their end segment
     if (
+      wasHlSnapped &&
+      activeRawPointsRef.current.length > 0
+    ) {
+      if (
+        e &&
+        e.type === 'pointerup' &&
+        e.shiftKey &&
+        Number.isFinite(e.clientX) &&
+        Number.isFinite(e.clientY) &&
+        (e.clientX !== 0 || e.clientY !== 0)
+      ) {
+        const origin = activeRawPointsRef.current[0];
+        const worldEnd = screenToWorld(e.clientX, e.clientY);
+        const dx = worldEnd.x - origin.x;
+        const dy = worldEnd.y - origin.y;
+        const tx = worldEnd.x;
+        const ty = Math.abs(dy) < Math.abs(dx) * 0.45 ? origin.y : worldEnd.y;
+        const tS = lastSampleTsRef.current + 0.008;
+        activePointsRef.current = [
+          origin,
+          { x: tx, y: ty, pressure: 0.65, t_s: tS },
+        ];
+      }
+      activeRawPointsRef.current = [...activePointsRef.current];
+    } else if (
       e &&
       e.type === 'pointerup' &&
       Number.isFinite(e.clientX) &&
@@ -2754,7 +3341,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     activeRawPointsRef.current = [];
     const isHl = toolRef.current === 'highlighter';
     if (dispPts.length === 0 || (dispPts.length < 2 && capturedRawPts.length < 2 && isHl)) {
-      dirtyRef.current = true;
+      markDirty();
       return;
     }
     const padSingle = (src: StrokePoint[]) =>
@@ -2778,12 +3365,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       mode: currentMode,
       tool: isHl ? 'highlighter' : 'pen',
       color: isHl ? highlighterRef.current : inkRef.current,
-      baseWidth: widthRef.current,
+      baseWidth: isHl ? highlighterWidthRef.current : widthRef.current,
       rawPoints: rawPts,
       displayPoints: pts,
       isBeautified: false,
       deleted: false,
       usedSyntheticPressure: activeUsedSyntheticRef.current,
+      opacity: isHl ? highlighterOpacityRef.current : undefined,
+      lineStyle: !isHl ? penLineStyleRef.current : undefined,
     };
 
     setStrokes((prev) => [...prev, stroke]);
@@ -2801,7 +3390,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       });
       scheduleClusterCheckRef.current();
     }
-    dirtyRef.current = true;
+    markDirty();
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -2839,11 +3428,83 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   const isHighlighter = tool === 'highlighter';
   const swatches = isHighlighter
-    ? HIGHLIGHTER_SWATCHES
+    ? QUICK_HIGHLIGHTER
     : background === 'dark'
-      ? INK_SWATCHES_DARK
-      : INK_SWATCHES_LIGHT;
+      ? QUICK_PEN_DARK
+      : QUICK_PEN_LIGHT;
   const activeSwatchColor = isHighlighter ? highlighterColor : inkColor;
+  const isCustomColorActive = !swatches.some(
+    (sw) => sw.value.toLowerCase() === activeSwatchColor.toLowerCase(),
+  );
+
+  const applyPickedColor = useCallback(
+    (hex: string, rememberRecent = false) => {
+      const normalized = hex.toLowerCase();
+      if (isHighlighter) {
+        setHighlighterColor(normalized);
+      } else {
+        setInkColor(normalized);
+        let noteColorChange: { id: number; prevColor: string; nextColor: string } | undefined;
+        if (selectedNoteId !== null) {
+          const targetNote = smartNotesRef.current.find((n) => n.id === selectedNoteId);
+          if (targetNote && targetNote.color.toLowerCase() !== normalized) {
+            noteColorChange = { id: targetNote.id, prevColor: targetNote.color, nextColor: normalized };
+          }
+          setSmartNotes((prev) =>
+            prev.map((n) => (n.id === selectedNoteId ? { ...n, color: normalized } : n)),
+          );
+          markDirty();
+        }
+        const styleChanges: Array<{
+          id: number;
+          prevColor: string;
+          nextColor: string;
+          prevWidth: number;
+          nextWidth: number;
+        }> = [];
+        if (tool === 'select' && selectedIds.length > 0) {
+          const selSet = new Set(selectedIds);
+          for (const s of strokesRef.current) {
+            if (selSet.has(s.id) && s.tool !== 'highlighter' && s.color.toLowerCase() !== normalized) {
+              styleChanges.push({
+                id: s.id,
+                prevColor: s.color,
+                nextColor: normalized,
+                prevWidth: s.baseWidth,
+                nextWidth: s.baseWidth,
+              });
+            }
+          }
+          setStrokes((prev) =>
+            prev.map((s) =>
+              selSet.has(s.id) && s.tool !== 'highlighter' ? { ...s, color: normalized } : s,
+            ),
+          );
+          markDirty();
+        }
+        if (rememberRecent && (styleChanges.length > 0 || noteColorChange)) {
+          historyRef.current.push({
+            type: 'style_strokes',
+            changes: styleChanges,
+            ...(noteColorChange ? { noteColorChange } : {}),
+          });
+          setHistoryTick((t) => t + 1);
+        }
+      }
+      if (rememberRecent) {
+        setRecentColors((prev) => {
+          const next = [normalized, ...prev.filter((c) => c.toLowerCase() !== normalized)].slice(0, 6);
+          try {
+            window.localStorage.setItem('caligraph.recentColors', JSON.stringify(next));
+          } catch {
+            // Ignore storage failures
+          }
+          return next;
+        });
+      }
+    },
+    [historyRef, isHighlighter, markDirty, selectedIds, selectedNoteId, setSmartNotes, setStrokes, tool],
+  );
 
   return (
     <div
@@ -2945,7 +3606,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                       onClick={() => {
                         setNoteStyle(opt.id);
                         setShowOriginalInk(false);
-                        dirtyRef.current = true;
+                        markDirty();
                       }}
                       aria-pressed={noteStyle === opt.id && !(showOriginalInk && hasComparableNotes)}
                       className={`px-2 py-0.5 leading-5 rounded-md font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
@@ -2967,7 +3628,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     }
                     onClick={() => {
                       setShowOriginalInk(!showOriginalInk);
-                      dirtyRef.current = true;
+                      markDirty();
                     }}
                     aria-pressed={showOriginalInk && hasComparableNotes}
                     className={`ml-0.5 px-2 py-1 rounded-md font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
@@ -2986,69 +3647,148 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
         {/* Right: Color Dots, Stroke Width, Undo/Redo, Clear & Settings Popover */}
         <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
-          {/* Ink / Highlighter Swatches (open, unboxed) */}
-          <div className="flex items-center gap-1.5 px-1">
-            {swatches.map((sw) => (
-              <button
-                key={sw.value}
-                type="button"
-                aria-label={`Colore ${sw.label}`}
-                onClick={() => {
-                  if (isHighlighter) {
-                    setHighlighterColor(sw.value);
-                  } else {
-                    setInkColor(sw.value);
-                    if (selectedNoteId !== null) {
-                      setSmartNotes((prev) =>
-                        prev.map((n) => (n.id === selectedNoteId ? { ...n, color: sw.value } : n)),
-                      );
-                      dirtyRef.current = true;
-                    }
-                    if (tool === 'select' && selectedIds.length > 0) {
-                      const selSet = new Set(selectedIds);
-                      setStrokes((prev) =>
-                        prev.map((s) =>
-                          selSet.has(s.id) && s.tool !== 'highlighter' ? { ...s, color: sw.value } : s,
-                        ),
-                      );
-                      dirtyRef.current = true;
-                    }
-                  }
-                }}
-                className={`w-3.5 h-3.5 rounded-full transition-transform cursor-pointer border ${
-                  sw.value === '#18181b' ? 'border-neutral-500/80' : 'border-transparent'
-                } ${
-                  activeSwatchColor === sw.value
-                    ? 'scale-110 ring-2 ring-amber-400 ring-offset-2 ring-offset-neutral-900'
-                    : 'opacity-80 hover:opacity-100'
-                }`}
-                style={{ backgroundColor: sw.value }}
+          {/* Ink / Highlighter Swatches + Xournal++ Color Wheel Popover */}
+          <div ref={colorPickerRef} className="relative flex items-center gap-1.5 px-1">
+            {swatches.map((sw) => {
+              const active = activeSwatchColor.toLowerCase() === sw.value.toLowerCase();
+              return (
+                <button
+                  key={sw.value}
+                  type="button"
+                  title={sw.label}
+                  aria-label={`Colore ${sw.label}`}
+                  onClick={() => applyPickedColor(sw.value, false)}
+                  className={`w-3.5 h-3.5 rounded-full transition-transform cursor-pointer border ${
+                    sw.value === '#18181b' ? 'border-neutral-500/80' : 'border-transparent'
+                  } ${
+                    active
+                      ? 'scale-110 ring-2 ring-amber-400 ring-offset-2 ring-offset-neutral-900'
+                      : 'opacity-80 hover:opacity-100'
+                  }`}
+                  style={{ backgroundColor: sw.value }}
+                />
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setColorPickerOpen((o) => !o)}
+              aria-expanded={colorPickerOpen}
+              aria-label="Apri ruota colori e opzioni tratto"
+              title="Ruota colori, opacità evidenziatore e stile tratto"
+              className={`relative w-5 h-5 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
+                colorPickerOpen || isCustomColorActive
+                  ? 'scale-110 ring-2 ring-amber-400 ring-offset-1 ring-offset-neutral-900'
+                  : 'hover:scale-105 opacity-90 hover:opacity-100'
+              }`}
+              style={{
+                background:
+                  'conic-gradient(#ef4444, #f59e0b, #fde047, #4ade80, #38bdf8, #818cf8, #ec4899, #ef4444)',
+              }}
+            >
+              <span
+                className="w-2.5 h-2.5 rounded-full border border-neutral-950/70 shadow-sm"
+                style={{ backgroundColor: activeSwatchColor }}
               />
-            ))}
+            </button>
+
+            {colorPickerOpen && (
+              <ColorWheelPopover
+                isHighlighter={isHighlighter}
+                isDarkBg={background === 'dark'}
+                activeColor={activeSwatchColor}
+                recentColors={recentColors}
+                highlighterWidth={highlighterWidth}
+                highlighterOpacity={highlighterOpacity}
+                penLineStyle={penLineStyle}
+                onSelectColor={(hex, remember) => applyPickedColor(hex, Boolean(remember))}
+                onHighlighterWidthChange={handleHighlighterWidthChange}
+                onHighlighterOpacityChange={handleHighlighterOpacityChange}
+                onPenLineStyleChange={handlePenLineStyleChange}
+                onClose={() => setColorPickerOpen(false)}
+              />
+            )}
           </div>
 
-          {/* Base Width (desktop inline; also in popover on narrow screens) */}
-          <div className="hidden md:flex items-center gap-0.5 shrink-0">
-            {[
-              { label: 'S', title: 'Sottile', w: 2.3 },
-              { label: 'M', title: 'Medio', w: 3.2 },
-              { label: 'L', title: 'Largo', w: 4.5 },
-            ].map((opt) => (
-              <button
-                key={opt.label}
-                type="button"
-                aria-label={`Spessore ${opt.title}`}
-                onClick={() => setBaseWidth(opt.w)}
-                className={`w-6 h-6 rounded-md font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  baseWidth === opt.w
-                    ? 'bg-neutral-800 text-white'
-                    : 'text-neutral-400 hover:text-white hover:bg-neutral-800/60'
-                }`}
+          {/* Tool-aware Width / Eraser Controls (Eraser: mode + S..XL, Highlighter: S..XL, Pen: XS..XL) */}
+          {tool === 'eraser' ? (
+            <div className="flex items-center gap-1 shrink-0">
+              <div
+                role="group"
+                aria-label="Modalità gomma"
+                className="flex items-center p-0.5 bg-neutral-950/90 border border-neutral-800 rounded-lg shrink-0"
               >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+                <button
+                  type="button"
+                  title="Gomma tratti interi (elimina tutto il tratto toccato)"
+                  aria-pressed={eraserMode === 'stroke'}
+                  onClick={() => handleEraserModeChange('stroke')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    eraserMode === 'stroke'
+                      ? 'bg-neutral-800 text-amber-300'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Tratto
+                </button>
+                <button
+                  type="button"
+                  title="Gomma normale (cancella solo la parte toccata dal cerchio)"
+                  aria-pressed={eraserMode === 'precision'}
+                  onClick={() => handleEraserModeChange('precision')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    eraserMode === 'precision'
+                      ? 'bg-amber-500 text-neutral-950'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Normale
+                </button>
+              </div>
+              <div className="hidden md:flex items-center gap-0.5 shrink-0">
+                {ERASER_SIZE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    title={`Dimensione gomma ${opt.title}`}
+                    aria-label={`Dimensione gomma ${opt.title}`}
+                    aria-pressed={eraserRadius === opt.radius}
+                    onClick={() => handleEraserRadiusChange(opt.radius)}
+                    className={`min-w-6 h-6 px-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      eraserRadius === opt.radius
+                        ? 'bg-neutral-800 text-amber-300'
+                        : 'text-neutral-400 hover:text-white hover:bg-neutral-800/60'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="hidden md:flex items-center gap-0.5 shrink-0">
+              {(isHighlighter ? HIGHLIGHTER_WIDTH_OPTIONS : PEN_WIDTH_OPTIONS).map((opt) => {
+                const active = isHighlighter ? highlighterWidth === opt.w : baseWidth === opt.w;
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    title={opt.title}
+                    aria-label={`Spessore ${opt.title}`}
+                    onClick={() =>
+                      isHighlighter ? handleHighlighterWidthChange(opt.w) : setBaseWidth(opt.w)
+                    }
+                    className={`min-w-6 h-6 px-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-neutral-800 text-amber-300'
+                        : 'text-neutral-400 hover:text-white hover:bg-neutral-800/60'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="w-px h-4 bg-neutral-800 shrink-0" />
 
@@ -3104,261 +3844,54 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             </button>
 
             {settingsOpen && (
-              <div
-                role="dialog"
-                aria-label="Impostazioni foglio e scrittura"
-                className="absolute right-0 top-full mt-2 w-72 p-3 rounded-xl bg-neutral-900 border border-neutral-800 shadow-2xl flex flex-col gap-3 z-40"
-              >
-                {/* Stile bella scrittura */}
-                {(strength === 'strong' || smartNotes.length > 0) && (() => {
-                  const hasComparableNotes = smartNotes.some((n) => n.sourceStrokeIds.length > 0);
-                  return (
-                    <div className="flex flex-col gap-1.5">
-                      <span className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">
-                        Stile scrittura
-                      </span>
-                      <div className="grid grid-cols-3 gap-1">
-                        {NOTE_FONT_OPTIONS.map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            style={{
-                              fontFamily: opt.family,
-                              fontStyle: opt.italic ? 'italic' : 'normal',
-                              fontSize: opt.id === 'caveat' ? '15px' : opt.id === 'cormorant' ? '14px' : '13px',
-                            }}
-                            onClick={() => {
-                              setNoteStyle(opt.id);
-                              setShowOriginalInk(false);
-                              dirtyRef.current = true;
-                            }}
-                            aria-pressed={noteStyle === opt.id && !(showOriginalInk && hasComparableNotes)}
-                            className={`py-1.5 rounded-lg border text-center transition-colors cursor-pointer ${
-                              noteStyle === opt.id && !(showOriginalInk && hasComparableNotes)
-                                ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
-                                : 'bg-neutral-950 border-neutral-800 text-neutral-300 hover:text-white'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                      <button
-                        type="button"
-                        disabled={!hasComparableNotes}
-                        onClick={() => {
-                          setShowOriginalInk(!showOriginalInk);
-                          dirtyRef.current = true;
-                        }}
-                        className={`mt-0.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
-                          showOriginalInk && hasComparableNotes
-                            ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
-                            : 'bg-neutral-950 border-neutral-800 text-neutral-300 hover:text-white'
-                        }`}
-                      >
-                        Mostra scrittura originale
-                      </button>
-                    </div>
-                  );
-                })()}
-
-                {/* Sfondo foglio */}
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">
-                    Sfondo foglio
-                  </span>
-                  <div className="grid grid-cols-5 gap-1">
-                    {(
-                      [
-                        { id: 'dark', label: 'Dark' },
-                        { id: 'paper', label: 'Carta' },
-                        { id: 'dotted', label: 'Punti' },
-                        { id: 'lined', label: 'Righe' },
-                        { id: 'graph', label: 'Quadri' },
-                      ] as const
-                    ).map((bgOpt) => (
-                      <button
-                        key={bgOpt.id}
-                        type="button"
-                        onClick={() => handleBackgroundChange(bgOpt.id)}
-                        aria-pressed={background === bgOpt.id}
-                        className={`py-1.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
-                          background === bgOpt.id
-                            ? 'bg-neutral-800 border-neutral-600 text-white'
-                            : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        {bgOpt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Spessore (visible in popover on narrow screens) */}
-                <div className="flex md:hidden items-center justify-between">
-                  <span className="text-neutral-300">Spessore tratto</span>
-                  <div className="flex items-center gap-1">
-                    {[
-                      { label: 'S', title: 'Sottile', w: 2.3 },
-                      { label: 'M', title: 'Medio', w: 3.2 },
-                      { label: 'L', title: 'Largo', w: 4.5 },
-                    ].map((opt) => (
-                      <button
-                        key={opt.label}
-                        type="button"
-                        aria-label={`Spessore ${opt.title}`}
-                        onClick={() => setBaseWidth(opt.w)}
-                        className={`w-7 h-7 rounded-lg border font-medium transition-colors cursor-pointer ${
-                          baseWidth === opt.w
-                            ? 'bg-neutral-800 border-neutral-600 text-white'
-                            : 'bg-neutral-950 border-neutral-800 text-neutral-400'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="h-px bg-neutral-800" />
-
-                {/* Puntatore Mouse / Tavoletta Grafica */}
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">
-                      Puntatore
-                    </span>
-                    <span className="text-[11px] text-amber-300/90">
-                      {effectivePointerKind === 'tablet' ? 'Tavoletta' : 'Mouse'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        { id: 'auto', label: 'Auto', title: 'Riconosce automaticamente mouse o tavoletta grafica' },
-                        { id: 'mouse', label: 'Mouse', title: 'Mirino di precisione per mouse' },
-                        { id: 'tablet', label: 'Penna', title: 'Punta stilo reattiva alla pressione per tavoletta' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        title={opt.title}
-                        onClick={() => handlePointerProfileChange(opt.id)}
-                        aria-pressed={pointerProfile === opt.id}
-                        className={`py-1.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
-                          pointerProfile === opt.id
-                            ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
-                            : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Calibrazione Pressione Penna */}
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">
-                    Pressione penna
-                  </span>
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        { id: 'soft', label: 'Morbida', title: 'Tratti pieni anche con tocco leggero' },
-                        { id: 'normal', label: 'Media', title: 'Risposta lineare standard' },
-                        { id: 'firm', label: 'Rigida', title: 'Tratti sottili finché non premi con forza' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        title={opt.title}
-                        onClick={() => handlePressureCurveChange(opt.id)}
-                        aria-pressed={pressureCurve === opt.id}
-                        className={`py-1.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
-                          pressureCurve === opt.id
-                            ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
-                            : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="h-px bg-neutral-800" />
-
-                {/* Contesto AI & Cluster delay */}
-                <div className="flex items-center justify-between">
-                  <span className="flex items-center gap-1.5 text-neutral-200">
-                    <Brain className="w-3.5 h-3.5 text-amber-400" />
-                    Contesto AI
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setContextAiEnabled(!contextAiEnabled)}
-                    aria-pressed={contextAiEnabled}
-                    className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors cursor-pointer ${
-                      contextAiEnabled
-                        ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
-                        : 'bg-neutral-950 border-neutral-800 text-neutral-400'
-                    }`}
-                  >
-                    {contextAiEnabled ? 'Attivo' : 'Spento'}
-                  </button>
-                </div>
-
-                <label className="flex flex-col gap-1 text-neutral-300">
-                  <div className="flex items-center justify-between">
-                    <span>Pausa riconoscimento</span>
-                    <span className="font-mono tabular-nums text-amber-400">{settleDelayMs}ms</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={500}
-                    max={3500}
-                    step={100}
-                    value={settleDelayMs}
-                    onChange={(e) => setSettleDelayMs(Number(e.target.value))}
-                    className="w-full accent-amber-500 cursor-pointer"
-                  />
-                </label>
-
-                <div className="h-px bg-neutral-800" />
-
-                {/* Secondary Canvas Actions */}
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      abortInFlightAiAndResetQueue();
-                      historyRef.current.clear();
-                      setSelectedIds([]);
-                      onLoadSample();
-                      setHistoryTick((t) => t + 1);
-                      setSettingsOpen(false);
-                    }}
-                    className="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg border border-neutral-800 bg-neutral-950 text-neutral-200 hover:bg-neutral-800 transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Carica esempio
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleClear();
-                      setSettingsOpen(false);
-                    }}
-                    className="flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg border border-neutral-800 bg-neutral-950 text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Pulisci
-                  </button>
-                </div>
-              </div>
+              <CanvasSettingsPopover
+                strength={strength}
+                hasSmartNotes={smartNotes.length > 0}
+                hasComparableNotes={smartNotes.some((n) => n.sourceStrokeIds.length > 0)}
+                noteStyle={noteStyle}
+                fontOptions={NOTE_FONT_OPTIONS}
+                showOriginalInk={showOriginalInk}
+                setNoteStyle={setNoteStyle}
+                setShowOriginalInk={setShowOriginalInk}
+                background={background}
+                onBackgroundChange={handleBackgroundChange}
+                hasBackgroundImage={Boolean(backgroundImage)}
+                onAttachBackgroundImage={handleAttachBackgroundImage}
+                onRemoveBackgroundImage={() => setBackgroundImage?.(undefined)}
+                isHighlighter={isHighlighter}
+                highlighterWidth={highlighterWidth}
+                baseWidth={baseWidth}
+                widthOptions={isHighlighter ? HIGHLIGHTER_WIDTH_OPTIONS : PEN_WIDTH_OPTIONS}
+                onHighlighterWidthChange={handleHighlighterWidthChange}
+                onBaseWidthChange={setBaseWidth}
+                eraserMode={eraserMode}
+                onEraserModeChange={handleEraserModeChange}
+                eraserRadius={eraserRadius}
+                onEraserRadiusChange={handleEraserRadiusChange}
+                pointerProfile={pointerProfile}
+                effectivePointerKind={effectivePointerKind}
+                onPointerProfileChange={handlePointerProfileChange}
+                pressureCurve={pressureCurve}
+                onPressureCurveChange={handlePressureCurveChange}
+                recognitionLang={recognitionLang}
+                onRecognitionLangChange={handleRecognitionLangChange}
+                personalLexiconCount={personalLexicon.size}
+                onClearPersonalLexicon={handleClearPersonalLexicon}
+                contextAiEnabled={contextAiEnabled}
+                setContextAiEnabled={setContextAiEnabled}
+                settleDelayMs={settleDelayMs}
+                setSettleDelayMs={setSettleDelayMs}
+                onLoadSample={() => {
+                  abortInFlightAiAndResetQueue();
+                  historyRef.current.clear();
+                  setSelectedIds([]);
+                  onLoadSample();
+                  setHistoryTick((t) => t + 1);
+                }}
+                onClear={handleClear}
+                onMarkDirty={markDirty}
+                onClose={() => setSettingsOpen(false)}
+              />
             )}
           </div>
         </div>
@@ -3366,104 +3899,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
       {/* Main Workspace: Left Xournal++ Tool Rail + Freeform Infinite Canvas */}
       <div className="flex flex-1 min-h-0 w-full">
-        <aside
-          aria-label="Strumenti Xournal++"
-          className="flex flex-col items-center gap-1.5 px-1.5 py-3 bg-neutral-900/90 border-r border-neutral-800 shrink-0"
-        >
-          {(
-            [
-              { id: 'pen', label: 'Penna (P)', icon: PenTool },
-              { id: 'highlighter', label: 'Evidenziatore (H)', icon: Highlighter },
-              { id: 'text', label: 'Testo rapido (T)', icon: Type },
-              { id: 'eraser', label: 'Gomma tratti (E)', icon: Eraser },
-              { id: 'select', label: 'Selezione (V)', icon: MousePointer2 },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = tool === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                title={item.label}
-                aria-label={item.label}
-                aria-pressed={active}
-                onClick={() => setTool(item.id)}
-                className={`w-9 h-9 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-amber-500 text-neutral-950'
-                    : 'text-neutral-400 hover:text-white hover:bg-neutral-800'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-              </button>
-            );
-          })}
-
-          <div className="w-6 h-px bg-neutral-800 my-1" />
-
-          {(
-            [
-              { id: 'line', label: 'Linea (L · Maiusc vincola angolo)', icon: Minus },
-              { id: 'arrow', label: 'Freccia (A · Maiusc vincola angolo)', icon: MoveUpRight },
-              { id: 'rect', label: 'Rettangolo (R · Maiusc quadrato)', icon: Square },
-              { id: 'ellipse', label: 'Cerchio / Ellisse (C · Maiusc cerchio)', icon: Circle },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = tool === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                title={item.label}
-                aria-label={item.label}
-                aria-pressed={active}
-                onClick={() => setTool(item.id)}
-                className={`w-9 h-9 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-amber-500 text-neutral-950'
-                    : 'text-neutral-400 hover:text-white hover:bg-neutral-800'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-              </button>
-            );
-          })}
-
-          <div className="w-6 h-px bg-neutral-800 my-1" />
-
-          <button
-            type="button"
-            title="Sposta foglio (Spazio)"
-            aria-label="Sposta foglio"
-            aria-pressed={tool === 'pan'}
-            onClick={() => setTool('pan')}
-            className={`w-9 h-9 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-              tool === 'pan'
-                ? 'bg-amber-500 text-neutral-950'
-                : 'text-neutral-400 hover:text-white hover:bg-neutral-800'
-            }`}
-          >
-            <Hand className="w-4 h-4" />
-          </button>
-
-          {onOpenNotebooks && (
-            <>
-              <div className="flex-1" />
-              <div className="w-6 h-px bg-neutral-800 my-1" />
-              <button
-                type="button"
-                title={notebookTitle ? `Quaderni (${notebookTitle})` : 'Quaderni e pagine'}
-                aria-label="Apri quaderni e pagine"
-                onClick={onOpenNotebooks}
-                className="w-9 h-9 flex items-center justify-center rounded-lg text-neutral-400 hover:text-amber-300 hover:bg-neutral-800 transition-colors cursor-pointer"
-              >
-                <BookOpen className="w-4 h-4" />
-              </button>
-            </>
-          )}
-        </aside>
+        <CanvasToolRail
+          tool={tool}
+          setTool={setTool}
+          selectMode={selectMode}
+          setSelectMode={setSelectMode}
+          eraserMode={eraserMode}
+          notebookTitle={notebookTitle}
+          onOpenNotebooks={onOpenNotebooks}
+        />
 
         {/* Freeform Infinite Canvas */}
         <div
@@ -3533,7 +3977,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   pendingClustersRef.current.delete(sid);
                 }
                 setStrokes((prev) => prev.filter((s) => !dotIdsToDrop.has(s.id)));
-                dirtyRef.current = true;
+                markDirty();
               }
 
               const rect = canvasRef.current?.getBoundingClientRect();
@@ -3575,6 +4019,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             inkColor={inkColor}
             highlighterColor={highlighterColor}
             baseWidth={baseWidth}
+            highlighterWidth={highlighterWidth}
+            eraserMode={eraserMode}
+            eraserRadius={eraserRadius}
             zoom={zoom}
           />
 
@@ -3607,11 +4054,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   angleRad: 0,
                   color: inkColor,
                   sourceStrokeIds: [],
+                  isMath: detectMathExpression(cleaned),
                 };
                 setSmartNotes((prev) => [...prev, note]);
                 historyRef.current.push({ type: 'add_smart_note', note });
                 setHistoryTick((t) => t + 1);
-                dirtyRef.current = true;
+                markDirty();
               }}
             >
               <input
@@ -3649,11 +4097,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     angleRad: 0,
                     color: inkColor,
                     sourceStrokeIds: [],
+                    isMath: detectMathExpression(cleaned),
                   };
                   setSmartNotes((prev) => [...prev, note]);
                   historyRef.current.push({ type: 'add_smart_note', note });
                   setHistoryTick((t) => t + 1);
-                  dirtyRef.current = true;
+                  markDirty();
                 }}
                 style={{
                   fontFamily:
@@ -3675,48 +4124,84 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             </form>
           )}
 
-          {/* Direct Inline Editor for Double-Clicked Smart Notes */}
-          {editingNoteId !== null && (
-            <form
-              style={{
-                left: `${editingNotePos.x}px`,
-                top: `${editingNotePos.y}px`,
-              }}
-              className="absolute z-20"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                const cleaned = editingNoteDraft.replace(/\s+/g, ' ').trim();
-                const targetId = editingNoteId;
-                setEditingNoteId(null);
-                if (!cleaned) {
-                  setSmartNotes((prev) => prev.filter((n) => n.id !== targetId));
-                } else {
-                  setSmartNotes((prev) =>
-                    prev.map((n) => (n.id === targetId ? { ...n, text: cleaned } : n)),
-                  );
+          {/* Direct Inline Editor for Double-Clicked Smart Notes (saves on Enter or blur, Escape cancels) */}
+          {editingNoteId !== null && (() => {
+            const commitInlineNoteEdit = () => {
+              if (editingNoteCancelledRef.current) {
+                editingNoteCancelledRef.current = false;
+                return;
+              }
+              const cleaned = editingNoteDraft.replace(/\s+/g, ' ').trim();
+              const targetId = editingNoteId;
+              const existing = smartNotesRef.current.find((n) => n.id === targetId);
+              setEditingNoteId(null);
+              if (!existing) return;
+              if (!cleaned) {
+                deleteSmartNote(existing);
+                return;
+              }
+              const nextIsMath = detectMathExpression(cleaned);
+              if (cleaned !== existing.text || nextIsMath !== existing.isMath) {
+                setSmartNotes((prev) =>
+                  prev.map((n) =>
+                    n.id === targetId ? { ...n, text: cleaned, isMath: nextIsMath } : n,
+                  ),
+                );
+                historyRef.current.push({
+                  type: 'edit_smart_note',
+                  id: targetId,
+                  prevText: existing.text,
+                  nextText: cleaned,
+                  prevIsMath: existing.isMath,
+                  nextIsMath,
+                });
+                setHistoryTick((t) => t + 1);
+                const updatedLex = learnPersonalPhrase(personalLexiconRef.current, cleaned);
+                if (updatedLex !== personalLexiconRef.current) {
+                  setPersonalLexicon(updatedLex);
+                  savePersonalLexicon(updatedLex);
                 }
-                dirtyRef.current = true;
-              }}
-            >
-              <input
-                autoFocus
-                type="text"
-                value={editingNoteDraft}
-                onFocus={(ev) => ev.currentTarget.select()}
-                onChange={(ev) => setEditingNoteDraft(ev.target.value)}
-                onKeyDown={(ev) => {
-                  if (ev.key === 'Escape') setEditingNoteId(null);
+              }
+              markDirty();
+            };
+            return (
+              <form
+                style={{
+                  left: `${editingNotePos.x}px`,
+                  top: `${editingNotePos.y}px`,
                 }}
-                onBlur={() => setEditingNoteId(null)}
-                style={{ fontSize: `${editingNotePos.fontSize}px` }}
-                className={`min-w-[180px] px-2.5 py-1 rounded-lg border outline-none shadow-xl ${
-                  background === 'dark'
-                    ? 'bg-neutral-900/95 border-amber-500 text-amber-100'
-                    : 'bg-white/95 border-amber-600 text-neutral-900'
-                }`}
-              />
-            </form>
-          )}
+                className="absolute z-20"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  commitInlineNoteEdit();
+                }}
+              >
+                <input
+                  autoFocus
+                  type="text"
+                  value={editingNoteDraft}
+                  onFocus={(ev) => {
+                    editingNoteCancelledRef.current = false;
+                    ev.currentTarget.select();
+                  }}
+                  onChange={(ev) => setEditingNoteDraft(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === 'Escape') {
+                      editingNoteCancelledRef.current = true;
+                      setEditingNoteId(null);
+                    }
+                  }}
+                  onBlur={commitInlineNoteEdit}
+                  style={{ fontSize: `${editingNotePos.fontSize}px` }}
+                  className={`min-w-[180px] px-2.5 py-1 rounded-lg border outline-none shadow-xl ${
+                    background === 'dark'
+                      ? 'bg-neutral-900/95 border-amber-500 text-amber-100'
+                      : 'bg-white/95 border-amber-600 text-neutral-900'
+                  }`}
+                />
+              </form>
+            );
+          })()}
 
           {/* Floating Selection Action Strip (only visible when strokes are selected) */}
           {selectedIds.length > 0 && (
@@ -3803,7 +4288,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
           {/* Quiet unboxed metadata overlay at bottom-left */}
           <div
-            className={`pointer-events-none absolute bottom-3 left-4 right-64 flex items-center gap-2 overflow-hidden whitespace-nowrap text-xs tabular-nums ${
+            className={`pointer-events-none absolute bottom-3 left-4 right-64 flex items-center gap-2 whitespace-nowrap text-xs tabular-nums ${
+              editingWord ? 'flex-wrap overflow-visible' : 'overflow-hidden'
+            } ${
               background === 'dark' ? 'text-neutral-400' : 'text-neutral-600'
             }`}
           >
@@ -3821,103 +4308,97 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             {(contextStatus || externalNotice) && (
               <>
                 <span aria-hidden="true">·</span>
-                {editingWord && editableCluster ? (
-                  <form
-                    className="pointer-events-auto inline-flex items-center gap-1"
-                    onSubmit={(ev) => {
-                      ev.preventDefault();
-                      const nextText = editDraft.trim();
-                      const cid = editableCluster.clusterId;
-                      setEditingWord(false);
-                      if (!nextText) return;
-                      const rawGroup = strokesRef.current
-                        .filter(
-                          (s) =>
-                            !s.deleted &&
-                            !s.autoSpawned &&
-                            s.clusterId === cid &&
-                            s.mode === 'calligraphy' &&
-                            s.tool !== 'highlighter' &&
-                            s.rawPoints.length > 0,
-                        )
-                        .map((s) => ({ id: s.id, points: s.rawPoints }));
-                      if (rawGroup.length === 0) return;
-                      const groupIdSet = new Set(rawGroup.map((g) => g.id));
-                      const refXHeight = computePageRefXHeight(groupIdSet);
-                      const manualAi: AiContextResult = {
-                        cluster_id: cid,
-                        recognized_text: nextText,
-                        context_type: 'word',
-                        notes: 'Correzione manuale',
-                        words: [{ text: nextText, stroke_ids: rawGroup.map((g) => g.id), is_diagram: false }],
-                        stroke_corrections: [],
-                      };
-                      clusterAiResultsRef.current.set(cid, manualAi);
-                      onUpdateClusterPayload(cid, manualAi);
-                      const synthOut = synthesizeClusterWordsFromAi(
-                        rawGroup,
-                        strengthRef.current === 'weak' ? 'strong' : strengthRef.current,
-                        manualAi,
-                        refXHeight,
-                      );
-                      const refinedById = new Map(synthOut.updates.map((u) => [u.id, u.points]));
-                      const strokeById = new Map(strokesRef.current.map((s) => [s.id, s]));
-                      const createdSpawnedStrokes: CanvasStroke[] = synthOut.spawnedStrokes.map((sp) => {
-                        const tpl = strokeById.get(sp.templateStrokeId);
-                        const newId = nextStrokeIdRef.current++;
-                        return {
-                          id: newId,
-                          mode: 'calligraphy',
-                          tool: 'pen',
-                          color: tpl?.color ?? inkRef.current,
-                          baseWidth: tpl?.baseWidth ?? widthRef.current,
-                          rawPoints: [],
-                          displayPoints: sp.points,
-                          isBeautified: true,
-                          deleted: false,
-                          usedSyntheticPressure: tpl?.usedSyntheticPressure ?? true,
-                          clusterId: cid,
-                          autoSpawned: true,
-                          semanticHint: sp.hint ? { ...sp.hint, id: newId } : undefined,
-                        };
-                      });
-                      historyRef.current.updateBeautifyClusterPoints(cid, refinedById, createdSpawnedStrokes);
-                      setStrokes((prev) => {
-                        const kept = prev
-                          .filter((s) => !(s.autoSpawned && s.clusterId === cid))
-                          .map((s) => {
-                            const nextPts = refinedById.get(s.id);
-                            if (nextPts === undefined || s.deleted || s.clusterId !== cid) return s;
-                            return { ...s, displayPoints: nextPts, isBeautified: true };
-                          });
-                        return createdSpawnedStrokes.length > 0 ? [...kept, ...createdSpawnedStrokes] : kept;
-                      });
-                      setEditableCluster({ clusterId: cid, text: nextText });
-                      setContextStatus(`Contesto: "${nextText}"`);
-                      if (strengthRef.current === 'strong') {
-                        upsertSmartNote(cid, nextText, rawGroup, refXHeight);
-                      }
-                      dirtyRef.current = true;
-                    }}
-                  >
-                    <input
-                      autoFocus
-                      type="text"
-                      value={editDraft}
-                      onFocus={(ev) => ev.currentTarget.select()}
-                      onChange={(ev) => setEditDraft(ev.target.value)}
-                      onKeyDown={(ev) => {
-                        if (ev.key === 'Escape') setEditingWord(false);
+                {editingWord && editableCluster ? (() => {
+                  const applyManualClusterWord = (rawNext: string) => {
+                    const nextText = rawNext.trim();
+                    const cid = editableCluster.clusterId;
+                    setEditingWord(false);
+                    if (!nextText) return;
+                    const rawGroup = strokesRef.current
+                      .filter(
+                        (s) =>
+                          !s.deleted &&
+                          !s.autoSpawned &&
+                          s.clusterId === cid &&
+                          s.mode === 'calligraphy' &&
+                          s.tool !== 'highlighter' &&
+                          s.rawPoints.length > 0,
+                      )
+                      .map((s) => ({ id: s.id, points: s.rawPoints }));
+                    if (rawGroup.length === 0) return;
+                    const groupIdSet = new Set(rawGroup.map((g) => g.id));
+                    const refXHeight = computePageRefXHeight(groupIdSet);
+                    const isMath = detectMathExpression(nextText);
+                    const manualAi: AiContextResult = {
+                      cluster_id: cid,
+                      recognized_text: nextText,
+                      context_type: isMath ? 'math' : 'word',
+                      notes: 'Correzione manuale',
+                      words: [{ text: nextText, stroke_ids: rawGroup.map((g) => g.id), is_diagram: false }],
+                      stroke_corrections: [],
+                    };
+                    clusterAiResultsRef.current.set(cid, manualAi);
+                    onUpdateClusterPayload(cid, manualAi);
+                    setEditableCluster({ clusterId: cid, text: nextText });
+                    setContextStatus(`Contesto: "${nextText}"`);
+                    const updatedLex = learnPersonalPhrase(personalLexiconRef.current, nextText);
+                    if (updatedLex !== personalLexiconRef.current) {
+                      setPersonalLexicon(updatedLex);
+                      savePersonalLexicon(updatedLex);
+                    }
+                    if (strengthRef.current === 'strong') {
+                      upsertSmartNote(cid, nextText, rawGroup, refXHeight, isMath);
+                    }
+                    markDirty();
+                  };
+                  const alts = (clusterAlternativesRef.current.get(editableCluster.clusterId) ?? [])
+                    .filter((a) => a !== editableCluster.text)
+                    .slice(0, 4);
+                  return (
+                    <form
+                      className="pointer-events-auto inline-flex items-center gap-1 flex-wrap"
+                      onSubmit={(ev) => {
+                        ev.preventDefault();
+                        applyManualClusterWord(editDraft);
                       }}
-                      onBlur={() => setEditingWord(false)}
-                      className={`px-1.5 py-0.5 text-xs border rounded outline-none ${
-                        background === 'dark'
-                          ? 'bg-neutral-900 border-amber-500/70 text-amber-200'
-                          : 'bg-white border-amber-500 text-neutral-900'
-                      }`}
-                    />
-                  </form>
-                ) : editableCluster && contextStatus ? (
+                    >
+                      <input
+                        autoFocus
+                        type="text"
+                        value={editDraft}
+                        onFocus={(ev) => ev.currentTarget.select()}
+                        onChange={(ev) => setEditDraft(ev.target.value)}
+                        onKeyDown={(ev) => {
+                          if (ev.key === 'Escape') setEditingWord(false);
+                        }}
+                        onBlur={() => setEditingWord(false)}
+                        className={`px-1.5 py-0.5 text-xs border rounded outline-none ${
+                          background === 'dark'
+                            ? 'bg-neutral-900 border-amber-500/70 text-amber-200'
+                            : 'bg-white border-amber-500 text-neutral-900'
+                        }`}
+                      />
+                      {alts.map((alt) => (
+                        <button
+                          key={alt}
+                          type="button"
+                          onMouseDown={(ev) => {
+                            ev.preventDefault();
+                            applyManualClusterWord(alt);
+                          }}
+                          title={`Usa "${alt}"`}
+                          className={`px-1.5 py-0.5 rounded border text-[11px] font-medium cursor-pointer transition-colors ${
+                            background === 'dark'
+                              ? 'border-neutral-700 bg-neutral-900 text-neutral-300 hover:border-amber-400 hover:text-amber-200'
+                              : 'border-neutral-300 bg-white text-neutral-700 hover:border-amber-500 hover:text-amber-700'
+                          }`}
+                        >
+                          {alt}
+                        </button>
+                      ))}
+                    </form>
+                  );
+                })() : editableCluster && contextStatus ? (
                   <button
                     type="button"
                     title="Clicca per correggere la parola riconosciuta"

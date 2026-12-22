@@ -184,23 +184,6 @@ const STRENGTH_PROFILES: Record<BeautifyStrength, StrengthProfile> = {
     nibContrast: 0.22,
     taperTips: 0.16,
   },
-  medium: {
-    maxTiltDeg: 18,
-    deskewGain: 0.68,
-    slantGain: 0.14,
-    baselineGain: 0.38,
-    heightGain: 0.32,
-    outlierGain: 0.86,
-    spacingGain: 0.08,
-    glyphSynthGain: 0,
-    offlineMaxDist: 0,
-    idealizeOvalGain: 0.42,
-    fairingPasses: 2,
-    rdpEps: 0.44,
-    subdiv: 12,
-    nibContrast: 0.46,
-    taperTips: 0.34,
-  },
   strong: {
     maxTiltDeg: 28,
     deskewGain: 0.96,
@@ -482,20 +465,23 @@ function tryIdealizeStraightOperator(
     maxD = Math.max(maxD, perpendicularDistance(pts[i], a, b));
   }
   // Strict straightness check so curved letters are NEVER flattened into random lines
-  const straightEnough = arc / chord <= 1.025 && maxD <= chord * 0.045;
+  const isHorizontalish = (() => {
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    const snapThresh = (12 * Math.PI) / 180;
+    return Math.abs(angle) <= snapThresh || Math.abs(Math.abs(angle) - Math.PI) <= snapThresh;
+  })();
+  const maxArcRatio = isHorizontalish ? 1.045 : 1.028;
+  const maxDistRatio = isHorizontalish ? 0.06 : 0.048;
+  const straightEnough = arc / chord <= maxArcRatio && maxD <= chord * maxDistRatio;
   if (!straightEnough && !isExplicitOperator) return null;
   if (arc / chord > 1.08 || maxD > chord * 0.1) return null;
 
   let endX = b.x;
   let endY = b.y;
-  const angle = Math.atan2(b.y - a.y, b.x - a.x);
-  const snapThresh = (10 * Math.PI) / 180;
-  if (Math.abs(angle) <= snapThresh || Math.abs(Math.abs(angle) - Math.PI) <= snapThresh) {
+  if (isHorizontalish) {
     const dir = b.x >= a.x ? 1 : -1;
     endX = a.x + dir * chord * gain + (b.x - (a.x + dir * chord)) * (1 - gain);
     endY = a.y * gain + b.y * (1 - gain);
-  } else {
-    return null;
   }
 
   const steps = 8;
@@ -684,7 +670,7 @@ function reconstructCalligraphicBezier(
       const ty = dy / len;
 
       const cross = Math.abs(tx * nibNy - ty * nibNx);
-      const nibTarget = Math.min(Math.max(0.5 + 0.36 * cross + 0.3 * ty, 0.2), 1.0);
+      const nibTarget = Math.min(Math.max(0.34 + 0.42 * cross + 0.36 * ty, 0.2), 1.0);
       const baseP = p1.pressure * omt + p2.pressure * t;
       const modulated = Math.min(Math.max(baseP * (1 - contrast) + nibTarget * contrast, 0.18), 1.0);
 
@@ -1163,7 +1149,7 @@ function regularizeHorizontalWordSpacing(
  */
 export function beautifyCluster(
   strokes: readonly ClusterInputStroke[],
-  strength: BeautifyStrength = 'medium',
+  strength: BeautifyStrength = 'weak',
   semanticHints?: readonly StrokeSemanticHint[],
   referenceXHeight?: number,
 ): Array<{ id: number; points: StrokePoint[] }> {
@@ -1172,7 +1158,7 @@ export function beautifyCluster(
 
 export function beautifyClusterWithGlyphs(
   strokes: readonly ClusterInputStroke[],
-  strength: BeautifyStrength = 'medium',
+  strength: BeautifyStrength = 'weak',
   semanticHints?: readonly StrokeSemanticHint[],
   referenceXHeight?: number,
 ): { updates: Array<{ id: number; points: StrokePoint[] }>; recognized: string } {
@@ -1181,7 +1167,7 @@ export function beautifyClusterWithGlyphs(
 
 function beautifyClusterInternal(
   strokes: readonly ClusterInputStroke[],
-  strength: BeautifyStrength = 'medium',
+  strength: BeautifyStrength = 'weak',
   semanticHints?: readonly StrokeSemanticHint[],
   referenceXHeight?: number,
   collectRecognized = false,
@@ -2895,6 +2881,8 @@ function beautifyClusterInternal(
     if (isLikelyDot || prof.baselineGain <= 0) continue;
 
     const aspectWOverH = w / Math.max(h, 1);
+    // Keep slightly tilted horizontal crossbars (T, A, E, F, H, -) at their drawn height instead of snapping down to the baseline.
+    if (aspectWOverH >= 2.2 && h < xHeight * 0.45) continue;
     const isExtremeTallStem = h > xHeight * 1.95 && aspectWOverH < 0.32;
     const isOversizedGlyph =
       (h > xHeight * 1.72 && aspectWOverH >= 0.34) || h > xHeight * 1.95;
@@ -2965,11 +2953,19 @@ function beautifyClusterInternal(
     const hint = hintMap.get(s.id);
     const idealBar = tryIdealizeStraightOperator(
       pts,
-      hint?.role === 'operator' ? prof.baselineGain : prof.baselineGain * 0.5,
+      hint?.role === 'operator' ? prof.baselineGain : prof.baselineGain * 0.78,
       hint?.role === 'operator',
     );
     if (idealBar) {
-      return { id: s.id, points: idealBar };
+      return {
+        id: s.id,
+        points: reconstructCalligraphicBezier(
+          idealBar,
+          prof.subdiv,
+          prof.nibContrast,
+          prof.taperTips,
+        ),
+      };
     }
 
     const idealOval = tryIdealizeOval(pts, prof.idealizeOvalGain);
@@ -3049,7 +3045,7 @@ export function synthesizeClusterWordsFromAi(
   // Weak and Medium faithfully polish the user's authentic strokes without replacing
   // letterforms or re-pairing crossbars onto neighboring letters. Full synthetic
   // replacement is reserved for Strong mode.
-  if (strength === 'weak' || strength === 'medium') {
+  if (strength === 'weak') {
     const polished = beautifyCluster(strokes, strength, hints, referenceXHeight);
     return {
       updates: polished.map((r) => ({ id: r.id, points: r.points, hint: hintMap.get(r.id) })),

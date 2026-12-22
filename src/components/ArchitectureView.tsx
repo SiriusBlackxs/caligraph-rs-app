@@ -26,7 +26,7 @@ const PIPELINE_STAGES = [
     index: '04',
     title: 'Clustering Asincrono, Rete Locale Int8 & Motore Calligrafico',
     detail:
-      'Un worker thread dedicato su crossbeam-channel raggruppa i tratti vicini nello spazio/tempo e li classifica tramite MLP locale Int8 fuso con DTW e decodifica lessicale Viterbi IT/EN. beautify_cluster applica deskew locale, normalizzazione outlier, morphing progressivo Debole/Medio/Forte e ricostruzione CubicBez con modulazione del pennino a 35°.',
+      'Un worker thread dedicato su crossbeam-channel raggruppa i tratti vicini nello spazio/tempo e li classifica tramite MLP locale Int8 fuso con DTW e decodifica lessicale Viterbi IT/EN. beautify_cluster applica deskew locale, normalizzazione outlier, modalità Debole/Forte e ricostruzione CubicBez con modulazione del pennino a 35°.',
     module: 'src/clustering.rs · src/local_nn.rs · src/lexicon.rs · src/calligraphy.rs',
   },
   {

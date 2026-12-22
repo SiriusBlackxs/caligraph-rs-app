@@ -349,6 +349,24 @@ const LEXICON_WORDS: ReadonlySet<string> = new Set(
   RAW_WORDS.trim().split(/\s+/).filter(Boolean),
 );
 
+const ITALIAN_ELISION_PREFIX_RE = /^(?:l|d|c|s|m|t|v|n|un|dell|all|nell|sull|dall|quell|quest|bell|buon|sant)['’]/i;
+
+/**
+ * Checks whether a single word token (or its stem after a common Italian elision)
+ * exists in the built-in zero-cost IT/EN dictionary.
+ */
+export function isKnownLexiconWord(rawWord: string): boolean {
+  const cleaned = rawWord
+    .trim()
+    .toLowerCase()
+    .replace(/^[^a-zàèéìòù]+|[^a-zàèéìòù]+$/g, '');
+  if (!cleaned) return false;
+  if (LEXICON_WORDS.has(cleaned)) return true;
+  const stripped = cleaned.replace(ITALIAN_ELISION_PREFIX_RE, '');
+  if (stripped && stripped !== cleaned && LEXICON_WORDS.has(stripped)) return true;
+  return false;
+}
+
 const HIGH_FREQ_BIGRAMS: ReadonlySet<string> = new Set([
   'la', 'le', 'li', 'lo', 'al', 'el', 'il', 'ol', 'ul',
   'ra', 're', 'ri', 'ro', 'ru', 'ar', 'er', 'ir', 'or', 'ur',

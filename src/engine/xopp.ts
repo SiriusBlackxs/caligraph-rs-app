@@ -1,5 +1,12 @@
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
-import type { CanvasBackground, CanvasStroke, SmartNote, StrokePoint } from './types';
+import type {
+  CanvasBackground,
+  CanvasStroke,
+  NotebookPage,
+  SmartNote,
+  StrokeLineStyle,
+  StrokePoint,
+} from './types';
 
 function escapeXml(raw: string): string {
   return raw
@@ -8,6 +15,15 @@ function escapeXml(raw: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
+}
+
+function unescapeXml(raw: string): string {
+  return raw
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 function normalizeHexRgba(hex: string, defaultAlpha = 'ff'): string {
@@ -29,7 +45,29 @@ function normalizeHexRgba(hex: string, defaultAlpha = 'ff'): string {
   return `#111827${defaultAlpha}`;
 }
 
-export function buildXoppXml(
+function mapLineStyleToXopp(lineStyle?: StrokeLineStyle): string {
+  if (lineStyle === 'dashed') return 'dash';
+  if (lineStyle === 'dotted') return 'dot';
+  return '';
+}
+
+function mapXoppToLineStyle(raw?: string): StrokeLineStyle | undefined {
+  if (!raw) return undefined;
+  const low = raw.trim().toLowerCase();
+  if (low === 'dash' || low === 'dashed' || low === 'dashdot') return 'dashed';
+  if (low === 'dot' || low === 'dotted') return 'dotted';
+  return undefined;
+}
+
+function resolveBgAttrs(bg: CanvasBackground): { bgStyle: string; bgColor: string } {
+  if (bg === 'dark') return { bgStyle: 'plain', bgColor: '#111318ff' };
+  if (bg === 'dotted') return { bgStyle: 'dotted', bgColor: '#fcfbf7ff' };
+  if (bg === 'lined') return { bgStyle: 'lined', bgColor: '#faf9f5ff' };
+  if (bg === 'graph') return { bgStyle: 'graph', bgColor: '#fcfbf7ff' };
+  return { bgStyle: 'plain', bgColor: '#ffffffff' };
+}
+
+function buildXoppPageXml(
   strokes: readonly CanvasStroke[],
   bg: CanvasBackground,
   smartNotes?: readonly SmartNote[],
@@ -63,27 +101,9 @@ export function buildXoppXml(
 
   const pageW = Math.max(maxX - minX, 595.276);
   const pageH = Math.max(maxY - minY, 841.89);
-
-  let bgStyle = 'plain';
-  let bgColor = '#ffffffff';
-  if (bg === 'dark') {
-    bgStyle = 'plain';
-    bgColor = '#111318ff';
-  } else if (bg === 'dotted') {
-    bgStyle = 'dotted';
-    bgColor = '#fcfbf7ff';
-  } else if (bg === 'lined') {
-    bgStyle = 'lined';
-    bgColor = '#faf9f5ff';
-  } else if (bg === 'graph') {
-    bgStyle = 'graph';
-    bgColor = '#fcfbf7ff';
-  }
+  const { bgStyle, bgColor } = resolveBgAttrs(bg);
 
   const lines: string[] = [
-    '<?xml version="1.0" standalone="no"?>',
-    '<xournal creator="caligraph-rs 0.1.0" fileversion="4">',
-    '<title>caligraph-rs note</title>',
     `<page width="${pageW.toFixed(2)}" height="${pageH.toFixed(2)}">`,
     `<background type="solid" color="${bgColor}" style="${bgStyle}"/>`,
     '<layer>',
@@ -96,17 +116,28 @@ export function buildXoppXml(
     if (validPts.length === 0) continue;
     const isHl = s.tool === 'highlighter';
     const toolAttr = isHl ? 'highlighter' : 'pen';
-    const alphaHex = isHl ? '66' : 'ff';
-    const widthScale = isHl ? 3.8 : 1;
+    const hlOpacity = Math.max(0.18, Math.min(0.95, s.opacity ?? 0.4));
+    const alphaHex = isHl
+      ? Math.round(hlOpacity * 255)
+          .toString(16)
+          .padStart(2, '0')
+      : 'ff';
+    const hlWidth = s.baseWidth >= 8 ? s.baseWidth : s.baseWidth * 4.5;
     const rgba = normalizeHexRgba(s.color, alphaHex);
+    const xoppStyle = !isHl ? mapLineStyleToXopp(s.lineStyle) : '';
+    const styleAttr = xoppStyle ? ` style="${xoppStyle}"` : '';
     const widths = validPts
-      .map((p) => Math.max(s.baseWidth * widthScale * p.pressure, 0.5).toFixed(2))
+      .map((p) =>
+        isHl
+          ? Math.max(hlWidth, 8).toFixed(2)
+          : Math.max(s.baseWidth * p.pressure, 0.5).toFixed(2),
+      )
       .join(' ');
     const coords = validPts
       .map((p) => `${(p.x - minX).toFixed(2)} ${(p.y - minY).toFixed(2)}`)
       .join(' ');
     lines.push(
-      `<stroke tool="${toolAttr}" ts="0" fn="" color="${rgba}" width="${widths}">${coords}</stroke>`,
+      `<stroke tool="${toolAttr}" ts="0" fn="" color="${rgba}"${styleAttr} width="${widths}">${coords}</stroke>`,
     );
   }
 
@@ -121,8 +152,37 @@ export function buildXoppXml(
     );
   }
 
-  lines.push('</layer>', '</page>', '</xournal>');
-  return lines.join('\n') + '\n';
+  lines.push('</layer>', '</page>');
+  return lines.join('\n');
+}
+
+export function buildXoppXml(
+  strokes: readonly CanvasStroke[],
+  bg: CanvasBackground,
+  smartNotes?: readonly SmartNote[],
+): string {
+  return [
+    '<?xml version="1.0" standalone="no"?>',
+    '<xournal creator="caligraph-rs 0.1.0" fileversion="4">',
+    '<title>caligraph-rs note</title>',
+    buildXoppPageXml(strokes, bg, smartNotes),
+    '</xournal>',
+  ].join('\n') + '\n';
+}
+
+export function buildNotebookXoppXml(
+  pages: ReadonlyArray<Pick<NotebookPage, 'strokes' | 'smartNotes'>>,
+  bg: CanvasBackground,
+  title = 'caligraph-rs note',
+): string {
+  const safePages = pages.length > 0 ? pages : [{ strokes: [], smartNotes: [] }];
+  return [
+    '<?xml version="1.0" standalone="no"?>',
+    '<xournal creator="caligraph-rs 0.1.0" fileversion="4">',
+    `<title>${escapeXml(title || 'caligraph-rs note')}</title>`,
+    ...safePages.map((pg) => buildXoppPageXml(pg.strokes, bg, pg.smartNotes)),
+    '</xournal>',
+  ].join('\n') + '\n';
 }
 
 export function encodeXoppGzip(
@@ -131,6 +191,15 @@ export function encodeXoppGzip(
   smartNotes?: readonly SmartNote[],
 ): Uint8Array {
   const xml = buildXoppXml(strokes, bg, smartNotes);
+  return gzipSync(strToU8(xml));
+}
+
+export function encodeNotebookXoppGzip(
+  pages: ReadonlyArray<Pick<NotebookPage, 'strokes' | 'smartNotes'>>,
+  bg: CanvasBackground,
+  title = 'caligraph-rs note',
+): Uint8Array {
+  const xml = buildNotebookXoppXml(pages, bg, title);
   return gzipSync(strToU8(xml));
 }
 
@@ -174,10 +243,54 @@ function parseAttr(attrs: string, name: string): string | undefined {
   return m?.[1];
 }
 
+export interface ImportedXoppPage {
+  strokes: CanvasStroke[];
+  smartNotes: SmartNote[];
+}
+
 interface ImportedXoppDocument {
   background: CanvasBackground;
   strokes: CanvasStroke[];
+  pages: ImportedXoppPage[];
   pageCount: number;
+}
+
+function centerPageContent(strokes: CanvasStroke[], smartNotes: SmartNote[]): void {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const s of strokes) {
+    for (const p of s.displayPoints) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+  }
+  for (const n of smartNotes) {
+    if (n.x < minX) minX = n.x;
+    if (n.y < minY) minY = n.y;
+    if (n.x > maxX) maxX = n.x;
+    if (n.y > maxY) maxY = n.y;
+  }
+  if (!Number.isFinite(minX)) return;
+  const cx = 0.5 * (minX + maxX);
+  const cy = 0.5 * (minY + maxY);
+  for (const s of strokes) {
+    for (const p of s.rawPoints) {
+      p.x -= cx;
+      p.y -= cy;
+    }
+    for (const p of s.displayPoints) {
+      p.x -= cx;
+      p.y -= cy;
+    }
+  }
+  for (const n of smartNotes) {
+    n.x -= cx;
+    n.y -= cy;
+  }
 }
 
 function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
@@ -202,15 +315,14 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     }
   }
 
-  const strokes: CanvasStroke[] = [];
   let nextId = startStrokeId;
-  let pageCount = 0;
+  let nextNoteId = 1;
+  const pages: ImportedXoppPage[] = [];
 
-  const pageRe = /<page\b([^>]*)>([\s\S]*?)<\/page>/gi;
-  let pageMatch: RegExpExecArray | null;
-  let pageOffsetY = 0;
+  const extractBlock = (block: string): ImportedXoppPage => {
+    const pageStrokes: CanvasStroke[] = [];
+    const pageNotes: SmartNote[] = [];
 
-  const extractPageStrokes = (block: string, offsetY: number) => {
     const strokeRe = /<stroke\b([^>]*)>([\s\S]*?)<\/stroke>/gi;
     let m: RegExpExecArray | null;
     while ((m = strokeRe.exec(block)) !== null) {
@@ -220,18 +332,30 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
 
       const toolAttr = (parseAttr(attrs, 'tool') ?? 'pen').toLowerCase();
       const isHl = toolAttr === 'highlighter';
-      const color = parseXoppColor(parseAttr(attrs, 'color'));
+      const rawColorAttr = parseAttr(attrs, 'color');
+      const color = parseXoppColor(rawColorAttr);
+      const importedLineStyle = !isHl ? mapXoppToLineStyle(parseAttr(attrs, 'style')) : undefined;
+      let importedOpacity: number | undefined;
+      if (isHl && rawColorAttr) {
+        const trimmedColor = rawColorAttr.trim().toLowerCase();
+        if (/^#[0-9a-f]{8}$/.test(trimmedColor)) {
+          const alphaByte = Number.parseInt(trimmedColor.slice(7, 9), 16);
+          if (Number.isFinite(alphaByte)) {
+            importedOpacity = Math.max(0.18, Math.min(0.65, Number((alphaByte / 255).toFixed(2))));
+          }
+        }
+      }
       const widthTokens = (parseAttr(attrs, 'width') ?? '2.4')
         .trim()
         .split(/\s+/)
         .map(Number)
         .filter((n) => Number.isFinite(n) && n > 0);
       const peakWidth =
-        widthTokens.length > 0 ? Math.max(...widthTokens) : 2.4;
+        widthTokens.length > 0 ? Math.max(...widthTokens) : isHl ? 22 : 2.4;
       const nominalWidth = widthTokens[0] ?? peakWidth;
       const baseWidth = isHl
-        ? Math.max(peakWidth / 3.8, 2.0)
-        : Math.min(Math.max(peakWidth, 1.5), 6.0);
+        ? Math.min(Math.max(peakWidth, 8), 60)
+        : Math.min(Math.max(peakWidth, 1.5), 8.0);
 
       const rawTokens = body.split(/\s+/);
       const pts: StrokePoint[] = [];
@@ -240,22 +364,22 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
         const yRaw = Number(rawTokens[i + 1]);
         if (!Number.isFinite(x) || !Number.isFinite(yRaw)) continue;
         const pIdx = pts.length;
-        const y = yRaw + offsetY;
         const wSample = widthTokens[pIdx] ?? nominalWidth;
-        const pressure = Math.min(
-          Math.max(wSample / Math.max(baseWidth * (isHl ? 3.8 : 1), 0.5), 0.2),
-          1.0,
-        );
-        pts.push({ x, y, pressure, t_s: pIdx * 0.008 });
+        const pressure = isHl
+          ? 0.65
+          : Math.min(Math.max(wSample / Math.max(baseWidth, 0.5), 0.2), 1.0);
+        pts.push({ x, y: yRaw, pressure, t_s: pIdx * 0.008 });
       }
       if (pts.length < 2) continue;
 
-      strokes.push({
+      pageStrokes.push({
         id: nextId++,
         mode: 'freehand',
         tool: isHl ? 'highlighter' : 'pen',
         color,
         baseWidth,
+        ...(importedOpacity !== undefined ? { opacity: importedOpacity } : {}),
+        ...(importedLineStyle ? { lineStyle: importedLineStyle } : {}),
         rawPoints: pts,
         displayPoints: pts.map((p) => ({ ...p })),
         isBeautified: false,
@@ -263,50 +387,58 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
         usedSyntheticPressure: false,
       });
     }
+
+    const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
+    let tm: RegExpExecArray | null;
+    while ((tm = textRe.exec(block)) !== null) {
+      const attrs = tm[1];
+      const text = unescapeXml(tm[2]).trim();
+      if (!text) continue;
+      const x = Number(parseAttr(attrs, 'x') ?? 0);
+      const y = Number(parseAttr(attrs, 'y') ?? 0);
+      const rawSize = Number(parseAttr(attrs, 'size') ?? 20);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const fontSize = Math.max(16, Math.min(72, Number.isFinite(rawSize) ? rawSize / 0.65 : 32));
+      const color = parseXoppColor(parseAttr(attrs, 'color'));
+      const id = nextNoteId++;
+      pageNotes.push({
+        id,
+        clusterId: id,
+        text,
+        x,
+        y,
+        fontSize,
+        maxWidth: Math.max(200, text.length * fontSize * 0.58),
+        angleRad: 0,
+        color,
+        sourceStrokeIds: [],
+      });
+    }
+
+    return { strokes: pageStrokes, smartNotes: pageNotes };
   };
 
+  const pageRe = /<page\b([^>]*)>([\s\S]*?)<\/page>/gi;
+  let pageMatch: RegExpExecArray | null;
   while ((pageMatch = pageRe.exec(xml)) !== null) {
-    pageCount++;
-    const pageAttrs = pageMatch[1];
-    const pageH = Number(parseAttr(pageAttrs, 'height') ?? 841.89);
-    extractPageStrokes(pageMatch[2], pageOffsetY);
-    pageOffsetY += Number.isFinite(pageH) && pageH > 100 ? pageH + 40 : 880;
+    const pg = extractBlock(pageMatch[2]);
+    centerPageContent(pg.strokes, pg.smartNotes);
+    pages.push(pg);
   }
 
-  if (pageCount === 0) {
-    extractPageStrokes(xml, 0);
-    pageCount = 1;
+  if (pages.length === 0) {
+    const pg = extractBlock(xml);
+    centerPageContent(pg.strokes, pg.smartNotes);
+    pages.push(pg);
   }
 
-  // Center imported document bounding box on canvas viewport origin (0, 0)
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const s of strokes) {
-    for (const p of s.displayPoints) {
-      if (p.x < minX) minX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y > maxY) maxY = p.y;
-    }
-  }
-  if (Number.isFinite(minX)) {
-    const cx = 0.5 * (minX + maxX);
-    const cy = 0.5 * (minY + maxY);
-    for (const s of strokes) {
-      for (const p of s.rawPoints) {
-        p.x -= cx;
-        p.y -= cy;
-      }
-      for (const p of s.displayPoints) {
-        p.x -= cx;
-        p.y -= cy;
-      }
-    }
-  }
-
-  return { background: detectedBg, strokes, pageCount };
+  const allStrokes = pages.flatMap((p) => p.strokes);
+  return {
+    background: detectedBg,
+    strokes: allStrokes,
+    pages,
+    pageCount: pages.length,
+  };
 }
 
 export function importXoppGzip(
@@ -316,4 +448,3 @@ export function importXoppGzip(
   const xml = decodeXoppGzip(bytes);
   return parseXoppXml(xml, startStrokeId);
 }
-

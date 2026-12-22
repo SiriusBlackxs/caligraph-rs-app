@@ -188,14 +188,20 @@ function renderPageToCanvas(options: RenderPageOptions): HTMLCanvasElement {
     drawRibbonOnCanvas(
       ctx,
       s.displayPoints,
-      s.baseWidth * 3.8,
+      s.baseWidth >= 8 ? s.baseWidth : s.baseWidth * 4.5,
       s.color,
       1,
       0,
       0,
       centerX,
       centerY,
-      0.34,
+      s.opacity ?? 0.4,
+      undefined,
+      undefined,
+      {
+        isHighlighter: true,
+        compositeOp: background === 'dark' ? 'screen' : 'multiply',
+      },
     );
   }
 
@@ -220,7 +226,21 @@ function renderPageToCanvas(options: RenderPageOptions): HTMLCanvasElement {
     ) {
       continue;
     }
-    drawRibbonOnCanvas(ctx, s.displayPoints, s.baseWidth, s.color, 1, 0, 0, centerX, centerY, 1);
+    drawRibbonOnCanvas(
+      ctx,
+      s.displayPoints,
+      s.baseWidth,
+      s.color,
+      1,
+      0,
+      0,
+      centerX,
+      centerY,
+      1,
+      undefined,
+      undefined,
+      s.lineStyle && s.lineStyle !== 'solid' ? { lineStyle: s.lineStyle } : undefined,
+    );
   }
 
   for (const note of smartNotes) {

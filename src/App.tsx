@@ -22,7 +22,7 @@ import type {
   NoteFontStyle,
   SmartNote,
 } from './engine/types';
-import { encodeXoppGzip, importXoppGzip } from './engine/xopp';
+import { encodeNotebookXoppGzip, importXoppGzip } from './engine/xopp';
 
 type ActiveTab = 'canvas' | 'ai' | 'rust' | 'arch';
 
@@ -53,7 +53,7 @@ interface LegacySavedNotebook {
 
 const VALID_BACKGROUNDS = new Set<CanvasBackground>(['dark', 'paper', 'dotted', 'lined', 'graph']);
 const VALID_MODES = new Set<DrawMode>(['calligraphy', 'freehand']);
-const VALID_STRENGTHS = new Set<BeautifyStrength>(['weak', 'medium', 'strong']);
+const VALID_STRENGTHS = new Set<BeautifyStrength>(['weak', 'strong']);
 const VALID_NOTE_STYLES = new Set<NoteFontStyle>(['caveat', 'kalam', 'cormorant']);
 
 function genId(prefix: string): string {
@@ -101,11 +101,21 @@ function sanitizeSmartNotes(raw: unknown): SmartNote[] {
     (n): n is SmartNote =>
       Boolean(n) &&
       typeof n.id === 'number' &&
+      Number.isFinite(n.id) &&
       typeof n.clusterId === 'number' &&
+      Number.isFinite(n.clusterId) &&
       typeof n.text === 'string' &&
       typeof n.x === 'number' &&
+      Number.isFinite(n.x) &&
       typeof n.y === 'number' &&
+      Number.isFinite(n.y) &&
       typeof n.fontSize === 'number' &&
+      Number.isFinite(n.fontSize) &&
+      typeof n.maxWidth === 'number' &&
+      Number.isFinite(n.maxWidth) &&
+      typeof n.angleRad === 'number' &&
+      Number.isFinite(n.angleRad) &&
+      typeof n.color === 'string' &&
       Array.isArray(n.sourceStrokeIds),
   );
 }
@@ -143,57 +153,64 @@ function createDefaultLibrary(): SavedLibraryV2 {
   };
 }
 
+function parseSavedLibraryPayload(raw: unknown): SavedLibraryV2 | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const parsed = raw as Partial<SavedLibraryV2>;
+  if (!Array.isArray(parsed.notebooks) || parsed.notebooks.length === 0) return null;
+  const cleanNotebooks: Notebook[] = [];
+  for (const nb of parsed.notebooks) {
+    if (!nb || typeof nb !== 'object' || typeof nb.id !== 'string' || !Array.isArray(nb.pages)) {
+      continue;
+    }
+    const cleanPages: NotebookPage[] = nb.pages
+      .filter((pg) => pg && typeof pg === 'object' && typeof pg.id === 'string' && isValidStrokeArray(pg.strokes))
+      .map((pg, idx) => ({
+        id: pg.id,
+        title: typeof pg.title === 'string' && pg.title.trim() ? pg.title : `Pagina ${idx + 1}`,
+        strokes: pg.strokes,
+        smartNotes: sanitizeSmartNotes(pg.smartNotes),
+        ...(typeof pg.backgroundImage === 'string' && pg.backgroundImage.startsWith('data:image/')
+          ? { backgroundImage: pg.backgroundImage }
+          : {}),
+      }));
+    if (cleanPages.length === 0) continue;
+    cleanNotebooks.push({
+      id: nb.id,
+      title: typeof nb.title === 'string' && nb.title.trim() ? nb.title : 'Quaderno',
+      updatedAt: typeof nb.updatedAt === 'number' ? nb.updatedAt : Date.now(),
+      background: nb.background && VALID_BACKGROUNDS.has(nb.background) ? nb.background : 'dark',
+      mode: nb.mode && VALID_MODES.has(nb.mode) ? nb.mode : 'calligraphy',
+      strength: nb.strength && VALID_STRENGTHS.has(nb.strength) ? nb.strength : 'strong',
+      noteStyle: nb.noteStyle && VALID_NOTE_STYLES.has(nb.noteStyle) ? nb.noteStyle : 'caveat',
+      showOriginalInk: Boolean(nb.showOriginalInk),
+      pages: cleanPages,
+    });
+  }
+  if (cleanNotebooks.length === 0) return null;
+  const activeNb =
+    cleanNotebooks.find((n) => n.id === parsed.activeNotebookId) ?? cleanNotebooks[0];
+  const activePg =
+    activeNb.pages.find((p) => p.id === parsed.activePageId) ?? activeNb.pages[0];
+  const rawDelay =
+    typeof parsed.settleDelayMs === 'number' && Number.isFinite(parsed.settleDelayMs)
+      ? parsed.settleDelayMs
+      : DEFAULT_SETTLE_DELAY_MS;
+  return {
+    activeNotebookId: activeNb.id,
+    activePageId: activePg.id,
+    contextAiEnabled:
+      typeof parsed.contextAiEnabled === 'boolean' ? parsed.contextAiEnabled : true,
+    settleDelayMs: Math.min(Math.max(rawDelay, 500), 3500),
+    notebooks: cleanNotebooks,
+  };
+}
+
 function loadSavedLibrary(): SavedLibraryV2 {
   try {
     const rawV2 = window.localStorage.getItem(STORAGE_KEY_V2);
     if (rawV2) {
-      const parsed = JSON.parse(rawV2) as Partial<SavedLibraryV2>;
-      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.notebooks) && parsed.notebooks.length > 0) {
-        const cleanNotebooks: Notebook[] = [];
-        for (const nb of parsed.notebooks) {
-          if (!nb || typeof nb !== 'object' || typeof nb.id !== 'string' || !Array.isArray(nb.pages)) {
-            continue;
-          }
-          const cleanPages: NotebookPage[] = nb.pages
-            .filter((pg) => pg && typeof pg === 'object' && typeof pg.id === 'string' && isValidStrokeArray(pg.strokes))
-            .map((pg, idx) => ({
-              id: pg.id,
-              title: typeof pg.title === 'string' && pg.title.trim() ? pg.title : `Pagina ${idx + 1}`,
-              strokes: pg.strokes,
-              smartNotes: sanitizeSmartNotes(pg.smartNotes),
-            }));
-          if (cleanPages.length === 0) continue;
-          cleanNotebooks.push({
-            id: nb.id,
-            title: typeof nb.title === 'string' && nb.title.trim() ? nb.title : 'Quaderno',
-            updatedAt: typeof nb.updatedAt === 'number' ? nb.updatedAt : Date.now(),
-            background: nb.background && VALID_BACKGROUNDS.has(nb.background) ? nb.background : 'dark',
-            mode: nb.mode && VALID_MODES.has(nb.mode) ? nb.mode : 'calligraphy',
-            strength: nb.strength && VALID_STRENGTHS.has(nb.strength) ? nb.strength : 'strong',
-            noteStyle: nb.noteStyle && VALID_NOTE_STYLES.has(nb.noteStyle) ? nb.noteStyle : 'caveat',
-            showOriginalInk: Boolean(nb.showOriginalInk),
-            pages: cleanPages,
-          });
-        }
-        if (cleanNotebooks.length > 0) {
-          const activeNb =
-            cleanNotebooks.find((n) => n.id === parsed.activeNotebookId) ?? cleanNotebooks[0];
-          const activePg =
-            activeNb.pages.find((p) => p.id === parsed.activePageId) ?? activeNb.pages[0];
-          const rawDelay =
-            typeof parsed.settleDelayMs === 'number' && Number.isFinite(parsed.settleDelayMs)
-              ? parsed.settleDelayMs
-              : DEFAULT_SETTLE_DELAY_MS;
-          return {
-            activeNotebookId: activeNb.id,
-            activePageId: activePg.id,
-            contextAiEnabled:
-              typeof parsed.contextAiEnabled === 'boolean' ? parsed.contextAiEnabled : true,
-            settleDelayMs: Math.min(Math.max(rawDelay, 500), 3500),
-            notebooks: cleanNotebooks,
-          };
-        }
-      }
+      const restored = parseSavedLibraryPayload(JSON.parse(rawV2));
+      if (restored) return restored;
     }
 
     // Migrate legacy single-page notebook cleanly
@@ -253,8 +270,10 @@ export default function App() {
   const initialRef = useRef<{ lib: SavedLibraryV2; payloads: AiClusterPayload[] } | null>(null);
   if (initialRef.current === null) {
     const lib = typeof window !== 'undefined' ? loadSavedLibrary() : createDefaultLibrary();
-    const activeNb = lib.notebooks[0];
-    const activePg = activeNb.pages[0];
+    const activeNb =
+      lib.notebooks.find((n) => n.id === lib.activeNotebookId) ?? lib.notebooks[0];
+    const activePg =
+      activeNb.pages.find((p) => p.id === lib.activePageId) ?? activeNb.pages[0];
     const demo = activePg.strokes.filter((s) => !s.deleted && s.mode === 'calligraphy');
     const payloads =
       demo.length > 0
@@ -374,6 +393,11 @@ export default function App() {
     (showOriginalInk: boolean) => updateActiveNotebook((nb) => ({ ...nb, showOriginalInk })),
     [updateActiveNotebook],
   );
+  const setBackgroundImage = useCallback(
+    (backgroundImage: string | undefined) =>
+      updateActivePage((pg) => ({ ...pg, backgroundImage })),
+    [updateActivePage],
+  );
 
   // Persist multi-notebook library to localStorage (debounced, active strokes only)
   useEffect(() => {
@@ -466,13 +490,17 @@ export default function App() {
     (notebookId: string) => {
       const target = notebooks.find((n) => n.id === notebookId);
       if (!target) return;
+      if (target.id === activeNotebookId) {
+        setNotebooksOpen(false);
+        return;
+      }
       historyRef.current.clear();
       setActiveNotebookId(target.id);
       setActivePageId(target.pages[0].id);
       setDocGeneration((g) => g + 1);
       setNotebooksOpen(false);
     },
-    [notebooks],
+    [activeNotebookId, notebooks],
   );
 
   const handleCreateNotebook = useCallback(() => {
@@ -520,11 +548,15 @@ export default function App() {
     [activeNotebook.id, notebooks],
   );
 
-  const handleSelectPage = useCallback((pageId: string) => {
-    historyRef.current.clear();
-    setActivePageId(pageId);
-    setDocGeneration((g) => g + 1);
-  }, []);
+  const handleSelectPage = useCallback(
+    (pageId: string) => {
+      if (pageId === activePageId) return;
+      historyRef.current.clear();
+      setActivePageId(pageId);
+      setDocGeneration((g) => g + 1);
+    },
+    [activePageId],
+  );
 
   const handleAddPage = useCallback(() => {
     const pgId = genId('pg');
@@ -572,13 +604,22 @@ export default function App() {
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
       const doc = importXoppGzip(buf, 100);
-      if (doc.strokes.length === 0) {
+      const totalItems = doc.pages.reduce(
+        (acc, p) => acc + p.strokes.length + p.smartNotes.length,
+        0,
+      );
+      if (totalItems === 0) {
         setImportNotice('Nessun tratto trovato nel file .xopp');
         return;
       }
       historyRef.current.clear();
       const nbId = genId('nb');
-      const pgId = genId('pg');
+      const importedPages: NotebookPage[] = doc.pages.map((pg, idx) => ({
+        id: genId('pg'),
+        title: `Pagina ${idx + 1}`,
+        strokes: pg.strokes,
+        smartNotes: pg.smartNotes,
+      }));
       const importedTitle = file.name.replace(/\.(xopp|xoj|xml)$/i, '') || 'Importato';
       setNotebooks((prev) => [
         ...prev,
@@ -588,21 +629,14 @@ export default function App() {
           updatedAt: Date.now(),
           background: doc.background,
           mode: 'freehand',
-          strength: 'medium',
+          strength: 'weak',
           noteStyle: 'caveat',
           showOriginalInk: false,
-          pages: [
-            {
-              id: pgId,
-              title: 'Pagina 1',
-              strokes: doc.strokes,
-              smartNotes: [],
-            },
-          ],
+          pages: importedPages,
         },
       ]);
       setActiveNotebookId(nbId);
-      setActivePageId(pgId);
+      setActivePageId(importedPages[0].id);
       setAiPayloads([]);
       setDocGeneration((g) => g + 1);
       setActiveTab('canvas');
@@ -616,8 +650,12 @@ export default function App() {
 
   const handleExportXopp = useCallback(() => {
     setExportOpen(false);
-    const gz = encodeXoppGzip(activePage.strokes, activeNotebook.background, activePage.smartNotes);
-    const blob = new Blob([gz.buffer as ArrayBuffer], { type: 'application/gzip' });
+    const gz = encodeNotebookXoppGzip(
+      activeNotebook.pages,
+      activeNotebook.background,
+      activeNotebook.title,
+    );
+    const blob = new Blob([new Uint8Array(gz)], { type: 'application/gzip' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -626,7 +664,57 @@ export default function App() {
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, [activeNotebook.background, activeNotebook.title, activePage.smartNotes, activePage.strokes]);
+  }, [activeNotebook.background, activeNotebook.pages, activeNotebook.title]);
+
+  const handleExportBackup = useCallback(() => {
+    const snapshot: SavedLibraryV2 = {
+      activeNotebookId: activeNotebook.id,
+      activePageId: activePage.id,
+      contextAiEnabled,
+      settleDelayMs,
+      notebooks: notebooks.map((nb) => ({
+        ...nb,
+        pages: nb.pages.map((pg) => ({
+          ...pg,
+          strokes: pg.strokes.filter((s) => !s.deleted),
+        })),
+      })),
+    };
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `caligraph-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setImportNotice(`Backup esportato (${notebooks.length} quaderni)`);
+  }, [activeNotebook.id, activePage.id, contextAiEnabled, notebooks, settleDelayMs]);
+
+  const handleImportBackup = useCallback(async (file: File) => {
+    try {
+      const text = await file.text();
+      const restored = parseSavedLibraryPayload(JSON.parse(text));
+      if (!restored) {
+        setImportNotice('File di backup non valido');
+        return;
+      }
+      historyRef.current.clear();
+      setNotebooks(restored.notebooks);
+      setActiveNotebookId(restored.activeNotebookId);
+      setActivePageId(restored.activePageId);
+      setContextAiEnabled(restored.contextAiEnabled);
+      setSettleDelayMs(restored.settleDelayMs);
+      setAiPayloads([]);
+      setDocGeneration((g) => g + 1);
+      setNotebooksOpen(false);
+      setActiveTab('canvas');
+      setImportNotice(`Backup ripristinato (${restored.notebooks.length} quaderni)`);
+    } catch {
+      setImportNotice('Impossibile leggere il file di backup JSON');
+    }
+  }, []);
 
   const handleExportPng = useCallback(async () => {
     setExportOpen(false);
@@ -833,6 +921,8 @@ export default function App() {
           setShowOriginalInk={setShowOriginalInk}
           background={activeNotebook.background}
           setBackground={setBackground}
+          backgroundImage={activePage.backgroundImage}
+          setBackgroundImage={setBackgroundImage}
           mode={activeNotebook.mode}
           setMode={setMode}
           strength={activeNotebook.strength}
@@ -893,6 +983,8 @@ export default function App() {
           setNotebooksOpen(false);
         }}
         onDeletePage={handleDeletePage}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
       />
     </div>
   );

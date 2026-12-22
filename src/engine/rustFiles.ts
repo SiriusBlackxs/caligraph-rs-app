@@ -35,7 +35,7 @@ export const RUST_SOURCE_FILES: RustSourceFile[] = [
   { path: 'src/local_nn.rs', role: 'Rete neurale MLP locale quantizzata Int8 (190→160→73 classi, zero dipendenze ONNX)', content: localNnRs },
   { path: 'src/lexicon.rs', role: 'Decodificatore lessicale Viterbi IT/EN con bigrammi per disambiguazione parole', content: lexiconRs },
   { path: 'src/glyphs.rs', role: 'Libreria glifi Chancery Italic (inclusi accenti italiani e punteggiatura) + classificatore ibrido NN+DTW', content: glyphsRs },
-  { path: 'src/calligraphy.rs', role: 'Deskew locale, kerning ottico, morphing progressivo Debole/Medio/Forte e sintesi glifi standard', content: calligraphyRs },
+  { path: 'src/calligraphy.rs', role: 'Deskew locale, kerning ottico, modalità Debole/Forte e sintesi glifi standard', content: calligraphyRs },
   { path: 'src/history.rs', role: 'Stack Undo/Redo (calligrafia -> grezzo, gomma, spostamento selezione)', content: historyRs },
   { path: 'src/ai_bridge.rs', role: 'Bridge Unix Domain Socket JSON non bloccante per motori AI esterni', content: aiBridgeRs },
   { path: 'src/xopp.rs', role: 'Importazione ed esportazione nativa .xopp (XML compresso GZIP compatibile Xournal++)', content: xoppRs },

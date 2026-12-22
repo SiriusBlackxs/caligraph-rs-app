@@ -1,6 +1,9 @@
 export type DrawMode = 'calligraphy' | 'freehand';
 
-export type BeautifyStrength = 'weak' | 'medium' | 'strong';
+export type BeautifyStrength = 'weak' | 'strong';
+export type RecognitionLang = 'it' | 'en';
+export type SelectMode = 'rect' | 'lasso';
+export type EraserMode = 'stroke' | 'precision';
 
 export type GlyphRole =
   | 'x_height'
@@ -83,12 +86,16 @@ export interface SmartNote {
   isMath?: boolean;
 }
 
+export type StrokeLineStyle = 'solid' | 'dashed' | 'dotted';
+
 export interface CanvasStroke {
   id: number;
   mode: DrawMode;
   tool?: StrokeTool;
   color: string;
   baseWidth: number;
+  opacity?: number;
+  lineStyle?: StrokeLineStyle;
   rawPoints: StrokePoint[];
   displayPoints: StrokePoint[];
   isBeautified: boolean;
@@ -101,9 +108,34 @@ export interface CanvasStroke {
 
 export type HistoryAction =
   | { type: 'add_stroke'; id: number }
-  | { type: 'delete_strokes'; ids: number[] }
+  | { type: 'delete_strokes'; ids: number[]; removedSmartNotes?: SmartNote[] }
+  | {
+      type: 'erase_segments';
+      removedIds: number[];
+      addedIds: number[];
+      removedSmartNotes?: SmartNote[];
+    }
   | { type: 'add_smart_note'; note: SmartNote }
   | { type: 'delete_smart_note'; note: SmartNote; sourceIds: number[] }
+  | {
+      type: 'edit_smart_note';
+      id: number;
+      prevText: string;
+      nextText: string;
+      prevIsMath?: boolean;
+      nextIsMath?: boolean;
+    }
+  | {
+      type: 'style_strokes';
+      changes: Array<{
+        id: number;
+        prevColor: string;
+        nextColor: string;
+        prevWidth: number;
+        nextWidth: number;
+      }>;
+      noteColorChange?: { id: number; prevColor: string; nextColor: string };
+    }
   | { type: 'move_strokes'; ids: number[]; dx: number; dy: number }
   | {
       type: 'beautify_cluster';
@@ -114,6 +146,7 @@ export type HistoryAction =
         beautifiedPoints: StrokePoint[];
       }>;
       spawnedStrokes?: CanvasStroke[];
+      removedSmartNote?: SmartNote;
     };
 
 export interface NotebookPage {
@@ -121,6 +154,7 @@ export interface NotebookPage {
   title: string;
   strokes: CanvasStroke[];
   smartNotes: SmartNote[];
+  backgroundImage?: string;
 }
 
 export interface Notebook {

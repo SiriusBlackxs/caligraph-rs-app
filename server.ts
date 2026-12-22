@@ -25,7 +25,7 @@ interface StrokeMetaInput {
 
 interface ContextCorrectBody {
   cluster_id?: number;
-  strength?: "weak" | "medium" | "strong";
+  strength?: "weak" | "strong";
   image_base64?: string;
   strokes?: StrokeMetaInput[];
   web_hint?: string;
@@ -119,6 +119,7 @@ async function startServer() {
       width?: unknown;
       height?: unknown;
       language?: unknown;
+      pre_context?: unknown;
       strokes?: Array<{ xs?: unknown; ys?: unknown; ts?: unknown }>;
     };
     if (!Array.isArray(body.strokes) || body.strokes.length === 0) {
@@ -138,6 +139,10 @@ async function startServer() {
       typeof body.language === "string" && /^[a-z]{2}(?:-[A-Z]{2})?$/.test(body.language.trim())
         ? body.language.trim()
         : "it";
+    const preContext =
+      typeof body.pre_context === "string"
+        ? sanitizeAiText(body.pre_context).slice(-80)
+        : "";
 
     const ink: number[][][] = [];
     for (const s of body.strokes.slice(0, 64)) {
@@ -187,6 +192,7 @@ async function startServer() {
                 },
                 ink,
                 language,
+                ...(preContext ? { pre_context: `${preContext} ` } : {}),
               },
             ],
           }),
@@ -209,7 +215,7 @@ async function startServer() {
               .filter((c): c is string => typeof c === "string")
               .map((c) => sanitizeAiText(c))
               .filter((c) => c.length > 0)
-              .slice(0, 10)
+              .slice(0, 12)
           : [];
 
       res.json({
@@ -240,14 +246,14 @@ async function startServer() {
     }
 
     const liteAi = getGeminiClient(9500);
-    const heliumAi = getGeminiClient(6000);
-    const hydrogenAi = getGeminiClient(6500);
-    if (!liteAi || !heliumAi || !hydrogenAi) {
+    if (!liteAi) {
       res.status(503).json({
         error: "GEMINI_API_KEY non configurata in Settings > Secrets.",
       });
       return;
     }
+    const heliumAi = getGeminiClient(6000)!;
+    const hydrogenAi = getGeminiClient(6500)!;
 
     const cleanBase64 = body.image_base64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "").trim();
     if (cleanBase64.length < 16) {

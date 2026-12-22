@@ -114,7 +114,7 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
           <div className="lg:col-span-8 border border-neutral-800 rounded-xl bg-neutral-900/60 overflow-hidden">
             <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-800">
               <span className="text-xs font-mono text-neutral-300">
-                Payload JSON · Cluster #{selected?.cluster_id} · Forza: {selected?.strength ?? 'medium'}
+                Payload JSON · Cluster #{selected?.cluster_id} · Forza: {selected?.strength ?? 'strong'}
               </span>
               <button
                 type="button"

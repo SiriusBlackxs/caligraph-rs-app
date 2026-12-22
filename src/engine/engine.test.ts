@@ -294,7 +294,7 @@ test('beautifyCluster respects semantic roles: preserves ascender l while shrink
       { id: 2, points: lAscender },
       { id: 3, points: giantO },
     ],
-    'medium',
+    'strong',
     [
       { id: 1, glyph: 'a', role: 'x_height', oversizedOrMisplaced: false, targetHeightRatio: 1.0 },
       { id: 2, glyph: 'l', role: 'ascender', oversizedOrMisplaced: false, targetHeightRatio: 1.55 },
@@ -391,7 +391,7 @@ test('beautifyCluster never collapses curved letters like c or r into straight l
     [70, 106],
   ]);
 
-  for (const strength of ['weak', 'medium', 'strong'] as const) {
+  for (const strength of ['weak', 'strong'] as const) {
     const out = beautifyCluster(
       [
         { id: 1, points: curvedC },
@@ -1225,23 +1225,19 @@ test('Weak, Medium, and Strong apply progressive transformation levels without l
   ];
 
   const weakRes = beautifyClusterWithGlyphs(cluster, 'weak');
-  const medRes = beautifyClusterWithGlyphs(cluster, 'medium');
   const strongRes = beautifyClusterWithGlyphs(cluster, 'strong');
 
   assert.equal(weakRes.recognized, 'co');
-  assert.equal(medRes.recognized, 'co');
   assert.equal(strongRes.recognized, 'co');
 
-  // Check progressive Copperplate nib pressure contrast: Weak <= Medium <= Strong
+  // Check progressive Copperplate nib pressure contrast: Weak < Strong
   const pressureRange = (pts: StrokePoint[]) => {
     const ps = pts.map((p) => p.pressure);
     return Math.max(...ps) - Math.min(...ps);
   };
   const weakRange = pressureRange(weakRes.updates[1].points);
-  const medRange = pressureRange(medRes.updates[1].points);
   const strongRange = pressureRange(strongRes.updates[1].points);
-  assert.ok(medRange > weakRange, `Expected medium nib range (${medRange}) > weak (${weakRange})`);
-  assert.ok(strongRange >= medRange, `Expected strong nib range (${strongRange}) >= medium (${medRange})`);
+  assert.ok(strongRange > weakRange, `Expected strong nib range (${strongRange}) > weak (${weakRange})`);
 
   // Weak preserves user height variation more than Strong (which standardizes height cleanly)
   const wSpanC = Math.max(...weakRes.updates[0].points.map((p) => p.y)) - Math.min(...weakRes.updates[0].points.map((p) => p.y));
@@ -1314,7 +1310,7 @@ test('Italian word corpus preserves characters and high offline accuracy across 
       cursorX += Math.max(maxX - minX, 6) + 14;
     }
 
-    for (const strength of ['medium', 'strong'] as const) {
+    for (const strength of ['weak', 'strong'] as const) {
       const res = beautifyClusterWithGlyphs(strokes, strength);
       assert.equal(res.updates.length, strokes.length, `Stroke count changed for '${word}' at ${strength}`);
       for (const u of res.updates) {
@@ -1352,7 +1348,7 @@ test('sequential handwriting size stays constant across words, i-stems, crossbar
   ];
 
   const pageStrokes: Array<{ points: StrokePoint[]; semanticHint?: undefined }> = [];
-  const word1Out = beautifyCluster(word1, 'medium');
+  const word1Out = beautifyCluster(word1, 'weak');
   for (const w of word1) pageStrokes.push({ points: w.points });
 
   const refAfter1 = estimateReferenceXHeight(pageStrokes);
@@ -1367,7 +1363,7 @@ test('sequential handwriting size stays constant across words, i-stems, crossbar
     { id: 14, points: mk([[186, 100], [204, 100]]) },
     { id: 15, points: mk([[216, 126], [218, 134], [215, 139]]) },
   ];
-  const word2Out = beautifyCluster(word2, 'medium', undefined, refAfter1);
+  const word2Out = beautifyCluster(word2, 'weak', undefined, refAfter1);
   for (const w of word2) pageStrokes.push({ points: w.points });
 
   const refAfter2 = estimateReferenceXHeight(pageStrokes);
@@ -1405,17 +1401,17 @@ test('sequential handwriting size stays constant across words, i-stems, crossbar
   const eHeight = strokeH(spawnedE.points);
   assert.ok(eHeight >= 27 && eHeight <= 38, `Expected 'e' in compact AI "tempo" ~31px (not shrunk to <20px), got ${eHeight}`);
 
-  // Toggling Weak -> Medium -> Strong -> Medium on Word 1 preserves consistent size
+  // Toggling Weak -> Strong -> Weak on Word 1 preserves consistent size
   const oWeakH = strokeH(beautifyCluster(word1, 'weak', undefined, refAfter2).find((u) => u.id === 5)!.points);
   const oMedH = strokeH(word1Out.find((u) => u.id === 5)!.points);
   const oStrongH = strokeH(beautifyCluster(word1, 'strong', undefined, refAfter2).find((u) => u.id === 5)!.points);
-  const oMedWithRef1 = strokeH(beautifyCluster(word1, 'medium', undefined, refAfter2).find((u) => u.id === 5)!.points);
-  const oMedWithRef2 = strokeH(beautifyCluster(word1, 'medium', undefined, refAfter2).find((u) => u.id === 5)!.points);
+  const oWeakWithRef1 = strokeH(beautifyCluster(word1, 'weak', undefined, refAfter2).find((u) => u.id === 5)!.points);
+  const oWeakWithRef2 = strokeH(beautifyCluster(word1, 'weak', undefined, refAfter2).find((u) => u.id === 5)!.points);
 
-  assert.ok(Math.abs(oMedH - oWeakH) <= 5, `Weak/Medium mismatch: ${oWeakH} vs ${oMedH}`);
-  assert.ok(Math.abs(oStrongH - oMedH) <= 5, `Medium/Strong mismatch: ${oMedH} vs ${oStrongH}`);
-  assert.ok(Math.abs(oMedWithRef1 - oMedH) <= 0.5, `Ref drift too large: ${oMedH} vs ${oMedWithRef1}`);
-  assert.equal(oMedWithRef1, oMedWithRef2, 'Repeated Medium with same ref should be exact');
+  assert.ok(Math.abs(oMedH - oWeakH) <= 5, `Weak/ref mismatch: ${oWeakH} vs ${oMedH}`);
+  assert.ok(Math.abs(oStrongH - oMedH) <= 5, `Weak/Strong mismatch: ${oMedH} vs ${oStrongH}`);
+  assert.ok(Math.abs(oWeakWithRef1 - oMedH) <= 0.5, `Ref drift too large: ${oMedH} vs ${oWeakWithRef1}`);
+  assert.equal(oWeakWithRef1, oWeakWithRef2, 'Repeated Weak with same ref should be exact');
 });
 
 test('xopp parser keeps (x,y) pairs aligned across NaN tokens, avoids attr prefix collision, and expands 3-char hex', () => {
@@ -1567,7 +1563,7 @@ test('i vs l disambiguation handles hooked stems, slanted stems, dot pairing, an
 
   for (const [expected, strokes] of cases) {
     const input = strokes.map((points, i) => ({ id: i + 1, points }));
-    for (const strength of ['weak', 'medium', 'strong'] as const) {
+    for (const strength of ['weak', 'strong'] as const) {
       const res = beautifyClusterWithGlyphs(input, strength);
       assert.equal(res.recognized, expected, `Expected "${expected}" in ${strength} mode, got "${res.recognized}"`);
     }
@@ -1576,7 +1572,7 @@ test('i vs l disambiguation handles hooked stems, slanted stems, dot pairing, an
   // 3) Mixed short 'i' + tall 'l' ("il") must not divide 'i' stem by 1.48 when estimating x-height
   const ilMed = beautifyClusterWithGlyphs(
     [...c_i(20), ...c_l(36, 'straight')].map((points, i) => ({ id: i + 1, points })),
-    'medium',
+    'weak',
   );
   const iOutH = strokeH(ilMed.updates.find((u) => u.id === 1)!.points);
   const lOutH = strokeH(ilMed.updates.find((u) => u.id === 3)!.points);
@@ -1691,7 +1687,7 @@ test('mouse and graphics tablet filtering preserves corners, loops, diverse glyp
 
   for (const [expected, strokes] of wordCases) {
     const input = strokes.map((points, idx) => ({ id: idx + 1, points }));
-    for (const strength of ['medium', 'strong'] as const) {
+    for (const strength of ['weak', 'strong'] as const) {
       const res = beautifyClusterWithGlyphs(input, strength);
       assert.equal(res.recognized, expected, `Expected mouse/tablet word "${expected}" in ${strength}, got "${res.recognized}"`);
     }
@@ -1810,14 +1806,14 @@ test('transformation keeps compact 1-stroke scale, avoids stem/crossbar swaps, a
     `Expected mixed-case glitch "POMee" normalized to lowercase, got "${guardedGlyphs}"`,
   );
 
-  // 4) Medium mode preserves bottom-started clockwise 'o' topology smoothly without overwriting
+  // 4) Weak mode preserves bottom-started clockwise 'o' topology smoothly without overwriting
   const clockO = mk([
     [50, 128], [38, 120], [36, 108], [46, 100], [58, 104], [60, 118], [50, 128],
   ]);
-  const medO = beautifyClusterWithGlyphs([{ id: 1, points: clockO }], 'medium');
-  const oOut = medO.updates[0].points;
+  const weakO = beautifyClusterWithGlyphs([{ id: 1, points: clockO }], 'weak');
+  const oOut = weakO.updates[0].points;
   const oH = Math.max(...oOut.map((p: StrokePoint) => p.y)) - Math.min(...oOut.map((p: StrokePoint) => p.y));
-  assert.ok(oH >= 20 && oH <= 36, `Expected Medium 'o' height balanced (20..36), got ${oH.toFixed(1)}`);
+  assert.ok(oH >= 20 && oH <= 36, `Expected Weak 'o' height balanced (20..36), got ${oH.toFixed(1)}`);
 
   // 5) Expanded lexicon decoding recognizes new everyday Italian words
   const cands = [
@@ -1873,7 +1869,7 @@ test('multi-stroke priority rules, slanted jittered Italian words, and corner-pr
     const def = getGlyphDefinition(ch)!;
     const inst = instantiateGlyphStrokes(ch, 100, 200, 40, def.multiStrokes!.length, 0)!;
     const st = inst.strokes.map((pts, i) => ({ id: i + 1, points: pts }));
-    const res = beautifyClusterWithGlyphs(st, 'medium', undefined, ref);
+    const res = beautifyClusterWithGlyphs(st, 'strong', undefined, ref);
     assert.equal(res.recognized, ch, `Expected isolated 2-stroke '${ch}', got '${res.recognized}'`);
   }
 
@@ -1892,7 +1888,7 @@ test('multi-stroke priority rules, slanted jittered Italian words, and corner-pr
     let ok = 0;
     const misses: string[] = [];
     for (const w of words) {
-      const got = beautifyClusterWithGlyphs(makeWord(w, opts), 'medium').recognized;
+      const got = beautifyClusterWithGlyphs(makeWord(w, opts), 'strong').recognized;
       if (got === w) ok++;
       else misses.push(`${w}->${got}`);
     }
@@ -2039,19 +2035,19 @@ test('all-caps TROTA and CASA preserve uppercase T/O/C/S and drawn cap height in
     mk(6, [[270, 142], [302, 142]]),
   ];
 
-  const medTrota = beautifyClusterWithGlyphs(trota, 'medium');
-  assert.equal(medTrota.recognized, 'TROTA');
-  assert.equal(beautifyClusterWithGlyphs(trotaLowerBar, 'medium').recognized, 'TROTA');
-  assert.equal(beautifyClusterWithGlyphs(casa, 'medium').recognized, 'CASA');
+  const weakTrota = beautifyClusterWithGlyphs(trota, 'weak');
+  assert.equal(weakTrota.recognized, 'TROTA');
+  assert.equal(beautifyClusterWithGlyphs(trotaLowerBar, 'weak').recognized, 'TROTA');
+  assert.equal(beautifyClusterWithGlyphs(casa, 'weak').recognized, 'CASA');
 
   // Verify T crossbar stays at the top of the stem and cap height matches raw ~70px (no shrink/explosion)
-  const t1BarBox = boundingBox(medTrota.updates.find((u) => u.id === 1)!.points);
-  const t1StemBox = boundingBox(medTrota.updates.find((u) => u.id === 2)!.points);
+  const t1BarBox = boundingBox(weakTrota.updates.find((u) => u.id === 1)!.points);
+  const t1StemBox = boundingBox(weakTrota.updates.find((u) => u.id === 2)!.points);
   assert.ok(Math.abs(t1BarBox[1] - t1StemBox[1]) <= 8, `Expected T crossbar near stem top, got barY=${t1BarBox[1]}, stemTop=${t1StemBox[1]}`);
   const stemH = t1StemBox[3] - t1StemBox[1];
   assert.ok(stemH >= 60 && stemH <= 80, `Expected preserved ~70px cap height, got ${stemH.toFixed(1)}`);
 
-  // AI-synthesized TROTA keeps drawn cap height even with a smaller page referenceXHeight (32px) or no ref
+  // Faithful weak mode keeps drawn cap height even with a smaller page referenceXHeight (32px) or no ref
   const aiRes = {
     cluster_id: 1,
     recognized_text: 'TROTA',
@@ -2061,13 +2057,13 @@ test('all-caps TROTA and CASA preserve uppercase T/O/C/S and drawn cap height in
     stroke_corrections: [],
   };
   for (const ref of [undefined, 32]) {
-    const synth = synthesizeClusterWordsFromAi(trota, 'medium', aiRes, ref);
+    const synth = synthesizeClusterWordsFromAi(trota, 'weak', aiRes, ref);
     const sBox = boundingBox(synth.updates.find((u) => u.id === 2)!.points);
     const sH = sBox[3] - sBox[1];
     assert.ok(sH >= 60 && sH <= 80, `Expected synth TROTA cap height ~70px (ref=${ref}), got ${sH.toFixed(1)}`);
   }
 
-  // Faithful Medium mode: low-crossbar '+RO+A' strokes must keep each crossbar anchored to its own stem
+  // Faithful weak mode: low-crossbar '+RO+A' strokes must keep each crossbar anchored to its own stem
   // (never teleporting the second crossbar up onto 'O' like ΓRŌLA).
   const lowBarTrota = [
     mk(1, [[100, 128], [150, 126]]), // T1 low crossbar
@@ -2080,7 +2076,7 @@ test('all-caps TROTA and CASA preserve uppercase T/O/C/S and drawn cap height in
     mk(8, [[365, 172], [390, 102], [412, 172]]), // A peak
     mk(9, [[373, 142], [405, 142]]), // A bar
   ];
-  const medLow = synthesizeClusterWordsFromAi(lowBarTrota, 'medium', aiRes, 32);
+  const medLow = synthesizeClusterWordsFromAi(lowBarTrota, 'weak', aiRes, 32);
   const t1BarM = boundingBox(medLow.updates.find((u) => u.id === 1)!.points);
   const t1StemM = boundingBox(medLow.updates.find((u) => u.id === 2)!.points);
   const t2BarM = boundingBox(medLow.updates.find((u) => u.id === 6)!.points);

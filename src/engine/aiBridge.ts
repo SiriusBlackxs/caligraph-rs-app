@@ -4,7 +4,7 @@ import type { AiClusterPayload, AiContextResult, BeautifyStrength, StrokePoint }
 export function buildAiClusterPayload(
   clusterId: number,
   strokes: Array<{ id: number; points: StrokePoint[] }>,
-  strength: BeautifyStrength = 'medium',
+  strength: BeautifyStrength = 'strong',
   aiResult?: AiContextResult,
   aiError?: string,
 ): AiClusterPayload {
