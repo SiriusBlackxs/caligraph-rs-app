@@ -14,10 +14,23 @@ interface RenderPageOptions {
   strokes: readonly CanvasStroke[];
   smartNotes: readonly SmartNote[];
   background: CanvasBackground;
+  backgroundImage?: string;
   noteStyle: NoteFontStyle;
   strength: BeautifyStrength;
   showOriginalInk: boolean;
   scale?: number;
+}
+
+function loadHtmlImage(src?: string): Promise<HTMLImageElement | null> {
+  if (!src || !src.startsWith('data:image/') || typeof Image === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
 }
 
 function getBackgroundHex(bg: CanvasBackground): string {
@@ -32,6 +45,7 @@ function computePageBounds(
   noteStyle: NoteFontStyle,
   strength: BeautifyStrength,
   showOriginalInk: boolean,
+  bgImg?: HTMLImageElement | null,
 ): { minX: number; minY: number; maxX: number; maxY: number } {
   const activeForte = !showOriginalInk && strength === 'strong';
   const hiddenStrokeIds = new Set<number>();
@@ -77,6 +91,16 @@ function computePageBounds(
     maxY = Math.max(maxY, b.maxY);
   }
 
+  if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
+    const fitScale = Math.min(920 / bgImg.naturalWidth, 680 / bgImg.naturalHeight, 1.5);
+    const halfW = bgImg.naturalWidth * fitScale * 0.5;
+    const halfH = bgImg.naturalHeight * fitScale * 0.5;
+    minX = Math.min(minX, -halfW);
+    minY = Math.min(minY, -halfH);
+    maxX = Math.max(maxX, halfW);
+    maxY = Math.max(maxY, halfH);
+  }
+
   if (!Number.isFinite(minX)) {
     return { minX: -420, minY: -297, maxX: 420, maxY: 297 };
   }
@@ -105,7 +129,10 @@ function computePageBounds(
   return { minX, minY, maxX, maxY };
 }
 
-function renderPageToCanvas(options: RenderPageOptions): HTMLCanvasElement {
+function renderPageToCanvas(
+  options: RenderPageOptions,
+  bgImg: HTMLImageElement | null = null,
+): HTMLCanvasElement {
   const {
     strokes,
     smartNotes,
@@ -116,7 +143,7 @@ function renderPageToCanvas(options: RenderPageOptions): HTMLCanvasElement {
     scale = 2,
   } = options;
 
-  const bounds = computePageBounds(strokes, smartNotes, noteStyle, strength, showOriginalInk);
+  const bounds = computePageBounds(strokes, smartNotes, noteStyle, strength, showOriginalInk, bgImg);
   const worldW = bounds.maxX - bounds.minX;
   const worldH = bounds.maxY - bounds.minY;
 
@@ -182,6 +209,16 @@ function renderPageToCanvas(options: RenderPageOptions): HTMLCanvasElement {
 
   const centerX = -bounds.minX;
   const centerY = -bounds.minY;
+
+  if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
+    const fitScale = Math.min(920 / bgImg.naturalWidth, 680 / bgImg.naturalHeight, 1.5);
+    const drawW = bgImg.naturalWidth * fitScale;
+    const drawH = bgImg.naturalHeight * fitScale;
+    ctx.save();
+    ctx.globalAlpha = background === 'dark' ? 0.9 : 0.96;
+    ctx.drawImage(bgImg, centerX - drawW * 0.5, centerY - drawH * 0.5, drawW, drawH);
+    ctx.restore();
+  }
 
   for (const s of strokes) {
     if (s.deleted || s.tool !== 'highlighter') continue;
@@ -288,7 +325,8 @@ export async function exportPageAsPng(
   title: string,
 ): Promise<void> {
   await ensureFontsReady(options.noteStyle);
-  const canvas = renderPageToCanvas({ ...options, scale: 2 });
+  const bgImg = await loadHtmlImage(options.backgroundImage);
+  const canvas = renderPageToCanvas({ ...options, scale: 2 }, bgImg);
   const blob = await new Promise<Blob | null>((resolve) =>
     canvas.toBlob((b) => resolve(b), 'image/png'),
   );
@@ -307,6 +345,7 @@ export async function exportPagesAsPdf(
   pages: ReadonlyArray<{
     strokes: readonly CanvasStroke[];
     smartNotes: readonly SmartNote[];
+    backgroundImage?: string;
   }>,
   shared: {
     background: CanvasBackground;
@@ -321,12 +360,17 @@ export async function exportPagesAsPdf(
 
   let doc: jsPDF | null = null;
   for (let i = 0; i < pages.length; i++) {
-    const canvas = renderPageToCanvas({
-      strokes: pages[i].strokes,
-      smartNotes: pages[i].smartNotes,
-      ...shared,
-      scale: 2,
-    });
+    const bgImg = await loadHtmlImage(pages[i].backgroundImage);
+    const canvas = renderPageToCanvas(
+      {
+        strokes: pages[i].strokes,
+        smartNotes: pages[i].smartNotes,
+        backgroundImage: pages[i].backgroundImage,
+        ...shared,
+        scale: 2,
+      },
+      bgImg,
+    );
     const imgData = canvas.toDataURL('image/png');
     const isLandscape = canvas.width >= canvas.height;
     const orientation = isLandscape ? 'landscape' : 'portrait';

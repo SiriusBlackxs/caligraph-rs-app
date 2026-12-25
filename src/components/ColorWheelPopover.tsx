@@ -246,7 +246,7 @@ export function ColorWheelPopover({
     <div
       role="dialog"
       aria-label={isHighlighter ? 'Colori e opzioni evidenziatore' : 'Ruota colori e stile tratto'}
-      className="absolute right-0 top-full mt-2 w-[264px] rounded-xl border border-neutral-800 bg-neutral-950/95 backdrop-blur-md shadow-2xl p-3.5 z-50 text-xs text-neutral-200"
+      className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[104px] sm:top-full sm:mt-2 mx-auto sm:mx-0 w-auto max-w-[296px] sm:w-[264px] max-h-[calc(100dvh-216px)] sm:max-h-[calc(100vh-140px)] overflow-y-auto rounded-2xl border border-white/10 bg-neutral-900/90 backdrop-blur-md shadow-2xl p-3.5 z-50 text-xs text-neutral-200"
     >
       <div className="flex items-center justify-between mb-2.5">
         <span className="font-semibold text-neutral-100">
@@ -256,7 +256,7 @@ export function ColorWheelPopover({
           type="button"
           onClick={onClose}
           aria-label="Chiudi selettore colori"
-          className="p-1 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
+          className="p-1.5 rounded-xl text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
         >
           <X className="w-3.5 h-3.5" />
         </button>
@@ -423,7 +423,7 @@ export function ColorWheelPopover({
 
       {/* Tool-specific Xournal++ options */}
       {isHighlighter ? (
-        <div className="pt-2.5 border-t border-neutral-800 space-y-2.5">
+        <div className="pt-2.5 border-t border-white/10 space-y-2.5">
           <label className="block">
             <div className="flex items-center justify-between text-[11px] text-neutral-400 mb-1">
               <span>Opacità evidenziatore</span>
@@ -463,7 +463,7 @@ export function ColorWheelPopover({
           </p>
         </div>
       ) : (
-        <div className="pt-2.5 border-t border-neutral-800">
+        <div className="pt-2.5 border-t border-white/10">
           <div className="text-[11px] text-neutral-400 mb-1.5">Stile tratto</div>
           <div className="grid grid-cols-3 gap-1">
             {LINE_STYLE_OPTIONS.map((opt) => (

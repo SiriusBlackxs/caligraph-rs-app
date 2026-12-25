@@ -141,7 +141,7 @@ async function startServer() {
         : "it";
     const preContext =
       typeof body.pre_context === "string"
-        ? sanitizeAiText(body.pre_context).slice(-80)
+        ? sanitizeAiText(body.pre_context).slice(-140)
         : "";
 
     const ink: number[][][] = [];
@@ -181,7 +181,7 @@ async function startServer() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          signal: AbortSignal.timeout(4000),
+          signal: AbortSignal.timeout(6000),
           body: JSON.stringify({
             options: "enable_pre_space",
             requests: [

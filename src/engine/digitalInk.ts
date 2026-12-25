@@ -28,15 +28,77 @@ export interface RankedInkCandidateResult extends InkCandidateResult {
 const MAX_POINTS_PER_STROKE = 180;
 const MAX_STROKES = 64;
 
+function perpendicularDistanceSq(p: StrokePoint, a: StrokePoint, b: StrokePoint): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) {
+    const px = p.x - a.x;
+    const py = p.y - a.y;
+    return px * px + py * py;
+  }
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const projX = a.x + t * dx;
+  const projY = a.y + t * dy;
+  const ex = p.x - projX;
+  const ey = p.y - projY;
+  return ex * ex + ey * ey;
+}
+
+/**
+ * Corner-preserving Ramer-Douglas-Peucker simplification so sharp corners,
+ * crossbars, and tiny hooks remain intact on fast or messy handwriting.
+ */
+export function rdpSimplifyPoints(
+  points: readonly StrokePoint[],
+  epsilon: number,
+  maxPoints: number,
+): StrokePoint[] {
+  if (points.length <= 2) return [...points];
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+  const epsSq = Math.max(0.01, epsilon * epsilon);
+  const stack: Array<[number, number]> = [[0, points.length - 1]];
+
+  while (stack.length > 0) {
+    const [start, end] = stack.pop()!;
+    if (end - start <= 1) continue;
+    let maxDistSq = -1;
+    let maxIdx = -1;
+    const a = points[start];
+    const b = points[end];
+    for (let i = start + 1; i < end; i++) {
+      const dSq = perpendicularDistanceSq(points[i], a, b);
+      if (dSq > maxDistSq) {
+        maxDistSq = dSq;
+        maxIdx = i;
+      }
+    }
+    if (maxDistSq > epsSq && maxIdx >= 0) {
+      keep[maxIdx] = 1;
+      stack.push([start, maxIdx], [maxIdx, end]);
+    }
+  }
+
+  const simplified: StrokePoint[] = [];
+  for (let i = 0; i < points.length; i++) {
+    if (keep[i]) simplified.push(points[i]);
+  }
+  if (simplified.length <= maxPoints) return simplified;
+  // Fall back to uniform cap only when an extraordinarily long stroke exceeds maxPoints
+  const out: StrokePoint[] = [simplified[0]];
+  const step = (simplified.length - 1) / (maxPoints - 1);
+  for (let i = 1; i < maxPoints - 1; i++) {
+    out.push(simplified[Math.round(i * step)]);
+  }
+  out.push(simplified[simplified.length - 1]);
+  return out;
+}
+
 function downsampleStrokePoints(points: readonly StrokePoint[], maxPoints: number): StrokePoint[] {
   if (points.length <= maxPoints) return [...points];
-  const out: StrokePoint[] = [points[0]];
-  const step = (points.length - 1) / (maxPoints - 1);
-  for (let i = 1; i < maxPoints - 1; i++) {
-    out.push(points[Math.round(i * step)]);
-  }
-  out.push(points[points.length - 1]);
-  return out;
+  return rdpSimplifyPoints(points, 1.35, maxPoints);
 }
 
 /**
@@ -114,9 +176,10 @@ export function buildGoogleInkPayload(
   }
 
   if (outStrokes.length === 0) return null;
-  const cleanPreContext = typeof preContext === 'string'
-    ? sanitizePlainText(preContext).slice(-80)
-    : '';
+  const cleanPreContext =
+    typeof preContext === 'string'
+      ? trimContextToWords(sanitizePlainText(preContext), 140)
+      : '';
   return {
     width,
     height,
@@ -126,41 +189,136 @@ export function buildGoogleInkPayload(
   };
 }
 
+interface ContextNote {
+  clusterId: number;
+  text: string;
+  x: number;
+  y: number;
+  fontSize: number;
+  isMath?: boolean;
+}
+
+function trimContextToWords(text: string, maxChars: number): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  const sliced = clean.slice(-maxChars);
+  const firstSpace = sliced.indexOf(' ');
+  return firstSpace >= 0 && firstSpace < sliced.length - 1
+    ? sliced.slice(firstSpace + 1).trim()
+    : sliced.trim();
+}
+
+function isReliableContextNote(note: ContextNote, allowMath: boolean): boolean {
+  const t = sanitizePlainText(note.text);
+  if (!t || t.length > 64) return false;
+  const isMath = Boolean(note.isMath || detectMathExpression(t));
+  if (isMath && !allowMath) return false;
+  if (isMath) return true;
+  const tokens = t.split(' ').filter(Boolean);
+  if (tokens.some(hasErraticMixedCase)) return false;
+  if (SUB_SUP_GLITCH_RE.test(t)) return false;
+  if (tokens.some(hasSuspiciousNonItalianDiacritic)) return false;
+  if (tokens.some((tok) => OCR_NOISE_IN_WORD_RE.test(tok))) return false;
+  return true;
+}
+
 /**
- * Collects up to 3 previously recognized notes on the same horizontal baseline
- * immediately to the left of the current cluster so Google Digital Ink can use
- * sentence context for free (zero API key).
+ * Collects nearby reliable context on the same horizontal baseline (up to 5
+ * preceding notes) plus the nearest previous line just above when starting a
+ * new line, skipping garbled words (and skipping stray math on prose lines).
  */
 export function findPreviousLineContext(
-  notes: ReadonlyArray<{
-    clusterId: number;
-    text: string;
-    x: number;
-    y: number;
-    fontSize: number;
-  }>,
+  notes: ReadonlyArray<ContextNote>,
   clusterId: number,
   bounds: readonly [number, number, number, number],
 ): string {
   const [minX, minY, , maxY] = bounds;
   const clusterCenterY = (minY + maxY) * 0.5;
   const clusterHeight = Math.max(maxY - minY, 24);
-  const verticalTol = Math.max(clusterHeight * 0.85, 36);
+  const sameLineTol = Math.max(clusterHeight * 0.85, 36);
+  const prevLineMaxGap = Math.max(clusterHeight * 3.8, 160);
+  const isMathNeighborhood = detectNearbyMathContext(notes, clusterId, bounds);
 
-  const preceding = notes
+  const usable = notes.filter(
+    (n) => n.clusterId !== clusterId && isReliableContextNote(n, isMathNeighborhood),
+  );
+
+  const sameLine = usable
     .filter((n) => {
-      if (n.clusterId === clusterId) return false;
-      const t = sanitizePlainText(n.text);
-      if (!t || t.length > 48) return false;
       const noteCenterY = n.y - n.fontSize * 0.35;
-      if (Math.abs(noteCenterY - clusterCenterY) > verticalTol) return false;
-      return n.x < minX && minX - n.x < 900;
+      if (Math.abs(noteCenterY - clusterCenterY) > sameLineTol) return false;
+      return n.x < minX && minX - n.x < 1100;
     })
     .sort((a, b) => a.x - b.x)
-    .slice(-3);
+    .slice(-5);
 
-  if (preceding.length === 0) return '';
-  return preceding.map((n) => sanitizePlainText(n.text)).join(' ').slice(-78).trim();
+  let prevLine: ContextNote[] = [];
+  if (sameLine.length < 3) {
+    const aboveCandidates = usable
+      .filter((n) => {
+        const noteCenterY = n.y - n.fontSize * 0.35;
+        const dy = clusterCenterY - noteCenterY;
+        if (dy <= sameLineTol || dy > prevLineMaxGap) return false;
+        const dx = minX - n.x;
+        return dx >= -600 && dx <= 900;
+      })
+      .sort((a, b) => b.y - a.y);
+
+    if (aboveCandidates.length > 0) {
+      const anchorY = aboveCandidates[0].y - aboveCandidates[0].fontSize * 0.35;
+      prevLine = aboveCandidates
+        .filter((n) => Math.abs(n.y - n.fontSize * 0.35 - anchorY) <= sameLineTol)
+        .sort((a, b) => a.x - b.x)
+        .slice(-4);
+    }
+  }
+
+  const combined = [...prevLine, ...sameLine].slice(-6);
+  if (combined.length === 0) return '';
+  return trimContextToWords(
+    combined.map((n) => sanitizePlainText(n.text)).join(' '),
+    140,
+  );
+}
+
+/**
+ * Returns true when neighboring notes on the same line (to the left) or the
+ * immediately preceding line above are mathematical expressions, helping
+ * disambiguate strokes like 8x vs Bx or = vs E.
+ */
+export function detectNearbyMathContext(
+  notes: ReadonlyArray<ContextNote>,
+  clusterId: number,
+  bounds: readonly [number, number, number, number],
+): boolean {
+  const [minX, minY, maxX, maxY] = bounds;
+  const clusterCenterY = (minY + maxY) * 0.5;
+  const clusterHeight = Math.max(maxY - minY, 24);
+  const sameLineTol = Math.max(clusterHeight * 0.85, 36);
+  const prevLineMaxGap = Math.max(clusterHeight * 4.0, 165);
+
+  let mathCount = 0;
+  let proseCount = 0;
+
+  for (const n of notes) {
+    if (n.clusterId === clusterId) continue;
+    const t = sanitizePlainText(n.text);
+    if (!t || t.length > 64) continue;
+    const noteCenterY = n.y - n.fontSize * 0.35;
+    const dy = clusterCenterY - noteCenterY;
+    const isSameLine = Math.abs(dy) <= sameLineTol && n.x < minX && minX - n.x < 1100;
+    const isPrevLine =
+      dy > sameLineTol && dy <= prevLineMaxGap && n.x >= minX - 900 && n.x <= maxX + 600;
+    if (!isSameLine && !isPrevLine) continue;
+
+    if (n.isMath || detectMathExpression(t)) {
+      mathCount++;
+    } else {
+      proseCount++;
+    }
+  }
+
+  return mathCount > 0 && mathCount >= proseCount;
 }
 
 /**
@@ -187,9 +345,25 @@ export function detectMathExpression(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
   if (/[=∫∑√π≈≠≤≥±]/.test(t)) return true;
-  if (/\d\s*[+\-*/^]\s*\d/.test(t)) return true;
+  if (/[a-zA-Z0-9]\s*[+*/^×÷]\s*[a-zA-Z0-9]/.test(t)) return true;
+  if (/(?:\d|\b[a-zA-Z]\b)\s*-\s*(?:\d|\b[a-zA-Z]\b)/.test(t)) return true;
+  if (/^[+-]?\d+[a-zA-Z](?:\^\d+)?$/.test(t)) return true;
   if (/[a-zA-Z]\([a-zA-Z0-9]+\)/.test(t)) return true;
   return false;
+}
+
+/**
+ * Keeps algebraic variables consistent in lowercase (e.g. "2x+5X" -> "2x+5x",
+ * "5X" -> "5x") without altering uppercase physics/geometry constants like "A=B".
+ */
+export function normalizeMathExpression(raw: string): string {
+  let s = raw.replace(/\s+/g, ' ').trim();
+  if (!s) return s;
+  s = s.replace(/(\d)([XYZ])(?![a-zA-Z])/g, (_, d: string, v: string) => d + v.toLowerCase());
+  if (/[xyz]/.test(s)) {
+    s = s.replace(/(?<![a-zA-Z])[XYZ](?![a-zA-Z])/g, (v) => v.toLowerCase());
+  }
+  return s;
 }
 
 export function sanitizePlainText(raw: string): string {
@@ -228,6 +402,7 @@ export function rankInkCandidates(
   candidates: readonly string[],
   strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
   isKnownWord?: (word: string) => boolean,
+  preferMathContext = false,
 ): RankedInkCandidateResult | null {
   if (isLikelyNonTextStroke(strokes)) {
     return { text: '', isDiagram: true, isMath: false, alternatives: [] };
@@ -251,13 +426,15 @@ export function rankInkCandidates(
 
   const scored = nonArtifact.map((cand, idx) => {
     const isMath = detectMathExpression(cand);
-    const tokens = cand.split(' ').filter(Boolean);
+    const normalizedCand = isMath ? normalizeMathExpression(cand) : cand;
+    const tokens = normalizedCand.split(' ').filter(Boolean);
     let score = idx * 1.15;
 
-    if (tokens.some(hasErraticMixedCase)) score += 12;
-    if (!isMath && SUB_SUP_GLITCH_RE.test(cand)) score += 9;
+    if (!isMath && tokens.some(hasErraticMixedCase)) score += 12;
+    if (!isMath && SUB_SUP_GLITCH_RE.test(normalizedCand)) score += 9;
     if (!isMath && tokens.some(hasSuspiciousNonItalianDiacritic)) score += 6;
     if (!isMath && tokens.some((tok) => OCR_NOISE_IN_WORD_RE.test(tok))) score += 4.5;
+    if (preferMathContext && isMath) score -= 2.0;
 
     if (isKnownWord && !isMath && tokens.length > 0) {
       const alphaTokens = tokens.filter((t) => /^[A-Za-zÀ-Üà-ü'’]+$/.test(t));
@@ -271,7 +448,7 @@ export function rankInkCandidates(
       }
     }
 
-    return { cand, isMath, score };
+    return { cand: normalizedCand, isMath, score };
   });
 
   scored.sort((a, b) => a.score - b.score);

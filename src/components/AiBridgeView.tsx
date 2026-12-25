@@ -43,10 +43,10 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
   };
 
   return (
-    <div className="max-w-6xl mx-auto px-6 py-8">
+    <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
       <div className="flex flex-wrap items-end justify-between gap-4 pb-6 border-b border-neutral-800">
-        <div>
-          <h1 className="text-2xl font-semibold text-neutral-100">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl font-semibold text-neutral-100">
             Interfaccia Bridge AI (Socket JSON + Contesto Semantico)
           </h1>
           <p className="mt-1.5 text-sm text-neutral-400 max-w-2xl">
@@ -81,7 +81,7 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
         </div>
       ) : (
         <div className="mt-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-4 border border-neutral-800 rounded-xl bg-neutral-900/40 divide-y divide-neutral-800">
+          <div className="lg:col-span-4 min-w-0 border border-neutral-800 rounded-xl bg-neutral-900/40 divide-y divide-neutral-800">
             {payloads.map((p, idx) => (
               <button
                 key={`${p.cluster_id}-${p.timestamp_ms}`}
@@ -111,9 +111,9 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
             ))}
           </div>
 
-          <div className="lg:col-span-8 border border-neutral-800 rounded-xl bg-neutral-900/60 overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-800">
-              <span className="text-xs font-mono text-neutral-300">
+          <div className="lg:col-span-8 min-w-0 border border-neutral-800 rounded-xl bg-neutral-900/60 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-neutral-800">
+              <span className="text-xs font-mono text-neutral-300 min-w-0 break-words">
                 Payload JSON · Cluster #{selected?.cluster_id} · Forza: {selected?.strength ?? 'strong'}
               </span>
               <button

@@ -72,6 +72,12 @@ export interface StrokePoint {
 
 export type NoteFontStyle = 'caveat' | 'kalam' | 'cormorant';
 
+export interface NoteEraseMark {
+  x: number;
+  y: number;
+  r: number;
+}
+
 export interface SmartNote {
   id: number;
   clusterId: number;
@@ -84,9 +90,11 @@ export interface SmartNote {
   color: string;
   sourceStrokeIds: number[];
   isMath?: boolean;
+  eraseMarks?: NoteEraseMark[];
 }
 
 export type StrokeLineStyle = 'solid' | 'dashed' | 'dotted';
+export type ArrowStyle = 'note' | 'curved' | 'straight' | 'double';
 
 export interface CanvasStroke {
   id: number;
@@ -114,6 +122,11 @@ export type HistoryAction =
       removedIds: number[];
       addedIds: number[];
       removedSmartNotes?: SmartNote[];
+      noteMaskChanges?: Array<{
+        id: number;
+        prevMarks?: NoteEraseMark[];
+        nextMarks?: NoteEraseMark[];
+      }>;
     }
   | { type: 'add_smart_note'; note: SmartNote }
   | { type: 'delete_smart_note'; note: SmartNote; sourceIds: number[] }
@@ -124,6 +137,7 @@ export type HistoryAction =
       nextText: string;
       prevIsMath?: boolean;
       nextIsMath?: boolean;
+      prevEraseMarks?: NoteEraseMark[];
     }
   | {
       type: 'style_strokes';
@@ -137,6 +151,40 @@ export type HistoryAction =
       noteColorChange?: { id: number; prevColor: string; nextColor: string };
     }
   | { type: 'move_strokes'; ids: number[]; dx: number; dy: number }
+  | {
+      type: 'transform_strokes';
+      changes: Array<{
+        id: number;
+        prevRaw: StrokePoint[];
+        prevDisplay: StrokePoint[];
+        nextRaw: StrokePoint[];
+        nextDisplay: StrokePoint[];
+      }>;
+    }
+  | {
+      type: 'rotate_smart_note';
+      id: number;
+      prevAngleRad: number;
+      nextAngleRad: number;
+      prevX: number;
+      prevY: number;
+      nextX: number;
+      nextY: number;
+    }
+  | {
+      type: 'resize_smart_note';
+      id: number;
+      prevFontSize: number;
+      nextFontSize: number;
+      prevMaxWidth: number;
+      nextMaxWidth: number;
+    }
+  | {
+      type: 'paste_items';
+      strokeIds: number[];
+      noteIds: number[];
+      notes?: SmartNote[];
+    }
   | {
       type: 'beautify_cluster';
       clusterId: number;

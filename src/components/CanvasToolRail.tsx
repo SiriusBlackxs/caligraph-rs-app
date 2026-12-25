@@ -51,11 +51,34 @@ export const CanvasToolRail: React.FC<CanvasToolRailProps> = ({
   const isRectSelect = tool === 'select' && selectMode === 'rect';
   const isLassoSelect = tool === 'select' && selectMode === 'lasso';
 
+  const btnClass = (active: boolean) =>
+    `relative w-11 h-11 sm:w-9 sm:h-9 shrink-0 flex items-center justify-center rounded-xl sm:rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+      active
+        ? 'bg-amber-500 text-neutral-950 shadow-sm'
+        : 'text-neutral-400 hover:text-white hover:bg-neutral-800/80'
+    }`;
+
   return (
     <aside
       aria-label="Strumenti Xournal++"
-      className="flex flex-col items-center gap-1.5 px-1.5 py-3 bg-neutral-900/90 border-r border-neutral-800 shrink-0"
+      className="flex flex-row sm:flex-col items-center gap-1 sm:gap-1.5 px-2 sm:px-1.5 py-1.5 sm:py-3 bg-neutral-900/90 backdrop-blur-md border-t sm:border-t-0 sm:border-r border-white/10 shrink-0 overflow-x-auto sm:overflow-x-visible sm:overflow-y-auto"
     >
+      {/* Mobile-first pinned Notebooks shortcut on the far left of bottom thumb dock */}
+      {onOpenNotebooks && (
+        <>
+          <button
+            type="button"
+            title={notebookTitle ? `Quaderni (${notebookTitle})` : 'Quaderni e pagine'}
+            aria-label="Apri quaderni e pagine"
+            onClick={onOpenNotebooks}
+            className="sm:hidden w-11 h-11 shrink-0 flex items-center justify-center rounded-xl text-amber-400 bg-amber-500/10 hover:bg-amber-500/20 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          >
+            <BookOpen className="w-4 h-4" />
+          </button>
+          <div className="sm:hidden w-px h-6 bg-neutral-800 mx-0.5 shrink-0" />
+        </>
+      )}
+
       {PRIMARY_TOOLS.map((item) => {
         const Icon = item.icon;
         const active = tool === item.id;
@@ -73,11 +96,7 @@ export const CanvasToolRail: React.FC<CanvasToolRailProps> = ({
             aria-label={isEraser ? (eraserMode === 'precision' ? 'Gomma normale (E)' : 'Gomma tratti (E)') : item.label}
             aria-pressed={active}
             onClick={() => setTool(item.id)}
-            className={`relative w-9 h-9 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-              active
-                ? 'bg-amber-500 text-neutral-950'
-                : 'text-neutral-400 hover:text-white hover:bg-neutral-800'
-            }`}
+            className={btnClass(active)}
           >
             <Icon className="w-4 h-4" />
             {isEraser && eraserMode === 'precision' && (
@@ -102,11 +121,7 @@ export const CanvasToolRail: React.FC<CanvasToolRailProps> = ({
           setSelectMode('rect');
           setTool('select');
         }}
-        className={`w-9 h-9 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-          isRectSelect
-            ? 'bg-amber-500 text-neutral-950'
-            : 'text-neutral-400 hover:text-white hover:bg-neutral-800'
-        }`}
+        className={btnClass(isRectSelect)}
       >
         <MousePointer2 className="w-4 h-4" />
       </button>
@@ -120,16 +135,12 @@ export const CanvasToolRail: React.FC<CanvasToolRailProps> = ({
           setSelectMode('lasso');
           setTool('select');
         }}
-        className={`w-9 h-9 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-          isLassoSelect
-            ? 'bg-amber-500 text-neutral-950'
-            : 'text-neutral-400 hover:text-white hover:bg-neutral-800'
-        }`}
+        className={btnClass(isLassoSelect)}
       >
         <Lasso className="w-4 h-4" />
       </button>
 
-      <div className="w-6 h-px bg-neutral-800 my-1" />
+      <div className="w-px h-6 sm:w-6 sm:h-px bg-neutral-800 mx-0.5 sm:mx-0 sm:my-1 shrink-0" />
 
       {SHAPE_TOOLS.map((item) => {
         const Icon = item.icon;
@@ -142,18 +153,14 @@ export const CanvasToolRail: React.FC<CanvasToolRailProps> = ({
             aria-label={item.label}
             aria-pressed={active}
             onClick={() => setTool(item.id)}
-            className={`w-9 h-9 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-              active
-                ? 'bg-amber-500 text-neutral-950'
-                : 'text-neutral-400 hover:text-white hover:bg-neutral-800'
-            }`}
+            className={btnClass(active)}
           >
             <Icon className="w-4 h-4" />
           </button>
         );
       })}
 
-      <div className="w-6 h-px bg-neutral-800 my-1" />
+      <div className="w-px h-6 sm:w-6 sm:h-px bg-neutral-800 mx-0.5 sm:mx-0 sm:my-1 shrink-0" />
 
       <button
         type="button"
@@ -161,29 +168,24 @@ export const CanvasToolRail: React.FC<CanvasToolRailProps> = ({
         aria-label="Sposta foglio"
         aria-pressed={tool === 'pan'}
         onClick={() => setTool('pan')}
-        className={`w-9 h-9 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-          tool === 'pan'
-            ? 'bg-amber-500 text-neutral-950'
-            : 'text-neutral-400 hover:text-white hover:bg-neutral-800'
-        }`}
+        className={btnClass(tool === 'pan')}
       >
         <Hand className="w-4 h-4" />
       </button>
 
       {onOpenNotebooks && (
-        <>
-          <div className="flex-1" />
-          <div className="w-6 h-px bg-neutral-800 my-1" />
+        <div className="hidden sm:flex flex-col items-center mt-auto w-full gap-1.5 pt-2">
+          <div className="w-6 h-px bg-neutral-800" />
           <button
             type="button"
             title={notebookTitle ? `Quaderni (${notebookTitle})` : 'Quaderni e pagine'}
             aria-label="Apri quaderni e pagine"
             onClick={onOpenNotebooks}
-            className="w-9 h-9 flex items-center justify-center rounded-lg text-neutral-400 hover:text-amber-300 hover:bg-neutral-800 transition-colors cursor-pointer"
+            className="w-9 h-9 flex items-center justify-center rounded-lg text-neutral-400 hover:text-amber-300 hover:bg-neutral-800 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
           >
             <BookOpen className="w-4 h-4" />
           </button>
-        </>
+        </div>
       )}
     </aside>
   );

@@ -1,4 +1,4 @@
-import type { StrokePoint } from './types';
+import type { ArrowStyle, StrokePoint } from './types';
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -40,12 +40,77 @@ export function buildLinePoints(
   return out;
 }
 
+function pushQuadraticCurve(
+  out: StrokePoint[],
+  x0: number,
+  y0: number,
+  cx: number,
+  cy: number,
+  x1: number,
+  y1: number,
+  pressureAt: (t: number) => number,
+  t_s: number,
+  skipFirst: boolean,
+  maxSteps = 44,
+): void {
+  const approxLen = Math.hypot(cx - x0, cy - y0) + Math.hypot(x1 - cx, y1 - cy);
+  const steps = Math.min(Math.max(Math.ceil(approxLen / 8), 8), maxSteps);
+  const startIdx = skipFirst ? 1 : 0;
+  for (let i = startIdx; i <= steps; i++) {
+    const t = i / steps;
+    const inv = 1 - t;
+    out.push({
+      x: inv * inv * x0 + 2 * inv * t * cx + t * t * x1,
+      y: inv * inv * y0 + 2 * inv * t * cy + t * t * y1,
+      pressure: pressureAt(t),
+      t_s,
+    });
+  }
+}
+
+function pushOpenChevron(
+  out: StrokePoint[],
+  tipX: number,
+  tipY: number,
+  dirX: number,
+  dirY: number,
+  headLen: number,
+  spreadRad: number,
+  pressure: number,
+  t_s: number,
+  organicCurve = false,
+): void {
+  const baseAngle = Math.atan2(dirY, dirX);
+  const backAngleL = baseAngle + Math.PI - spreadRad;
+  const backAngleR = baseAngle + Math.PI + spreadRad;
+  const lx = tipX + Math.cos(backAngleL) * headLen;
+  const ly = tipY + Math.sin(backAngleL) * headLen;
+  const rx = tipX + Math.cos(backAngleR) * headLen;
+  const ry = tipY + Math.sin(backAngleR) * headLen;
+
+  if (organicCurve) {
+    const lCx = (tipX + lx) * 0.5 + (tipY - ly) * 0.08;
+    const lCy = (tipY + ly) * 0.5 + (lx - tipX) * 0.08;
+    const rCx = (tipX + rx) * 0.5 - (tipY - ry) * 0.08;
+    const rCy = (tipY + ry) * 0.5 - (lx - tipX) * 0.08;
+    pushQuadraticCurve(out, tipX, tipY, lCx, lCy, lx, ly, (t) => pressure * (1 - 0.28 * t), t_s, true, 12);
+    pushQuadraticCurve(out, lx, ly, lCx, lCy, tipX, tipY, (t) => pressure * (0.72 + 0.22 * t), t_s, true, 10);
+    pushQuadraticCurve(out, tipX, tipY, rCx, rCy, rx, ry, (t) => pressure * (0.98 - 0.30 * t), t_s, true, 12);
+  } else {
+    pushSegment(out, tipX, tipY, lx, ly, pressure, t_s, true);
+    pushSegment(out, lx, ly, tipX, tipY, pressure, t_s, true);
+    pushSegment(out, tipX, tipY, rx, ry, pressure, t_s, true);
+  }
+}
+
 export function buildArrowPoints(
   x0: number,
   y0: number,
   x1: number,
   y1: number,
   t_s = 0,
+  style: ArrowStyle = 'straight',
+  curveFlip = false,
 ): StrokePoint[] {
   const dx = x1 - x0;
   const dy = y1 - y0;
@@ -58,6 +123,60 @@ export function buildArrowPoints(
   const uy = dy / len;
   const nx = -uy;
   const ny = ux;
+  const out: StrokePoint[] = [];
+
+  if (style === 'note') {
+    // Aesthetic hand-drawn curved notebook arrow with gentle nib swell and open curved chevron
+    const sign = curveFlip ? -1 : 1;
+    const bend = Math.min(Math.max(len * 0.22, 16), 72) * sign;
+    const cx = (x0 + x1) * 0.5 + nx * bend;
+    const cy = (y0 + y1) * 0.5 + ny * bend;
+    // Slight organic start pressure taper -> fuller middle -> crisp light tip
+    pushQuadraticCurve(
+      out,
+      x0,
+      y0,
+      cx,
+      cy,
+      x1,
+      y1,
+      (t) => 0.44 + 0.20 * Math.sin(t * Math.PI),
+      t_s,
+      false,
+    );
+    const tdx = x1 - cx;
+    const tdy = y1 - cy;
+    const tLen = Math.max(Math.hypot(tdx, tdy), 1e-4);
+    const headLen = Math.min(Math.max(len * 0.20, 12), 26);
+    pushOpenChevron(out, x1, y1, tdx / tLen, tdy / tLen, headLen, 0.52, 0.56, t_s, true);
+    return out;
+  }
+
+  if (style === 'curved') {
+    // Clean sweeping arc arrow ideal for concept maps and margin callouts
+    const sign = curveFlip ? -1 : 1;
+    const bend = Math.min(Math.max(len * 0.34, 24), 115) * sign;
+    const cx = (x0 + x1) * 0.5 + nx * bend;
+    const cy = (y0 + y1) * 0.5 + ny * bend;
+    pushQuadraticCurve(out, x0, y0, cx, cy, x1, y1, () => 0.56, t_s, false);
+    const tdx = x1 - cx;
+    const tdy = y1 - cy;
+    const tLen = Math.max(Math.hypot(tdx, tdy), 1e-4);
+    const headLen = Math.min(Math.max(len * 0.20, 12), 25);
+    pushOpenChevron(out, x1, y1, tdx / tLen, tdy / tLen, headLen, 0.48, 0.56, t_s, false);
+    return out;
+  }
+
+  if (style === 'double') {
+    // Crisp bidirectional arrow with open chevron heads on both ends
+    const headLen = Math.min(Math.max(len * 0.18, 11), 24);
+    out.push({ x: x0, y: y0, pressure: 0.56, t_s });
+    pushOpenChevron(out, x0, y0, -ux, -uy, headLen, 0.48, 0.56, t_s, false);
+    pushSegment(out, out[out.length - 1].x, out[out.length - 1].y, x0, y0, 0.56, t_s, true);
+    pushSegment(out, x0, y0, x1, y1, 0.56, t_s, true);
+    pushOpenChevron(out, x1, y1, ux, uy, headLen, 0.48, 0.56, t_s, false);
+    return out;
+  }
 
   const headLen = Math.min(Math.max(len * 0.24, 12), 26);
   const halfW = headLen * 0.42;
@@ -69,12 +188,11 @@ export function buildArrowPoints(
   const rightX = x1 - ux * headLen - nx * halfW;
   const rightY = y1 - uy * headLen - ny * halfW;
 
-  const out: StrokePoint[] = [];
   pushSegment(out, x0, y0, baseX, baseY, 0.58, t_s, false);
-  pushSegment(out, baseX, baseY, leftX, leftY, 0.56, t_s, true);
-  pushSegment(out, leftX, leftY, x1, y1, 0.6, t_s, true);
+  pushSegment(out, baseX, baseY, leftX, leftY, 0.58, t_s, true);
+  pushSegment(out, leftX, leftY, x1, y1, 0.58, t_s, true);
   pushSegment(out, x1, y1, rightX, rightY, 0.58, t_s, true);
-  pushSegment(out, rightX, rightY, baseX, baseY, 0.56, t_s, true);
+  pushSegment(out, rightX, rightY, baseX, baseY, 0.58, t_s, true);
   return out;
 }
 
@@ -101,29 +219,7 @@ export function buildRectPoints(
   for (let i = 0; i < corners.length - 1; i++) {
     const [ax, ay] = corners[i];
     const [bx, by] = corners[i + 1];
-    const segLen = Math.hypot(bx - ax, by - ay);
-    if (segLen > 6) {
-      const ux = (bx - ax) / segLen;
-      const uy = (by - ay) / segLen;
-      const anchor = Math.min(segLen * 0.12, 2.5);
-      if (i === 0) {
-        out.push({ x: ax, y: ay, pressure: 0.58, t_s });
-      }
-      out.push({ x: ax + ux * anchor, y: ay + uy * anchor, pressure: 0.58, t_s });
-      pushSegment(
-        out,
-        ax + ux * anchor,
-        ay + uy * anchor,
-        bx - ux * anchor,
-        by - uy * anchor,
-        0.58,
-        t_s,
-        true,
-      );
-      out.push({ x: bx, y: by, pressure: 0.58, t_s });
-    } else {
-      pushSegment(out, ax, ay, bx, by, 0.58, t_s, i > 0);
-    }
+    pushSegment(out, ax, ay, bx, by, 0.58, t_s, i > 0);
   }
   return out;
 }
@@ -150,13 +246,6 @@ export function buildEllipsePoints(
       t_s,
     });
   }
-  const overlap = 0.04;
-  out.push({
-    x: cx + rx * Math.cos(overlap),
-    y: cy + ry * Math.sin(overlap),
-    pressure: 0.58,
-    t_s,
-  });
   return out;
 }
 

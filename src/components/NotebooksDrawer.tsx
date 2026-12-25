@@ -1,5 +1,18 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { BookOpen, Check, Download, FilePlus2, FolderPlus, Pencil, Trash2, Upload, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Check,
+  Download,
+  FilePlus2,
+  FileUp,
+  FolderPlus,
+  Pencil,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { searchNotebooks } from '../engine/search';
 import type { Notebook } from '../engine/types';
 
 interface NotebooksDrawerProps {
@@ -15,6 +28,8 @@ interface NotebooksDrawerProps {
   onSelectPage: (pageId: string) => void;
   onAddPage: () => void;
   onDeletePage: (pageId: string) => void;
+  onSelectSearchResult?: (notebookId: string, pageId: string) => void;
+  onImportPdf?: (file: File) => void;
   onExportBackup?: () => void;
   onImportBackup?: (file: File) => void;
 }
@@ -32,16 +47,34 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   onSelectPage,
   onAddPage,
   onDeletePage,
+  onSelectSearchResult,
+  onImportPdf,
   onExportBackup,
   onImportBackup,
 }) => {
   const [editingNbId, setEditingNbId] = useState<string | null>(null);
+  const [confirmDeleteNbId, setConfirmDeleteNbId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState<string>('');
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
+
+  const searchResults = useMemo(
+    () => (open && searchQuery.trim() ? searchNotebooks(notebooks, searchQuery) : []),
+    [notebooks, open, searchQuery],
+  );
+
+  useEffect(() => {
+    if (!confirmDeleteNbId) return;
+    const timer = window.setTimeout(() => setConfirmDeleteNbId(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDeleteNbId]);
 
   useEffect(() => {
     if (!open) {
       setEditingNbId(null);
+      setConfirmDeleteNbId(null);
+      setSearchQuery('');
       return;
     }
     const onKey = (e: KeyboardEvent) => {
@@ -54,6 +87,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   if (!open) return null;
 
   const activeNotebook = notebooks.find((n) => n.id === activeNotebookId) ?? notebooks[0];
+  const hasQuery = searchQuery.trim().length > 0;
 
   return (
     <div className="fixed inset-0 z-50 flex">
@@ -66,9 +100,9 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Quaderni e pagine"
-        className="relative z-10 w-80 max-w-[90vw] h-full bg-neutral-900 border-r border-neutral-800 shadow-2xl flex flex-col text-xs"
+        className="relative z-10 w-80 max-w-[90vw] h-full bg-neutral-900/95 backdrop-blur-md border-r border-white/10 shadow-2xl flex flex-col text-xs"
       >
-        <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-800">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
           <div className="flex items-center gap-2 text-sm font-semibold text-neutral-100">
             <BookOpen className="w-4 h-4 text-amber-400" />
             <span>Quaderni</span>
@@ -77,37 +111,100 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
             type="button"
             aria-label="Chiudi quaderni"
             onClick={onClose}
-            className="p-1 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
+            className="p-1.5 rounded-xl text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
+        <div className="px-3 pt-3 pb-2 border-b border-white/10">
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-2.5 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cerca note o quaderni…"
+              aria-label="Cerca note o quaderni"
+              className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-neutral-950 border border-neutral-800 focus:border-amber-500/60 text-neutral-100 placeholder:text-neutral-500 outline-none text-xs transition-colors"
+            />
+            {hasQuery && (
+              <button
+                type="button"
+                aria-label="Cancella ricerca"
+                onClick={() => setSearchQuery('')}
+                className="p-0.5 text-neutral-500 hover:text-neutral-200 absolute right-2 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
         <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-5">
+          {hasQuery ? (
+            <section className="flex flex-col gap-1.5">
+              <span className="px-1 text-xs font-medium text-neutral-300">
+                Risultati ({searchResults.length})
+              </span>
+              {searchResults.length === 0 ? (
+                <div className="px-2 py-6 text-center text-neutral-500 text-xs">
+                  Nessuna corrispondenza per “{searchQuery.trim()}”
+                </div>
+              ) : (
+                searchResults.map((hit, idx) => (
+                  <button
+                    key={`${hit.notebookId}-${hit.pageId}-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (onSelectSearchResult) {
+                        onSelectSearchResult(hit.notebookId, hit.pageId);
+                      } else {
+                        onSelectNotebook(hit.notebookId);
+                        onSelectPage(hit.pageId);
+                      }
+                      setSearchQuery('');
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg border border-neutral-800 bg-neutral-950/70 hover:bg-neutral-800/70 hover:border-amber-500/40 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-amber-300/90">
+                      <span className="truncate font-medium">{hit.notebookTitle}</span>
+                      <span className="shrink-0 text-neutral-400 tabular-nums">
+                        Pag. {hit.pageNumber}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-neutral-200 truncate">{hit.snippet}</div>
+                  </button>
+                ))
+              )}
+            </section>
+          ) : (
+          <>
           {/* Notebooks List */}
           <section className="flex flex-col gap-2">
             <div className="flex items-center justify-between px-1">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-neutral-400">
+              <span className="text-xs font-medium text-neutral-300">
                 I tuoi quaderni ({notebooks.length})
               </span>
               <button
                 type="button"
                 onClick={onCreateNotebook}
-                className="flex items-center gap-1 px-2 py-1 rounded-md bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 font-medium cursor-pointer"
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 font-medium cursor-pointer"
               >
                 <FolderPlus className="w-3.5 h-3.5" />
                 Nuovo
               </button>
             </div>
 
-            <div className="flex flex-col gap-1">
+            <div className="flex flex-col gap-1.5">
               {notebooks.map((nb) => {
                 const isActive = nb.id === activeNotebookId;
                 const isEditing = editingNbId === nb.id;
+                const isConfirmDelete = confirmDeleteNbId === nb.id;
                 return (
                   <div
                     key={nb.id}
-                    className={`group flex items-center gap-1.5 px-2.5 py-2 rounded-lg border transition-colors ${
+                    className={`group flex items-center gap-1.5 px-2.5 py-2 min-h-[44px] rounded-lg border transition-colors ${
                       isActive
                         ? 'bg-neutral-800/90 border-amber-500/50 text-white'
                         : 'bg-neutral-950/60 border-neutral-800/80 text-neutral-300 hover:bg-neutral-800/40'
@@ -136,7 +233,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                         <button
                           type="submit"
                           aria-label="Salva nome"
-                          className="p-1 text-amber-400 hover:text-amber-300 cursor-pointer"
+                          className="p-1.5 rounded-lg text-amber-400 hover:text-amber-300 hover:bg-white/10 cursor-pointer"
                         >
                           <Check className="w-3.5 h-3.5" />
                         </button>
@@ -158,22 +255,38 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                           aria-label={`Rinomina ${nb.title}`}
                           title="Rinomina"
                           onClick={() => {
+                            setConfirmDeleteNbId(null);
                             setDraftTitle(nb.title);
                             setEditingNbId(nb.id);
                           }}
-                          className="p-1 rounded text-neutral-400 hover:text-white hover:bg-neutral-700/60 opacity-80 hover:opacity-100 cursor-pointer"
+                          className="p-1.5 rounded text-neutral-400 hover:text-white hover:bg-neutral-700/60 opacity-80 hover:opacity-100 cursor-pointer"
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
                         {notebooks.length > 1 && (
                           <button
                             type="button"
-                            aria-label={`Elimina ${nb.title}`}
-                            title="Elimina quaderno"
-                            onClick={() => onDeleteNotebook(nb.id)}
-                            className="p-1 rounded text-neutral-400 hover:text-rose-300 hover:bg-rose-500/15 opacity-80 hover:opacity-100 cursor-pointer"
+                            aria-label={
+                              isConfirmDelete
+                                ? `Conferma eliminazione ${nb.title}`
+                                : `Elimina ${nb.title}`
+                            }
+                            title={isConfirmDelete ? 'Tocca ancora per eliminare' : 'Elimina quaderno'}
+                            onClick={() => {
+                              if (isConfirmDelete) {
+                                setConfirmDeleteNbId(null);
+                                onDeleteNotebook(nb.id);
+                              } else {
+                                setConfirmDeleteNbId(nb.id);
+                              }
+                            }}
+                            className={`rounded cursor-pointer transition-colors ${
+                              isConfirmDelete
+                                ? 'px-2 py-1 text-[11px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/50'
+                                : 'p-1.5 text-neutral-400 hover:text-rose-300 hover:bg-rose-500/15 opacity-80 hover:opacity-100'
+                            }`}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            {isConfirmDelete ? 'Sicuro?' : <Trash2 className="w-3.5 h-3.5" />}
                           </button>
                         )}
                       </>
@@ -184,19 +297,19 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
             </div>
           </section>
 
-          <div className="h-px bg-neutral-800" />
+          <div className="h-px bg-white/10" />
 
           {/* Pages of Active Notebook */}
           {activeNotebook && (
             <section className="flex flex-col gap-2">
-              <div className="flex items-center justify-between px-1">
-                <span className="text-[11px] font-medium uppercase tracking-wider text-neutral-400 truncate">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <span className="text-xs font-medium text-neutral-300 truncate">
                   Pagine · {activeNotebook.title}
                 </span>
                 <button
                   type="button"
                   onClick={onAddPage}
-                  className="flex items-center gap-1 px-2 py-1 rounded-md bg-neutral-800 text-neutral-200 hover:bg-neutral-700 font-medium shrink-0 cursor-pointer"
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-neutral-800 text-neutral-200 hover:bg-neutral-700 font-medium shrink-0 cursor-pointer"
                 >
                   <FilePlus2 className="w-3.5 h-3.5" />
                   Aggiungi
@@ -236,9 +349,9 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                             aria-label={`Elimina pagina ${idx + 1}`}
                             title="Elimina pagina"
                             onClick={() => onDeletePage(pg.id)}
-                            className="p-1 rounded text-neutral-500 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                            className="p-1.5 rounded-lg text-neutral-500 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
                           >
-                            <Trash2 className="w-3 h-3" />
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       )}
@@ -248,42 +361,71 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
               </div>
             </section>
           )}
+          </>
+          )}
         </div>
 
-        {(onExportBackup || onImportBackup) && (
-          <div className="p-3 border-t border-neutral-800 bg-neutral-950/60 flex items-center gap-2">
-            {onExportBackup && (
-              <button
-                type="button"
-                onClick={onExportBackup}
-                className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg border border-neutral-700 bg-neutral-900 text-neutral-200 hover:bg-neutral-800 font-medium transition-colors cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5 text-amber-400" />
-                Backup
-              </button>
-            )}
-            {onImportBackup && (
+        {(onImportPdf || onExportBackup || onImportBackup) && (
+          <div className="p-3 border-t border-white/10 bg-neutral-950/50 flex flex-col gap-2">
+            {onImportPdf && (
               <>
                 <input
-                  ref={backupInputRef}
+                  ref={pdfInputRef}
                   type="file"
-                  accept=".json,application/json"
+                  accept="application/pdf,.pdf"
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     e.target.value = '';
-                    if (file) onImportBackup(file);
+                    if (file) onImportPdf(file);
                   }}
                 />
                 <button
                   type="button"
-                  onClick={() => backupInputRef.current?.click()}
-                  className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg border border-neutral-700 bg-neutral-900 text-neutral-200 hover:bg-neutral-800 font-medium transition-colors cursor-pointer"
+                  onClick={() => pdfInputRef.current?.click()}
+                  className="w-full flex items-center justify-center gap-1.5 py-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 font-medium transition-colors cursor-pointer"
                 >
-                  <Upload className="w-3.5 h-3.5 text-amber-400" />
-                  Ripristina
+                  <FileUp className="w-3.5 h-3.5" />
+                  Importa PDF annotabile
                 </button>
               </>
+            )}
+            {(onExportBackup || onImportBackup) && (
+              <div className="flex items-center gap-2">
+                {onExportBackup && (
+                  <button
+                    type="button"
+                    onClick={onExportBackup}
+                    className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl border border-white/10 bg-neutral-950/60 text-neutral-200 hover:bg-white/10 font-medium transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5 text-amber-400" />
+                    Backup
+                  </button>
+                )}
+                {onImportBackup && (
+                  <>
+                    <input
+                      ref={backupInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) onImportBackup(file);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => backupInputRef.current?.click()}
+                      className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl border border-white/10 bg-neutral-950/60 text-neutral-200 hover:bg-white/10 font-medium transition-colors cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-amber-400" />
+                      Ripristina
+                    </button>
+                  </>
+                )}
+              </div>
             )}
           </div>
         )}

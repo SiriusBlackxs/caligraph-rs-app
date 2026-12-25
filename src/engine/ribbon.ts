@@ -29,6 +29,15 @@ function computeRibbonOffsets(
     };
   }
 
+  let minP = deduped[0].pressure;
+  let maxP = deduped[0].pressure;
+  for (let i = 1; i < n; i++) {
+    const pr = deduped[i].pressure;
+    if (pr < minP) minP = pr;
+    if (pr > maxP) maxP = pr;
+  }
+  const hasPressureVariation = maxP - minP >= 0.045;
+
   const left: Array<{ x: number; y: number }> = new Array(n);
   const right: Array<{ x: number; y: number }> = new Array(n);
 
@@ -61,7 +70,7 @@ function computeRibbonOffsets(
     const len = Math.max(Math.hypot(tx, ty), 1e-4);
     const nx = -ty / len;
     const ny = tx / len;
-    const taper = n >= 4 && (i === 0 || i === n - 1) ? 0.72 : 1.0;
+    const taper = hasPressureVariation && n >= 4 && (i === 0 || i === n - 1) ? 0.72 : 1.0;
     const halfW = Math.max(baseWidth * p.pressure * 0.5 * zoom * taper, 0.45);
 
     left[i] = { x: p.x + nx * halfW, y: p.y + ny * halfW };
@@ -205,24 +214,45 @@ export function drawRibbonOnCanvas(
     return Math.max((screenPts.length - 1) * 2, 2);
   }
 
-  // Dashed or dotted Xournal++ pen & geometric strokes
-  if (lineStyle !== 'solid') {
-    let sumP = 0;
-    for (let i = 0; i < screenPts.length; i++) sumP += screenPts[i].pressure;
-    const avgP = sumP / Math.max(screenPts.length, 1);
-    const strokeW = Math.max(baseWidth * avgP * zoom, 1.1);
+  // Uniform-pressure solid strokes (geometric lines, rectangles, circles, straight/curved/double arrows)
+  // render via native Canvas2D stroke() so edges stay mathematically straight, ends never pinch,
+  // and corners stay crisp without protruding cap blobs.
+  let minP = screenPts[0].pressure;
+  let maxP = screenPts[0].pressure;
+  let sumP = screenPts[0].pressure;
+  for (let i = 1; i < screenPts.length; i++) {
+    const pr = screenPts[i].pressure;
+    sumP += pr;
+    if (pr < minP) minP = pr;
+    if (pr > maxP) maxP = pr;
+  }
+  const avgP = sumP / Math.max(screenPts.length, 1);
+  const isUniformPressure = maxP - minP < 0.045;
+
+  if (lineStyle !== 'solid' || isUniformPressure) {
+    const strokeW = Math.max(baseWidth * avgP * zoom, lineStyle === 'solid' ? 0.9 : 1.1);
     ctx.lineWidth = strokeW;
     ctx.lineCap = lineStyle === 'dashed' ? 'butt' : 'round';
     ctx.lineJoin = 'round';
-    ctx.setLineDash(
-      lineStyle === 'dashed'
-        ? [Math.max(strokeW * 3.4, 8), Math.max(strokeW * 2.2, 6)]
-        : [0.5, Math.max(strokeW * 2.4, 5)],
-    );
+    if (lineStyle !== 'solid') {
+      ctx.setLineDash(
+        lineStyle === 'dashed'
+          ? [Math.max(strokeW * 3.4, 8), Math.max(strokeW * 2.2, 6)]
+          : [0.5, Math.max(strokeW * 2.4, 5)],
+      );
+    }
+    const first = screenPts[0];
+    const last = screenPts[screenPts.length - 1];
+    const isClosed =
+      screenPts.length >= 4 && Math.hypot(last.x - first.x, last.y - first.y) <= Math.max(strokeW * 0.35, 1.5);
     ctx.beginPath();
-    ctx.moveTo(screenPts[0].x, screenPts[0].y);
-    for (let i = 1; i < screenPts.length; i++) {
+    ctx.moveTo(first.x, first.y);
+    const limit = isClosed ? screenPts.length - 1 : screenPts.length;
+    for (let i = 1; i < limit; i++) {
       ctx.lineTo(screenPts[i].x, screenPts[i].y);
+    }
+    if (isClosed) {
+      ctx.closePath();
     }
     ctx.stroke();
     ctx.restore();

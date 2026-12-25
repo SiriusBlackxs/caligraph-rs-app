@@ -40,9 +40,9 @@ const PIPELINE_STAGES = [
 
 export const ArchitectureView: React.FC = () => {
   return (
-    <div className="max-w-5xl mx-auto px-6 py-8">
+    <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
       <div className="pb-6 border-b border-neutral-800">
-        <h1 className="text-2xl font-semibold text-neutral-100">
+        <h1 className="text-xl sm:text-2xl font-semibold text-neutral-100">
           Architettura del Sistema caligraph-rs
         </h1>
         <p className="mt-1.5 text-sm text-neutral-400 max-w-2xl">
@@ -53,14 +53,14 @@ export const ArchitectureView: React.FC = () => {
 
       <div className="mt-6 divide-y divide-neutral-800 border border-neutral-800 rounded-xl bg-neutral-900/40">
         {PIPELINE_STAGES.map((stage) => (
-          <div key={stage.index} className="p-5 flex flex-col sm:flex-row sm:items-start gap-4">
+          <div key={stage.index} className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
             <span className="font-mono text-sm font-semibold text-amber-400 tabular-nums shrink-0 pt-0.5">
               {stage.index}.
             </span>
             <div className="flex-1 min-w-0">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                 <h2 className="text-base font-semibold text-neutral-100">{stage.title}</h2>
-                <span className="text-xs font-mono text-neutral-400">{stage.module}</span>
+                <span className="text-xs font-mono text-neutral-400 break-words">{stage.module}</span>
               </div>
               <p className="mt-1.5 text-sm text-neutral-300 leading-relaxed">{stage.detail}</p>
             </div>

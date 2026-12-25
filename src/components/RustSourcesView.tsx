@@ -47,10 +47,10 @@ export const RustSourcesView: React.FC = () => {
   };
 
   return (
-    <div className="max-w-7xl mx-auto px-6 py-8">
+    <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
       <div className="flex flex-wrap items-end justify-between gap-4 pb-6 border-b border-neutral-800">
-        <div>
-          <h1 className="text-2xl font-semibold text-neutral-100">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl font-semibold text-neutral-100">
             Sorgenti Nativo Rust (Linux Wayland / X11)
           </h1>
           <p className="mt-1.5 text-sm text-neutral-400 max-w-2xl">
@@ -64,7 +64,7 @@ export const RustSourcesView: React.FC = () => {
         <button
           type="button"
           onClick={handleDownloadZip}
-          className="flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 text-neutral-950 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0"
+          className="flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 text-neutral-950 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Download className="w-4 h-4" />
           Scarica Crate .zip
@@ -74,7 +74,7 @@ export const RustSourcesView: React.FC = () => {
       <div className="mt-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <nav
           aria-label="File del crate Rust"
-          className="lg:col-span-4 border border-neutral-800 rounded-xl bg-neutral-900/40 divide-y divide-neutral-800"
+          className="lg:col-span-4 min-w-0 border border-neutral-800 rounded-xl bg-neutral-900/40 divide-y divide-neutral-800"
         >
           {RUST_SOURCE_FILES.map((file) => {
             const active = file.path === activeFile.path;
@@ -83,7 +83,7 @@ export const RustSourcesView: React.FC = () => {
                 key={file.path}
                 type="button"
                 onClick={() => setSelectedPath(file.path)}
-                className={`w-full text-left px-4 py-3 transition-colors ${
+                className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
                   active
                     ? 'bg-neutral-800/80 text-white'
                     : 'text-neutral-300 hover:bg-neutral-800/40'
@@ -99,17 +99,17 @@ export const RustSourcesView: React.FC = () => {
           })}
         </nav>
 
-        <div className="lg:col-span-8 border border-neutral-800 rounded-xl bg-neutral-900/60 overflow-hidden">
-          <div className="flex items-center justify-between gap-4 px-4 py-3 border-b border-neutral-800">
-            <div className="min-w-0">
+        <div className="lg:col-span-8 min-w-0 border border-neutral-800 rounded-xl bg-neutral-900/60 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-neutral-800">
+            <div className="min-w-0 break-words">
               <span className="text-xs font-mono text-amber-400">{activeFile.path}</span>
-              <span className="mx-2 text-neutral-600">·</span>
-              <span className="text-xs text-neutral-400">{activeFile.role}</span>
+              <span className="mx-2 text-neutral-600 hidden sm:inline">·</span>
+              <span className="block sm:inline text-xs text-neutral-400">{activeFile.role}</span>
             </div>
             <button
               type="button"
               onClick={handleCopy}
-              className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-neutral-700 bg-neutral-800 text-neutral-200 hover:text-white whitespace-nowrap shrink-0 transition-colors"
+              className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-neutral-700 bg-neutral-800 text-neutral-200 hover:text-white whitespace-nowrap shrink-0 transition-colors cursor-pointer"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-amber-400" /> : <Copy className="w-3.5 h-3.5" />}
               {copied ? 'Copiato' : 'Copia'}
