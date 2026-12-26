@@ -16,6 +16,16 @@ function normalizeForSearch(raw: string): string {
     .toLowerCase();
 }
 
+const normalizedTextCache = new WeakMap<object, { raw: string; normalized: string }>();
+
+function getNormalizedField(obj: object, raw: string): string {
+  const cached = normalizedTextCache.get(obj);
+  if (cached && cached.raw === raw) return cached.normalized;
+  const normalized = normalizeForSearch(raw);
+  normalizedTextCache.set(obj, { raw, normalized });
+  return normalized;
+}
+
 /**
  * Searches all notebooks and pages case- and accent-insensitively across
  * notebook titles, page titles, and SmartNote text content.
@@ -33,7 +43,7 @@ export function searchNotebooks(
   for (const nb of notebooks) {
     if (hits.length >= maxResults) break;
 
-    if (normalizeForSearch(nb.title).includes(q) && nb.pages.length > 0) {
+    if (getNormalizedField(nb, nb.title).includes(q) && nb.pages.length > 0) {
       hits.push({
         notebookId: nb.id,
         notebookTitle: nb.title,
@@ -48,7 +58,7 @@ export function searchNotebooks(
       if (hits.length >= maxResults) break;
       const pg = nb.pages[pi];
 
-      if (normalizeForSearch(pg.title).includes(q)) {
+      if (getNormalizedField(pg, pg.title).includes(q)) {
         hits.push({
           notebookId: nb.id,
           notebookTitle: nb.title,
@@ -61,7 +71,7 @@ export function searchNotebooks(
 
       for (const note of pg.smartNotes) {
         if (hits.length >= maxResults) break;
-        const normalized = normalizeForSearch(note.text);
+        const normalized = getNormalizedField(note, note.text);
         const idx = normalized.indexOf(q);
         if (idx === -1) continue;
         const start = Math.max(0, idx - 22);

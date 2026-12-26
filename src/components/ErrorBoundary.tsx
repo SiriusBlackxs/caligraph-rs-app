@@ -3,23 +3,29 @@ import { AlertTriangle, RotateCcw } from 'lucide-react';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
+  inline?: boolean;
+  onBack?: () => void;
 }
 
 interface ErrorBoundaryState {
   hasError: boolean;
   errorMessage: string;
+  isChunkError: boolean;
 }
 
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
   constructor(props: ErrorBoundaryProps) {
     super(props);
-    this.state = { hasError: false, errorMessage: '' };
+    this.state = { hasError: false, errorMessage: '', isChunkError: false };
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    const msg = error?.message || 'Errore imprevisto durante il rendering.';
+    const isChunkError = /dynamically imported module|chunk|loading css|failed to fetch/i.test(msg);
     return {
       hasError: true,
-      errorMessage: error?.message || 'Errore imprevisto durante il rendering.',
+      errorMessage: msg,
+      isChunkError,
     };
   }
 
@@ -28,7 +34,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   private handleRetry = (): void => {
-    this.setState({ hasError: false, errorMessage: '' });
+    this.setState({ hasError: false, errorMessage: '', isChunkError: false });
   };
 
   private handleReload = (): void => {
@@ -40,8 +46,13 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       return this.props.children;
     }
 
+    const { inline, onBack } = this.props;
+    const containerClass = inline
+      ? 'flex-1 w-full bg-neutral-950 text-neutral-100 flex items-center justify-center p-6'
+      : 'min-h-dvh w-full bg-neutral-950 text-neutral-100 flex items-center justify-center p-6';
+
     return (
-      <div className="min-h-dvh w-full bg-neutral-950 text-neutral-100 flex items-center justify-center p-6">
+      <div className={containerClass}>
         <div
           role="alert"
           className="w-full max-w-md rounded-2xl border border-white/10 bg-neutral-900/90 p-6 shadow-2xl"
@@ -52,15 +63,18 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             </div>
             <div>
               <h1 className="text-base font-semibold text-neutral-100">
-                Qualcosa è andato storto
+                {this.state.isChunkError
+                  ? 'Nuova versione disponibile'
+                  : 'Qualcosa è andato storto'}
               </h1>
               <p className="text-xs text-neutral-400">caligraph-rs</p>
             </div>
           </div>
 
           <p className="mt-4 text-sm text-neutral-300 leading-relaxed">
-            Si è verificato un errore imprevisto nell&apos;interfaccia. I tuoi quaderni e le pagine
-            restano salvati in locale nel browser.
+            {this.state.isChunkError
+              ? "Impossibile caricare questa sezione (probabilmente l'app è stata aggiornata). Ricarica la pagina per proseguire."
+              : "Si è verificato un errore imprevisto in questa vista. I tuoi quaderni e le pagine restano salvati in locale nel browser."}
           </p>
 
           <div className="mt-5 flex flex-wrap items-center gap-2.5">
@@ -72,13 +86,26 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               <RotateCcw className="h-4 w-4" />
               Ricarica l&apos;app
             </button>
-            <button
-              type="button"
-              onClick={this.handleRetry}
-              className="rounded-xl border border-white/10 bg-neutral-950/60 px-4 py-2.5 text-sm font-medium text-neutral-200 hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              Riprova
-            </button>
+            {inline && onBack ? (
+              <button
+                type="button"
+                onClick={() => {
+                  this.handleRetry();
+                  onBack();
+                }}
+                className="rounded-xl border border-white/10 bg-neutral-950/60 px-4 py-2.5 text-sm font-medium text-neutral-200 hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                Torna al foglio
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={this.handleRetry}
+                className="rounded-xl border border-white/10 bg-neutral-950/60 px-4 py-2.5 text-sm font-medium text-neutral-200 hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                Riprova
+              </button>
+            )}
           </div>
 
           {this.state.errorMessage && (

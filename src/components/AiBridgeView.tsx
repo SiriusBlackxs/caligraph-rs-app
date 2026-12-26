@@ -13,6 +13,7 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
 }) => {
   const [selectedIdx, setSelectedIdx] = useState<number>(0);
   const [copied, setCopied] = useState<boolean>(false);
+  const [copyError, setCopyError] = useState<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -28,9 +29,16 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
 
   const handleCopy = () => {
     if (!selected) return;
+    if (!navigator.clipboard?.writeText) {
+      setCopyError(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopyError(false), 2500);
+      return;
+    }
     navigator.clipboard
-      ?.writeText(JSON.stringify(selected, null, 2))
+      .writeText(JSON.stringify(selected, null, 2))
       .then(() => {
+        setCopyError(false);
         setCopied(true);
         if (copyTimerRef.current !== null) {
           window.clearTimeout(copyTimerRef.current);
@@ -38,7 +46,12 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
         copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
       })
       .catch(() => {
-        // Ignore clipboard permission denials cleanly
+        setCopied(false);
+        setCopyError(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => setCopyError(false), 2500);
       });
   };
 
@@ -50,10 +63,11 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
             Interfaccia Bridge AI (Socket JSON + Contesto Semantico)
           </h1>
           <p className="mt-1.5 text-sm text-neutral-400 max-w-2xl">
-            Ogni cluster stabilizzato sul foglio viene serializzato secondo il protocollo non
-            bloccante <span className="font-mono text-neutral-200">caligraph-ai-v1</span> (Unix
-            Domain Socket su Linux e analisi contestuale multimodale Gemini nel workspace web) per
-            riconoscere l&apos;intera parola o formula e correggere lettere sproporzionate o fuori posto.
+            L&apos;app web funziona al 100% in locale senza API esterne. Ogni cluster stabilizzato
+            sul foglio viene serializzato nel formato non bloccante{' '}
+            <span className="font-mono text-neutral-200">caligraph-ai-v1</span> per il debug del
+            riconoscimento locale e per il demone Unix Domain Socket opzionale del crate nativo
+            Rust su Linux (l&apos;unico che supporta un bridge Gemini esterno su richiesta).
           </p>
         </div>
 
@@ -122,7 +136,7 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
                 className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-neutral-700 bg-neutral-800 text-neutral-200 hover:text-white transition-colors cursor-pointer"
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-amber-400" /> : <Copy className="w-3.5 h-3.5" />}
-                {copied ? 'Copiato' : 'Copia JSON'}
+                {copied ? 'Copiato' : copyError ? 'Copia non riuscita' : 'Copia JSON'}
               </button>
             </div>
 

@@ -8,17 +8,31 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT ?? 3000);
 
+const IS_PROD = process.env.NODE_ENV === "production";
+
+// JSON-LD in index.html is non-executable data, so production script-src omits 'unsafe-inline'.
+// Dev mode keeps 'unsafe-inline' only for Vite's React Refresh preamble.
 const CSP_DIRECTIVES = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+  IS_PROD
+    ? "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/"
+    : "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob:",
-  "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com https://huggingface.co https://*.huggingface.co https://cdn-lfs.huggingface.co https://cdn-lfs-us-1.huggingface.co https://cas-bridge.xethub.hf.co https://cdn.jsdelivr.net",
+  // Hugging Face Hub redirects ONNX weights across regional CDNs (e.g. us.aws.cdn.hf.co, eu.aws.cdn.hf.co, *.xethub.hf.co)
+  "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://cdn.jsdelivr.net/npm/",
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
 ].join("; ");
+
+const ALLOWED_HOSTS = new Set(
+  (process.env.ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean),
+);
 
 async function startServer() {
   const app = express();
@@ -30,7 +44,7 @@ async function startServer() {
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Permissions-Policy", "microphone=(), camera=(), geolocation=()");
     res.setHeader("Content-Security-Policy", CSP_DIRECTIVES);
-    if (process.env.NODE_ENV === "production") {
+    if (IS_PROD) {
       res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
     }
     next();
@@ -44,7 +58,7 @@ async function startServer() {
     res.status(404).json({ error: "Endpoint API non disponibile: l'app funziona solo in locale." });
   });
 
-  if (process.env.NODE_ENV !== "production") {
+  if (!IS_PROD) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -68,8 +82,11 @@ async function startServer() {
             return parsed.origin;
           }
         } catch {
-          // Ignore invalid APP_URL and fall back to validated request host
+          // Ignore invalid APP_URL
         }
+      }
+      if (ALLOWED_HOSTS.size === 0) {
+        return "";
       }
       const rawHost = (req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
       const rawProto = (req.get("x-forwarded-proto") || req.protocol || "https")
@@ -78,6 +95,7 @@ async function startServer() {
         .toLowerCase();
       if (
         rawHost &&
+        ALLOWED_HOSTS.has(rawHost.toLowerCase()) &&
         /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) &&
         (rawProto === "http" || rawProto === "https")
       ) {
@@ -97,20 +115,29 @@ async function startServer() {
         .replace("</head>", `${canonicalTag}\n  </head>`);
     };
 
-    app.get("/", (req, res) => {
+    const sendHtml = (req: express.Request, res: express.Response) => {
       if (!rawIndexHtml) {
         res.status(404).send("Build not found");
         return;
       }
+      res.setHeader("Cache-Control", "no-cache");
       res.type("html").send(renderIndexWithOrigin(req));
-    });
+    };
+
+    app.get("/", sendHtml);
 
     app.use(
       express.static(distDir, {
         index: false,
+        dotfiles: "ignore",
         setHeaders: (res, filePath) => {
           if (filePath.endsWith(".webmanifest")) {
             res.setHeader("Content-Type", "application/manifest+json");
+          }
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          } else if (filePath.endsWith(".html") || filePath.endsWith("sw.js")) {
+            res.setHeader("Cache-Control", "no-cache");
           }
         },
       }),
@@ -121,11 +148,7 @@ async function startServer() {
         res.status(404).json({ error: "Endpoint API non trovato." });
         return;
       }
-      if (!rawIndexHtml) {
-        res.status(404).send("Build not found");
-        return;
-      }
-      res.type("html").send(renderIndexWithOrigin(req));
+      sendHtml(req, res);
     });
   }
 

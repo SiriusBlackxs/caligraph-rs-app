@@ -24,6 +24,27 @@ interface PageThumbnailProps {
 
 const THUMB_W = 136;
 const THUMB_H = 92;
+const MAX_CACHED_BG_IMAGES = 32;
+const decodedBgCache = new Map<string, HTMLImageElement>();
+
+function getCachedBgImage(src: string): HTMLImageElement | null {
+  const existing = decodedBgCache.get(src);
+  if (!existing) return null;
+  // Refresh insertion order for LRU eviction
+  decodedBgCache.delete(src);
+  decodedBgCache.set(src, existing);
+  return existing;
+}
+
+function setCachedBgImage(src: string, img: HTMLImageElement): void {
+  if (decodedBgCache.has(src)) {
+    decodedBgCache.delete(src);
+  } else if (decodedBgCache.size >= MAX_CACHED_BG_IMAGES) {
+    const oldest = decodedBgCache.keys().next().value;
+    if (oldest !== undefined) decodedBgCache.delete(oldest);
+  }
+  decodedBgCache.set(src, img);
+}
 
 function measureNoteWorldBounds(
   ctx: CanvasRenderingContext2D,
@@ -276,10 +297,19 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
       };
 
       if (page.backgroundImage) {
-        const img = new Image();
-        img.onload = () => render(img);
-        img.onerror = () => render(null);
-        img.src = page.backgroundImage;
+        const src = page.backgroundImage;
+        const cached = getCachedBgImage(src);
+        if (cached) {
+          render(cached);
+        } else {
+          const img = new Image();
+          img.onload = () => {
+            setCachedBgImage(src, img);
+            render(img);
+          };
+          img.onerror = () => render(null);
+          img.src = src;
+        }
       } else {
         render(null);
       }

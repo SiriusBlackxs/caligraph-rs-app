@@ -8,11 +8,26 @@ import {
   env,
 } from '@huggingface/transformers';
 import {
+  LOCAL_ENGINE_IDS,
   RECOGNITION_ENGINE_MAP,
   getEngineDtype,
   getQwenPrompt,
   type LocalEngineId,
 } from './recognitionEngines';
+
+const LOCAL_ENGINE_ID_SET = new Set<string>(LOCAL_ENGINE_IDS);
+function isValidLocalEngineId(val: unknown): val is LocalEngineId {
+  return typeof val === 'string' && LOCAL_ENGINE_ID_SET.has(val);
+}
+
+function urlMatchesModelId(url: string, modelId: string): boolean {
+  try {
+    const pathname = new URL(url).pathname;
+    return pathname.includes(`/${modelId}/`) || pathname.endsWith(`/${modelId}`);
+  } catch {
+    return false;
+  }
+}
 
 interface LoadMessage {
   type: 'load';
@@ -193,7 +208,7 @@ function makeProgressAggregator(
         progress: 99,
         statusText: `Avvio motore… ${elapsedSec}s`,
       });
-      if (elapsedSec >= 90 && !stallTriggered && initStallHandler) {
+      if (elapsedSec >= 120 && !stallTriggered && initStallHandler) {
         stallTriggered = true;
         stop();
         initStallHandler();
@@ -287,6 +302,15 @@ function formatFriendlyError(err: unknown): string {
   if (lower.includes('404') || lower.includes('not found')) {
     return 'File del modello non trovato sul server remoto.';
   }
+  if (lower.includes('429') || lower.includes('rate limit')) {
+    return 'Troppi tentativi verso Hugging Face: riprova tra qualche minuto.';
+  }
+  if (lower.includes('401') || lower.includes('403') || lower.includes('forbidden')) {
+    return 'Accesso rifiutato dal server del modello (HTTP 403).';
+  }
+  if (lower.includes('content security policy') || lower.includes('csp')) {
+    return 'Download bloccato dalla policy di sicurezza del browser.';
+  }
   if (lower.includes('failed to fetch') || lower.includes('network')) {
     return 'Rete bloccata o assente: impossibile scaricare il modello.';
   }
@@ -317,7 +341,7 @@ async function clearModelCache(modelId: string) {
       const cache = await caches.open(key);
       const reqs = await cache.keys();
       for (const req of reqs) {
-        if (req.url.includes(modelId)) {
+        if (urlMatchesModelId(req.url, modelId)) {
           await cache.delete(req);
         }
       }
@@ -330,6 +354,25 @@ async function clearModelCache(modelId: string) {
 async function ensureLoaded(engineId: LocalEngineId, requestId: number): Promise<LoadedVlmEntry> {
   const existing = loadedModels.get(engineId);
   if (existing) return existing;
+
+  // Keep only one heavy VLM resident in VRAM/RAM at a time
+  for (const [otherId, otherEntry] of loadedModels.entries()) {
+    if (otherId === engineId) continue;
+    try {
+      if (typeof otherEntry.model.dispose === 'function') {
+        await otherEntry.model.dispose();
+      }
+    } catch {
+      // Non-fatal disposal error
+    }
+    loadedModels.delete(otherId);
+    post({
+      type: 'unloaded',
+      requestId: -1,
+      engineId: otherId,
+      clearedCache: false,
+    });
+  }
 
   await configureEnvironment();
   await applyCachePolicyForEngine(engineId);
@@ -364,7 +407,7 @@ async function ensureLoaded(engineId: LocalEngineId, requestId: number): Promise
     tracker.onInitStall(() => {
       rejectStall?.(
         new Error(
-          `L'avvio di ${meta.label} si è bloccato dopo il download (memoria o browser non sufficiente). Prova a ricaricare o usa Rapido.`,
+          `L'avvio di ${meta.label} si è bloccato dopo il download (memoria o browser non sufficiente). Prova a ricaricare o usa Browser locale.`,
         ),
       );
     });
@@ -420,9 +463,17 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
   if (!msg) return;
 
   if (msg.type === 'cancel') {
-    cancelledRequestIds.add(msg.requestId);
+    if (typeof msg.requestId === 'number') {
+      if (cancelledRequestIds.size >= 200) {
+        const oldest = cancelledRequestIds.values().next().value;
+        if (oldest !== undefined) cancelledRequestIds.delete(oldest);
+      }
+      cancelledRequestIds.add(msg.requestId);
+    }
     return;
   }
+
+  if (!isValidLocalEngineId(msg.engineId)) return;
 
   if (msg.type === 'unload') {
     enqueueTask(async () => {
@@ -550,6 +601,17 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
           max_new_tokens: maxNewTokens,
           do_sample: false,
         });
+        if (cancelledRequestIds.delete(msg.requestId)) {
+          post({
+            type: 'recognized',
+            requestId: msg.requestId,
+            engineId: msg.engineId,
+            text: '',
+            elapsedMs: Date.now() - t0,
+            cancelled: true,
+          });
+          return;
+        }
         const inputLen = (inputs as { input_ids?: { dims?: number[] } }).input_ids?.dims?.[1] ?? 0;
         const sliceable = generated as { slice?: (a: null, b: [number, null]) => unknown };
         const trimmed =
@@ -575,6 +637,8 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
           engineId: msg.engineId,
           error: formatFriendlyError(err),
         });
+      } finally {
+        cancelledRequestIds.delete(msg.requestId);
       }
     });
   }

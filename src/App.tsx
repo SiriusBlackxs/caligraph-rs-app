@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Download, FileImage, FileText, Loader2, Upload } from 'lucide-react';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { NotebooksDrawer } from './components/NotebooksDrawer';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { buildAiClusterPayload } from './engine/aiBridge';
@@ -16,7 +17,7 @@ const RustSourcesView = lazy(() =>
   import('./components/RustSourcesView').then((m) => ({ default: m.RustSourcesView })),
 );
 import { createDemoStrokes } from './engine/sampleData';
-import { createDemoSmartNotes, dedupeSmartNoteIds } from './engine/smartNotes';
+import { createDemoSmartNotes } from './engine/smartNotes';
 import type {
   AiClusterPayload,
   AiContextResult,
@@ -38,30 +39,32 @@ import {
 } from './engine/storageDb';
 import { createSaveScheduler } from './engine/saveScheduler';
 import { sanitizeExportFilename } from './engine/filename';
+import {
+  MAX_BACKUP_BYTES,
+  MAX_NOTEBOOKS,
+  MAX_PAGES_PER_NOTEBOOK,
+  MAX_PDF_UPLOAD_BYTES,
+  MAX_XOPP_UPLOAD_BYTES,
+  sanitizeNotebookTitle,
+} from './engine/limits';
+import {
+  DEFAULT_SETTLE_DELAY_MS,
+  genSafeId,
+  parseSavedLibraryPayload,
+  sanitizeSmartNotes,
+  sanitizeStrokeArray,
+  type SavedLibraryV2,
+} from './engine/librarySchema';
 
 type ActiveTab = 'canvas' | 'ai' | 'rust' | 'arch';
 
 const LEGACY_STORAGE_KEY = 'caligraph_rs_notebook_v1';
 const STORAGE_KEY_V2 = 'caligraph_rs_notebooks_v2';
-const DEFAULT_SETTLE_DELAY_MS = 1500;
-const MAX_BACKUP_BYTES = 25 * 1024 * 1024;
-const MAX_PDF_UPLOAD_BYTES = 30 * 1024 * 1024;
-const MAX_XOPP_UPLOAD_BYTES = 15 * 1024 * 1024;
-const MAX_PAGES_PER_NOTEBOOK = 200;
-const MAX_STROKES_PER_PAGE = 20_000;
-const MAX_POINTS_PER_STROKE = 15_000;
-const MAX_BG_IMAGE_CHARS = 8 * 1024 * 1024;
-const SAFE_COLOR_RE =
-  /^(?:#[0-9a-fA-F]{3,4}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
-const SAFE_BG_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/i;
-const VALID_LINE_STYLES = new Set(['solid', 'dashed', 'dotted']);
 
-interface SavedLibraryV2 {
-  activeNotebookId: string;
-  activePageId: string;
-  contextAiEnabled: boolean;
-  settleDelayMs: number;
-  notebooks: Notebook[];
+interface NoticeState {
+  message: string;
+  level: 'info' | 'error';
+  persistent: boolean;
 }
 
 interface LegacySavedNotebook {
@@ -81,151 +84,6 @@ const VALID_BACKGROUNDS = new Set<CanvasBackground>(['dark', 'paper', 'dotted', 
 const VALID_MODES = new Set<DrawMode>(['calligraphy', 'freehand']);
 const VALID_STRENGTHS = new Set<BeautifyStrength>(['weak', 'strong']);
 const VALID_NOTE_STYLES = new Set<NoteFontStyle>(['caveat', 'kalam', 'cormorant']);
-
-function genId(prefix: string): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `${prefix}-${crypto.randomUUID()}`;
-  }
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function isSafeColor(raw: unknown): raw is string {
-  return typeof raw === 'string' && SAFE_COLOR_RE.test(raw.trim());
-}
-
-function isValidStrokeArray(raw: unknown): raw is CanvasStroke[] {
-  if (!Array.isArray(raw) || raw.length > MAX_STROKES_PER_PAGE) return false;
-  return raw.every((s) => {
-    if (!s || typeof s !== 'object') return false;
-    const item = s as Partial<CanvasStroke>;
-    if (
-      typeof item.id !== 'number' ||
-      !Number.isFinite(item.id) ||
-      (item.mode !== 'calligraphy' && item.mode !== 'freehand') ||
-      (item.tool !== 'pen' && item.tool !== 'highlighter') ||
-      !isSafeColor(item.color) ||
-      typeof item.baseWidth !== 'number' ||
-      !Number.isFinite(item.baseWidth) ||
-      item.baseWidth <= 0 ||
-      item.baseWidth > 120 ||
-      !Array.isArray(item.rawPoints) ||
-      !Array.isArray(item.displayPoints) ||
-      item.rawPoints.length > MAX_POINTS_PER_STROKE ||
-      item.displayPoints.length > MAX_POINTS_PER_STROKE
-    ) {
-      return false;
-    }
-    if (
-      item.opacity !== undefined &&
-      (typeof item.opacity !== 'number' ||
-        !Number.isFinite(item.opacity) ||
-        item.opacity < 0 ||
-        item.opacity > 1)
-    ) {
-      return false;
-    }
-    if (item.lineStyle !== undefined && !VALID_LINE_STYLES.has(item.lineStyle)) {
-      return false;
-    }
-    if (item.deleted !== undefined && typeof item.deleted !== 'boolean') {
-      return false;
-    }
-    if (item.isBeautified !== undefined && typeof item.isBeautified !== 'boolean') {
-      return false;
-    }
-    if (
-      item.clusterId !== undefined &&
-      (typeof item.clusterId !== 'number' || !Number.isFinite(item.clusterId))
-    ) {
-      return false;
-    }
-    const ptsOk = (pts: unknown[]) =>
-      pts.every((p) => {
-        if (!p || typeof p !== 'object') return false;
-        const pt = p as Partial<CanvasStroke['displayPoints'][number]>;
-        return (
-          typeof pt.x === 'number' &&
-          Number.isFinite(pt.x) &&
-          typeof pt.y === 'number' &&
-          Number.isFinite(pt.y) &&
-          typeof pt.pressure === 'number' &&
-          Number.isFinite(pt.pressure)
-        );
-      });
-    return ptsOk(item.rawPoints) && ptsOk(item.displayPoints);
-  });
-}
-
-function sanitizeSmartNotes(raw: unknown): SmartNote[] {
-  if (!Array.isArray(raw)) return [];
-  const result: SmartNote[] = [];
-  for (const n of raw) {
-    if (
-      !n ||
-      typeof n !== 'object' ||
-      typeof n.id !== 'number' ||
-      !Number.isFinite(n.id) ||
-      typeof n.clusterId !== 'number' ||
-      !Number.isFinite(n.clusterId) ||
-      typeof n.text !== 'string' ||
-      typeof n.x !== 'number' ||
-      !Number.isFinite(n.x) ||
-      typeof n.y !== 'number' ||
-      !Number.isFinite(n.y) ||
-      typeof n.fontSize !== 'number' ||
-      !Number.isFinite(n.fontSize) ||
-      typeof n.maxWidth !== 'number' ||
-      !Number.isFinite(n.maxWidth) ||
-      typeof n.angleRad !== 'number' ||
-      !Number.isFinite(n.angleRad) ||
-      !isSafeColor(n.color) ||
-      !Array.isArray(n.sourceStrokeIds)
-    ) {
-      continue;
-    }
-    const cleanSourceIds = (n.sourceStrokeIds as unknown[])
-      .filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
-      .slice(0, 200);
-    const cleanMarks = Array.isArray(n.eraseMarks)
-      ? n.eraseMarks
-          .filter(
-            (m: unknown): m is { x: number; y: number; r: number } =>
-              Boolean(m) &&
-              typeof (m as { x?: unknown }).x === 'number' &&
-              Number.isFinite((m as { x: number }).x) &&
-              typeof (m as { y?: unknown }).y === 'number' &&
-              Number.isFinite((m as { y: number }).y) &&
-              typeof (m as { r?: unknown }).r === 'number' &&
-              Number.isFinite((m as { r: number }).r) &&
-              (m as { r: number }).r > 0 &&
-              (m as { r: number }).r <= 200,
-          )
-          .slice(0, 400)
-          .map((m: unknown) => {
-            const mark = m as { x: number; y: number; r: number };
-            return { x: mark.x, y: mark.y, r: mark.r };
-          })
-      : undefined;
-    // Copy only explicitly allowlisted fields to avoid carrying arbitrary JSON properties
-    const cleanNote: SmartNote = {
-      id: n.id,
-      clusterId: n.clusterId,
-      text: n.text.slice(0, 8000),
-      x: n.x,
-      y: n.y,
-      fontSize: Math.max(8, Math.min(1024, n.fontSize)),
-      maxWidth: Math.max(20, Math.min(20_000, n.maxWidth)),
-      angleRad: n.angleRad,
-      color: n.color,
-      sourceStrokeIds: cleanSourceIds,
-      ...(typeof n.isMath === 'boolean' ? { isMath: n.isMath } : {}),
-      ...(cleanMarks && cleanMarks.length > 0 ? { eraseMarks: cleanMarks } : {}),
-    };
-    result.push(cleanNote);
-    if (result.length >= 2000) break;
-  }
-  return dedupeSmartNoteIds(result);
-}
 
 function createDefaultLibrary(): SavedLibraryV2 {
   const nbId = 'nb-default';
@@ -260,61 +118,6 @@ function createDefaultLibrary(): SavedLibraryV2 {
   };
 }
 
-function parseSavedLibraryPayload(raw: unknown): SavedLibraryV2 | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const parsed = raw as Partial<SavedLibraryV2>;
-  if (!Array.isArray(parsed.notebooks) || parsed.notebooks.length === 0) return null;
-  const cleanNotebooks: Notebook[] = [];
-  for (const nb of parsed.notebooks) {
-    if (!nb || typeof nb !== 'object' || typeof nb.id !== 'string' || !Array.isArray(nb.pages)) {
-      continue;
-    }
-    const cleanPages: NotebookPage[] = nb.pages
-      .slice(0, MAX_PAGES_PER_NOTEBOOK)
-      .filter((pg) => pg && typeof pg === 'object' && typeof pg.id === 'string' && isValidStrokeArray(pg.strokes))
-      .map((pg, idx) => ({
-        id: pg.id,
-        title: typeof pg.title === 'string' && pg.title.trim() ? pg.title.slice(0, 120) : `Pagina ${idx + 1}`,
-        strokes: pg.strokes,
-        smartNotes: sanitizeSmartNotes(pg.smartNotes),
-        ...(typeof pg.backgroundImage === 'string' &&
-        pg.backgroundImage.length <= MAX_BG_IMAGE_CHARS &&
-        SAFE_BG_DATA_URL_RE.test(pg.backgroundImage)
-          ? { backgroundImage: pg.backgroundImage }
-          : {}),
-      }));
-    if (cleanPages.length === 0) continue;
-    cleanNotebooks.push({
-      id: nb.id,
-      title: typeof nb.title === 'string' && nb.title.trim() ? nb.title : 'Quaderno',
-      updatedAt: typeof nb.updatedAt === 'number' ? nb.updatedAt : Date.now(),
-      background: nb.background && VALID_BACKGROUNDS.has(nb.background) ? nb.background : 'dark',
-      mode: nb.mode && VALID_MODES.has(nb.mode) ? nb.mode : 'calligraphy',
-      strength: nb.strength && VALID_STRENGTHS.has(nb.strength) ? nb.strength : 'strong',
-      noteStyle: nb.noteStyle && VALID_NOTE_STYLES.has(nb.noteStyle) ? nb.noteStyle : 'caveat',
-      showOriginalInk: Boolean(nb.showOriginalInk),
-      pages: cleanPages,
-    });
-  }
-  if (cleanNotebooks.length === 0) return null;
-  const activeNb =
-    cleanNotebooks.find((n) => n.id === parsed.activeNotebookId) ?? cleanNotebooks[0];
-  const activePg =
-    activeNb.pages.find((p) => p.id === parsed.activePageId) ?? activeNb.pages[0];
-  const rawDelay =
-    typeof parsed.settleDelayMs === 'number' && Number.isFinite(parsed.settleDelayMs)
-      ? parsed.settleDelayMs
-      : DEFAULT_SETTLE_DELAY_MS;
-  return {
-    activeNotebookId: activeNb.id,
-    activePageId: activePg.id,
-    contextAiEnabled:
-      typeof parsed.contextAiEnabled === 'boolean' ? parsed.contextAiEnabled : true,
-    settleDelayMs: Math.min(Math.max(rawDelay, 500), 3500),
-    notebooks: cleanNotebooks,
-  };
-}
-
 function loadSavedLibrary(): SavedLibraryV2 {
   try {
     const rawV2 = window.localStorage.getItem(STORAGE_KEY_V2);
@@ -327,7 +130,8 @@ function loadSavedLibrary(): SavedLibraryV2 {
     const rawLegacy = window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (rawLegacy) {
       const legacy = JSON.parse(rawLegacy) as Partial<LegacySavedNotebook>;
-      if (legacy && typeof legacy === 'object' && isValidStrokeArray(legacy.strokes)) {
+      const cleanLegacyStrokes = legacy && typeof legacy === 'object' ? sanitizeStrokeArray(legacy.strokes) : null;
+      if (legacy && cleanLegacyStrokes) {
         const rawDelay =
           typeof legacy.settleDelayMs === 'number' && Number.isFinite(legacy.settleDelayMs)
             ? legacy.settleDelayMs
@@ -361,7 +165,7 @@ function loadSavedLibrary(): SavedLibraryV2 {
                 {
                   id: 'pg-1',
                   title: 'Pagina 1',
-                  strokes: legacy.strokes,
+                  strokes: cleanLegacyStrokes,
                   smartNotes: sanitizeSmartNotes(legacy.smartNotes),
                 },
               ],
@@ -415,7 +219,15 @@ export default function App() {
   const [aiPayloads, setAiPayloads] = useState<AiClusterPayload[]>(
     () => initialRef.current!.payloads,
   );
-  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState<NoticeState | null>(null);
+  const showNotice = useCallback(
+    (message: string, opts?: { level?: 'info' | 'error'; persistent?: boolean }) => {
+      const level = opts?.level ?? 'info';
+      const persistent = opts?.persistent ?? level === 'error';
+      setImportNotice({ message, level, persistent });
+    },
+    [],
+  );
   const [docGeneration, setDocGeneration] = useState<number>(0);
   const [notebooksOpen, setNotebooksOpen] = useState<boolean>(false);
   const [exportOpen, setExportOpen] = useState<boolean>(false);
@@ -438,19 +250,27 @@ export default function App() {
   }, [activeNotebook.pages, activePageId]);
   const activePage = activeNotebook.pages[activePageIndex];
 
+  const markUserEdited = useCallback(() => {
+    if (!idbReadyRef.current) {
+      userEditedBeforeIdbRef.current = true;
+    }
+  }, []);
+
   const updateActiveNotebook = useCallback(
     (updater: (nb: Notebook) => Notebook) => {
+      markUserEdited();
       setNotebooks((prev) =>
         prev.map((nb) =>
           nb.id === activeNotebook.id ? { ...updater(nb), updatedAt: Date.now() } : nb,
         ),
       );
     },
-    [activeNotebook.id],
+    [activeNotebook.id, markUserEdited],
   );
 
   const updateActivePage = useCallback(
     (updater: (pg: NotebookPage) => NotebookPage) => {
+      markUserEdited();
       setNotebooks((prev) =>
         prev.map((nb) =>
           nb.id === activeNotebook.id
@@ -463,7 +283,7 @@ export default function App() {
         ),
       );
     },
-    [activeNotebook.id, activePage.id],
+    [activeNotebook.id, activePage.id, markUserEdited],
   );
 
   const setStrokes = useCallback<React.Dispatch<React.SetStateAction<CanvasStroke[]>>>(
@@ -549,16 +369,20 @@ export default function App() {
           return;
         }
         try {
+          // Omit backgroundImage in localStorage fallback to avoid blowing the ~5 MB quota
           const compact: SavedLibraryV2 = {
             ...persisted,
             notebooks: persisted.notebooks.map((nb) => ({
               ...nb,
-              pages: nb.pages.map((pg) => ({
-                ...pg,
-                strokes: pg.strokes.some((s) => s.deleted)
-                  ? pg.strokes.filter((s) => !s.deleted)
-                  : pg.strokes,
-              })),
+              pages: nb.pages.map((pg) => {
+                const { backgroundImage: _bg, ...rest } = pg;
+                return {
+                  ...rest,
+                  strokes: pg.strokes.some((s) => s.deleted)
+                    ? pg.strokes.filter((s) => !s.deleted)
+                    : pg.strokes,
+                };
+              }),
             })),
           };
           window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(compact));
@@ -566,7 +390,10 @@ export default function App() {
         } catch {
           if (!quotaWarnedRef.current) {
             quotaWarnedRef.current = true;
-            setImportNotice('Spazio locale pieno: usa Backup JSON per salvare i quaderni');
+            showNotice('Spazio locale pieno: usa Backup JSON per salvare i quaderni', {
+              level: 'error',
+              persistent: true,
+            });
           }
         }
       });
@@ -575,9 +402,7 @@ export default function App() {
 
   // Persist multi-notebook library selectively per page to IndexedDB (with safe localStorage fallback)
   useEffect(() => {
-    if (idbReadyRef.current) {
-      userEditedBeforeIdbRef.current = true;
-    }
+    if (!idbReadyRef.current) return;
     const persisted: SavedLibraryV2 = {
       activeNotebookId: activeNotebook.id,
       activePageId: activePage.id,
@@ -629,9 +454,7 @@ export default function App() {
   }, [exportOpen]);
 
   useEffect(() => {
-    if (!importNotice) return;
-    const isPersistent = /Spazio locale pieno|Impossibile|Errore|non valido|…/i.test(importNotice);
-    if (isPersistent) return;
+    if (!importNotice || importNotice.persistent) return;
     const timer = window.setTimeout(() => {
       setImportNotice(null);
     }, 4500);
@@ -700,8 +523,16 @@ export default function App() {
   );
 
   const handleCreateNotebook = useCallback(() => {
-    const nbId = genId('nb');
-    const pgId = genId('pg');
+    if (notebooks.length >= MAX_NOTEBOOKS) {
+      showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+        level: 'error',
+        persistent: true,
+      });
+      return;
+    }
+    markUserEdited();
+    const nbId = genSafeId('nb');
+    const pgId = genSafeId('pg');
     const nextNb: Notebook = {
       id: nbId,
       title: `Quaderno ${notebooks.length + 1}`,
@@ -719,19 +550,25 @@ export default function App() {
     setActivePageId(pgId);
     setImportNotice(null);
     setDocGeneration((g) => g + 1);
-  }, [activeNotebook.background, activeNotebook.noteStyle, notebooks.length]);
+  }, [activeNotebook.background, activeNotebook.noteStyle, markUserEdited, notebooks.length, showNotice]);
 
-  const handleRenameNotebook = useCallback((notebookId: string, nextTitle: string) => {
-    setNotebooks((prev) =>
-      prev.map((nb) =>
-        nb.id === notebookId ? { ...nb, title: nextTitle, updatedAt: Date.now() } : nb,
-      ),
-    );
-  }, []);
+  const handleRenameNotebook = useCallback(
+    (notebookId: string, nextTitle: string) => {
+      markUserEdited();
+      const safeTitle = sanitizeNotebookTitle(nextTitle, 'Quaderno');
+      setNotebooks((prev) =>
+        prev.map((nb) =>
+          nb.id === notebookId ? { ...nb, title: safeTitle, updatedAt: Date.now() } : nb,
+        ),
+      );
+    },
+    [markUserEdited],
+  );
 
   const handleDeleteNotebook = useCallback(
     (notebookId: string) => {
       if (notebooks.length <= 1) return;
+      markUserEdited();
       const remaining = notebooks.filter((n) => n.id !== notebookId);
       setNotebooks(remaining);
       if (notebookId === activeNotebook.id) {
@@ -741,7 +578,7 @@ export default function App() {
         setDocGeneration((g) => g + 1);
       }
     },
-    [activeNotebook.id, notebooks],
+    [activeNotebook.id, markUserEdited, notebooks],
   );
 
   const handleSelectPage = useCallback(
@@ -755,7 +592,15 @@ export default function App() {
   );
 
   const handleAddPage = useCallback(() => {
-    const pgId = genId('pg');
+    if (activeNotebook.pages.length >= MAX_PAGES_PER_NOTEBOOK) {
+      showNotice(`Limite raggiunto: massimo ${MAX_PAGES_PER_NOTEBOOK} pagine per quaderno`, {
+        level: 'error',
+        persistent: true,
+      });
+      return;
+    }
+    markUserEdited();
+    const pgId = genSafeId('pg');
     historyRef.current.clear();
     setNotebooks((prev) =>
       prev.map((nb) =>
@@ -774,7 +619,7 @@ export default function App() {
     setActivePageId(pgId);
     setImportNotice(null);
     setDocGeneration((g) => g + 1);
-  }, [activeNotebook.id]);
+  }, [activeNotebook.id, activeNotebook.pages.length, markUserEdited, showNotice]);
 
   const handleDeletePage = useCallback(
     (pageId: string) => {
@@ -796,58 +641,70 @@ export default function App() {
     [activeNotebook.id, activeNotebook.pages, activePage.id, activePageIndex],
   );
 
-  const handleImportPdfFile = useCallback(async (file: File) => {
-    if (file.size > MAX_PDF_UPLOAD_BYTES) {
-      setImportNotice('File PDF troppo grande (limite 30 MB)');
-      return;
-    }
-    try {
-      setImportNotice('Preparazione pagine PDF…');
-      const { renderPdfFileToImages } = await import('./engine/pdfImport');
-      const rendered = await renderPdfFileToImages(file, {
-        maxPages: 25,
-        onProgress: (cur, total) => setImportNotice(`Conversione PDF ${cur}/${total}…`),
-      });
-      if (rendered.length === 0) {
-        setImportNotice('Nessuna pagina leggibile nel file PDF');
+  const handleImportPdfFile = useCallback(
+    async (file: File) => {
+      if (notebooks.length >= MAX_NOTEBOOKS) {
+        showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+          level: 'error',
+          persistent: true,
+        });
         return;
       }
-      historyRef.current.clear();
-      const nbId = genId('nb');
-      const pages: NotebookPage[] = rendered.map((pg) => ({
-        id: genId('pg'),
-        title: `Pagina ${pg.pageNumber}`,
-        strokes: [],
-        smartNotes: [],
-        backgroundImage: pg.dataUrl,
-      }));
-      const title = file.name.replace(/\.pdf$/i, '') || 'PDF annotato';
-      setNotebooks((prev) => [
-        ...prev,
-        {
-          id: nbId,
-          title,
-          updatedAt: Date.now(),
-          background: 'paper',
-          mode: 'freehand',
-          strength: 'weak',
-          noteStyle: 'caveat',
-          showOriginalInk: false,
-          pages,
-        },
-      ]);
-      setActiveNotebookId(nbId);
-      setActivePageId(pages[0].id);
-      setDocGeneration((g) => g + 1);
-      setNotebooksOpen(false);
-      setActiveTab('canvas');
-      setImportNotice(
-        `PDF importato (${pages.length} ${pages.length === 1 ? 'pagina' : 'pagine'})`,
-      );
-    } catch {
-      setImportNotice('Impossibile leggere il file PDF');
-    }
-  }, []);
+      if (file.size > MAX_PDF_UPLOAD_BYTES) {
+        showNotice('File PDF troppo grande (limite 30 MB)', { level: 'error', persistent: true });
+        return;
+      }
+      try {
+        showNotice('Preparazione pagine PDF…', { persistent: true });
+        const { renderPdfFileToImages } = await import('./engine/pdfImport');
+        const rendered = await renderPdfFileToImages(file, {
+          maxPages: 25,
+          onProgress: (cur, total) =>
+            showNotice(`Conversione PDF ${cur}/${total}…`, { persistent: true }),
+        });
+        if (rendered.length === 0) {
+          showNotice('Nessuna pagina leggibile nel file PDF', { level: 'error', persistent: true });
+          return;
+        }
+        markUserEdited();
+        historyRef.current.clear();
+        const nbId = genSafeId('nb');
+        const pages: NotebookPage[] = rendered.map((pg) => ({
+          id: genSafeId('pg'),
+          title: `Pagina ${pg.pageNumber}`,
+          strokes: [],
+          smartNotes: [],
+          backgroundImage: pg.dataUrl,
+        }));
+        const title = sanitizeNotebookTitle(file.name.replace(/\.pdf$/i, ''), 'PDF annotato');
+        setNotebooks((prev) => [
+          ...prev,
+          {
+            id: nbId,
+            title,
+            updatedAt: Date.now(),
+            background: 'paper',
+            mode: 'freehand',
+            strength: 'weak',
+            noteStyle: 'caveat',
+            showOriginalInk: false,
+            pages,
+          },
+        ]);
+        setActiveNotebookId(nbId);
+        setActivePageId(pages[0].id);
+        setDocGeneration((g) => g + 1);
+        setNotebooksOpen(false);
+        setActiveTab('canvas');
+        showNotice(
+          `PDF importato (${pages.length} ${pages.length === 1 ? 'pagina' : 'pagine'})`,
+        );
+      } catch {
+        showNotice('Impossibile leggere il file PDF', { level: 'error', persistent: true });
+      }
+    },
+    [markUserEdited, notebooks.length, showNotice],
+  );
 
   const handleJumpToPage = useCallback((notebookId: string, pageId: string) => {
     historyRef.current.clear();
@@ -858,60 +715,77 @@ export default function App() {
     setActiveTab('canvas');
   }, []);
 
-  const handleImportXoppFile = useCallback(async (file: File) => {
-    if (file.size > MAX_XOPP_UPLOAD_BYTES) {
-      setImportNotice('File .xopp troppo grande (limite 15 MB)');
-      return;
-    }
-    try {
-      const [{ importXoppGzip }, buf] = await Promise.all([
-        import('./engine/xopp'),
-        file.arrayBuffer().then((ab) => new Uint8Array(ab)),
-      ]);
-      const doc = importXoppGzip(buf, 100);
-      const totalItems = doc.pages.reduce(
-        (acc, p) => acc + p.strokes.length + p.smartNotes.length,
-        0,
-      );
-      if (totalItems === 0) {
-        setImportNotice('Nessun tratto trovato nel file .xopp');
+  const handleImportXoppFile = useCallback(
+    async (file: File) => {
+      if (notebooks.length >= MAX_NOTEBOOKS) {
+        showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+          level: 'error',
+          persistent: true,
+        });
         return;
       }
-      historyRef.current.clear();
-      const nbId = genId('nb');
-      const importedPages: NotebookPage[] = doc.pages.map((pg, idx) => ({
-        id: genId('pg'),
-        title: `Pagina ${idx + 1}`,
-        strokes: pg.strokes,
-        smartNotes: pg.smartNotes,
-      }));
-      const importedTitle = file.name.replace(/\.(xopp|xoj|xml)$/i, '') || 'Importato';
-      setNotebooks((prev) => [
-        ...prev,
-        {
-          id: nbId,
-          title: importedTitle,
-          updatedAt: Date.now(),
-          background: doc.background,
-          mode: 'freehand',
-          strength: 'weak',
-          noteStyle: 'caveat',
-          showOriginalInk: false,
-          pages: importedPages,
-        },
-      ]);
-      setActiveNotebookId(nbId);
-      setActivePageId(importedPages[0].id);
-      setAiPayloads([]);
-      setDocGeneration((g) => g + 1);
-      setActiveTab('canvas');
-      setImportNotice(
-        `Importati ${doc.strokes.length} tratti (${doc.pageCount} pag.) da ${file.name}`,
-      );
-    } catch {
-      setImportNotice('Impossibile leggere il file .xopp selezionato');
-    }
-  }, []);
+      if (file.size > MAX_XOPP_UPLOAD_BYTES) {
+        showNotice('File .xopp troppo grande (limite 15 MB)', { level: 'error', persistent: true });
+        return;
+      }
+      try {
+        const [{ importXoppGzip }, buf] = await Promise.all([
+          import('./engine/xopp'),
+          file.arrayBuffer().then((ab) => new Uint8Array(ab)),
+        ]);
+        const doc = importXoppGzip(buf, 100);
+        const totalItems = doc.pages.reduce(
+          (acc, p) => acc + p.strokes.length + p.smartNotes.length,
+          0,
+        );
+        if (totalItems === 0) {
+          showNotice('Nessun tratto trovato nel file .xopp', { level: 'error', persistent: true });
+          return;
+        }
+        markUserEdited();
+        historyRef.current.clear();
+        const nbId = genSafeId('nb');
+        const importedPages: NotebookPage[] = doc.pages.map((pg, idx) => ({
+          id: genSafeId('pg'),
+          title: `Pagina ${idx + 1}`,
+          strokes: pg.strokes,
+          smartNotes: pg.smartNotes,
+        }));
+        const importedTitle = sanitizeNotebookTitle(
+          file.name.replace(/\.(xopp|xoj|xml)$/i, ''),
+          'Importato',
+        );
+        setNotebooks((prev) => [
+          ...prev,
+          {
+            id: nbId,
+            title: importedTitle,
+            updatedAt: Date.now(),
+            background: doc.background,
+            mode: 'freehand',
+            strength: 'weak',
+            noteStyle: 'caveat',
+            showOriginalInk: false,
+            pages: importedPages,
+          },
+        ]);
+        setActiveNotebookId(nbId);
+        setActivePageId(importedPages[0].id);
+        setAiPayloads([]);
+        setDocGeneration((g) => g + 1);
+        setActiveTab('canvas');
+        showNotice(
+          `Importati ${doc.strokes.length} tratti (${doc.pageCount} pag.) da ${importedTitle}`,
+        );
+      } catch {
+        showNotice('Impossibile leggere il file .xopp selezionato', {
+          level: 'error',
+          persistent: true,
+        });
+      }
+    },
+    [markUserEdited, notebooks.length, showNotice],
+  );
 
   const handleExportXopp = useCallback(async () => {
     setExportOpen(false);
@@ -932,9 +806,9 @@ export default function App() {
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
-      setImportNotice('Errore durante esportazione .xopp');
+      showNotice('Errore durante esportazione .xopp', { level: 'error', persistent: true });
     }
-  }, [activeNotebook.background, activeNotebook.pages, activeNotebook.title]);
+  }, [activeNotebook.background, activeNotebook.pages, activeNotebook.title, showNotice]);
 
   const handleExportBackup = useCallback(() => {
     const snapshot: SavedLibraryV2 = {
@@ -950,7 +824,7 @@ export default function App() {
         })),
       })),
     };
-    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(snapshot)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -959,37 +833,47 @@ export default function App() {
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setImportNotice(`Backup esportato (${notebooks.length} quaderni)`);
-  }, [activeNotebook.id, activePage.id, contextAiEnabled, notebooks, settleDelayMs]);
+    showNotice(`Backup esportato (${notebooks.length} quaderni)`);
+  }, [activeNotebook.id, activePage.id, contextAiEnabled, notebooks, settleDelayMs, showNotice]);
 
-  const handleImportBackup = useCallback(async (file: File) => {
-    if (file.size > MAX_BACKUP_BYTES) {
-      setImportNotice('File di backup troppo grande (limite 25 MB)');
-      return;
-    }
-    try {
-      const text = await file.text();
-      const restored = parseSavedLibraryPayload(JSON.parse(text));
-      if (!restored) {
-        setImportNotice('File di backup non valido');
+  const handleImportBackup = useCallback(
+    async (file: File) => {
+      if (file.size > MAX_BACKUP_BYTES) {
+        showNotice('File di backup troppo grande (limite 25 MB)', {
+          level: 'error',
+          persistent: true,
+        });
         return;
       }
-      historyRef.current.clear();
-      invalidateSelectiveSaveCache(saveCacheRef.current);
-      setNotebooks(restored.notebooks);
-      setActiveNotebookId(restored.activeNotebookId);
-      setActivePageId(restored.activePageId);
-      setContextAiEnabled(restored.contextAiEnabled);
-      setSettleDelayMs(restored.settleDelayMs);
-      setAiPayloads([]);
-      setDocGeneration((g) => g + 1);
-      setNotebooksOpen(false);
-      setActiveTab('canvas');
-      setImportNotice(`Backup ripristinato (${restored.notebooks.length} quaderni)`);
-    } catch {
-      setImportNotice('Impossibile leggere il file di backup JSON');
-    }
-  }, []);
+      try {
+        const text = await file.text();
+        const restored = parseSavedLibraryPayload(JSON.parse(text));
+        if (!restored) {
+          showNotice('File di backup non valido', { level: 'error', persistent: true });
+          return;
+        }
+        markUserEdited();
+        historyRef.current.clear();
+        invalidateSelectiveSaveCache(saveCacheRef.current);
+        setNotebooks(restored.notebooks);
+        setActiveNotebookId(restored.activeNotebookId);
+        setActivePageId(restored.activePageId);
+        setContextAiEnabled(restored.contextAiEnabled);
+        setSettleDelayMs(restored.settleDelayMs);
+        setAiPayloads([]);
+        setDocGeneration((g) => g + 1);
+        setNotebooksOpen(false);
+        setActiveTab('canvas');
+        showNotice(`Backup ripristinato (${restored.notebooks.length} quaderni)`);
+      } catch {
+        showNotice('Impossibile leggere il file di backup JSON', {
+          level: 'error',
+          persistent: true,
+        });
+      }
+    },
+    [markUserEdited, showNotice],
+  );
 
   const handleExportPng = useCallback(async () => {
     setExportOpen(false);
@@ -1008,13 +892,13 @@ export default function App() {
         },
         `${activeNotebook.title}-pag-${activePageIndex + 1}`,
       );
-      setImportNotice('Immagine PNG esportata');
+      showNotice('Immagine PNG esportata');
     } catch {
-      setImportNotice('Errore durante esportazione PNG');
+      showNotice('Errore durante esportazione PNG', { level: 'error', persistent: true });
     } finally {
       setExportBusy(false);
     }
-  }, [activeNotebook, activePage, activePageIndex]);
+  }, [activeNotebook, activePage, activePageIndex, showNotice]);
 
   const handleExportPdf = useCallback(async () => {
     setExportOpen(false);
@@ -1031,17 +915,17 @@ export default function App() {
         },
         activeNotebook.title,
       );
-      setImportNotice(
+      showNotice(
         activeNotebook.pages.length > 1
           ? `PDF esportato (${activeNotebook.pages.length} pagine)`
           : 'PDF esportato',
       );
     } catch {
-      setImportNotice('Errore durante esportazione PDF');
+      showNotice('Errore durante esportazione PDF', { level: 'error', persistent: true });
     } finally {
       setExportBusy(false);
     }
-  }, [activeNotebook]);
+  }, [activeNotebook, showNotice]);
 
   return (
     <div className="min-h-screen flex flex-col bg-neutral-950 text-neutral-100">
@@ -1122,6 +1006,16 @@ export default function App() {
               type="button"
               disabled={exportBusy}
               onClick={() => setExportOpen((o) => !o)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setExportOpen(true);
+                  window.requestAnimationFrame(() => {
+                    const first = exportMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+                    first?.focus();
+                  });
+                }
+              }}
               aria-expanded={exportOpen}
               aria-label={exportBusy ? 'Esportazione in corso' : 'Esporta'}
               title="Esporta in PDF, PNG o Xournal++ (.xopp)"
@@ -1140,6 +1034,26 @@ export default function App() {
               <div
                 role="menu"
                 aria-label="Formati di esportazione"
+                onKeyDown={(e) => {
+                  const items = Array.from(
+                    e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+                  );
+                  if (items.length === 0) return;
+                  const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    items[(idx + 1) % items.length].focus();
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    items[(idx - 1 + items.length) % items.length].focus();
+                  } else if (e.key === 'Home') {
+                    e.preventDefault();
+                    items[0].focus();
+                  } else if (e.key === 'End') {
+                    e.preventDefault();
+                    items[items.length - 1].focus();
+                  }
+                }}
                 className="absolute right-0 top-full mt-2 w-56 p-1.5 rounded-2xl bg-neutral-900/90 backdrop-blur-md border border-white/10 shadow-2xl flex flex-col gap-0.5 text-xs z-50"
               >
                 <button
@@ -1218,7 +1132,8 @@ export default function App() {
           onUpdateClusterPayload={handleUpdateClusterPayload}
           onLoadSample={handleLoadSample}
           docGeneration={docGeneration}
-          externalNotice={importNotice}
+          externalNotice={importNotice?.message ?? null}
+          externalNoticeLevel={importNotice?.level}
           onClearNotice={() => setImportNotice(null)}
           notebookTitle={activeNotebook.title}
           pageIndex={activePageIndex}
@@ -1237,23 +1152,25 @@ export default function App() {
           onOpenNotebooks={() => setNotebooksOpen(true)}
         />
         {activeTab !== 'canvas' && (
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-neutral-400 text-xs gap-2">
-                <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
-                <span>Caricamento vista…</span>
-              </div>
-            }
-          >
-            {activeTab === 'ai' && (
-              <AiBridgeView
-                payloads={aiPayloads}
-                onClearPayloads={() => setAiPayloads([])}
-              />
-            )}
-            {activeTab === 'rust' && <RustSourcesView />}
-            {activeTab === 'arch' && <ArchitectureView />}
-          </Suspense>
+          <ErrorBoundary inline onBack={() => setActiveTab('canvas')}>
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center text-neutral-400 text-xs gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Caricamento vista…</span>
+                </div>
+              }
+            >
+              {activeTab === 'ai' && (
+                <AiBridgeView
+                  payloads={aiPayloads}
+                  onClearPayloads={() => setAiPayloads([])}
+                />
+              )}
+              {activeTab === 'rust' && <RustSourcesView />}
+              {activeTab === 'arch' && <ArchitectureView />}
+            </Suspense>
+          </ErrorBoundary>
         )}
       </main>
 

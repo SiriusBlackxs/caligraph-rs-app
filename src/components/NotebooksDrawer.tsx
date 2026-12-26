@@ -77,7 +77,11 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const backupModalRef = useRef<HTMLDivElement | null>(null);
+  const backupCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const beforeBackupFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -123,6 +127,21 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   }, [open]);
 
   useEffect(() => {
+    if (pendingBackupFile) {
+      beforeBackupFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const raf = window.requestAnimationFrame(() => {
+        backupCancelBtnRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (beforeBackupFocusRef.current && typeof beforeBackupFocusRef.current.focus === 'function') {
+      beforeBackupFocusRef.current.focus();
+      beforeBackupFocusRef.current = null;
+    }
+  }, [pendingBackupFile]);
+
+  useEffect(() => {
     if (!open) {
       setEditingNbId(null);
       setConfirmDeleteNbId(null);
@@ -133,6 +152,31 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
       return;
     }
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Tab') {
+        const activeContainer = pendingBackupFile ? backupModalRef.current : drawerRef.current;
+        if (!activeContainer) return;
+        const focusable = Array.from(
+          activeContainer.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]):not([type="file"]), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || !activeContainer.contains(active) || active === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (!active || !activeContainer.contains(active) || active === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
       if (e.key !== 'Escape') return;
       if (pendingBackupFile) {
         setPendingBackupFile(null);
@@ -165,15 +209,16 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
         aria-hidden="true"
       />
       <aside
+        ref={drawerRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Quaderni e pagine"
+        aria-labelledby="notebooks-drawer-title"
         className="relative z-10 w-80 max-w-[90vw] h-full bg-neutral-900/95 backdrop-blur-md border-r border-white/10 shadow-2xl flex flex-col text-xs"
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
           <div className="flex items-center gap-2 text-sm font-semibold text-neutral-100">
             <BookOpen className="w-4 h-4 text-amber-400" />
-            <span>Quaderni</span>
+            <span id="notebooks-drawer-title">Quaderni</span>
           </div>
           <button
             type="button"
@@ -563,19 +608,21 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
           onClick={() => setPendingBackupFile(null)}
         >
           <div
+            ref={backupModalRef}
             role="dialog"
             aria-modal="true"
-            aria-label="Conferma ripristino backup"
+            aria-labelledby="backup-confirm-title"
             className="w-full max-w-sm rounded-2xl border border-white/10 bg-neutral-900 p-5 shadow-2xl text-neutral-100"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-sm font-semibold">Ripristinare questo backup?</h3>
+            <h3 id="backup-confirm-title" className="text-sm font-semibold">Ripristinare questo backup?</h3>
             <p className="mt-2 text-xs text-neutral-300 leading-relaxed">
               Il file <strong className="text-amber-300 break-all">{pendingBackupFile.name}</strong>{' '}
               sostituirà tutti i quaderni attualmente salvati in questo browser.
             </p>
             <div className="mt-4 flex items-center gap-2">
               <button
+                ref={backupCancelBtnRef}
                 type="button"
                 onClick={() => setPendingBackupFile(null)}
                 className="flex-1 rounded-xl border border-white/10 bg-neutral-950/60 py-2 text-xs font-medium text-neutral-200 hover:bg-white/10 transition-colors cursor-pointer"

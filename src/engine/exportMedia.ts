@@ -1,6 +1,7 @@
 import { jsPDF } from 'jspdf';
 import { boundingBox } from './calligraphy';
 import { sanitizeExportFilename } from './filename';
+import { isSafeBgDataUrl } from './limits';
 import { drawRibbonOnCanvas } from './ribbon';
 import { drawSmartNoteOnCanvas, estimateSmartNoteBounds, resolveNoteFontCss } from './smartNotes';
 import type {
@@ -23,7 +24,7 @@ interface RenderPageOptions {
 }
 
 function loadHtmlImage(src?: string): Promise<HTMLImageElement | null> {
-  if (!src || !src.startsWith('data:image/') || typeof Image === 'undefined') {
+  if (!isSafeBgDataUrl(src) || typeof Image === 'undefined') {
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {

@@ -5,6 +5,7 @@ import { buildRustCrateZip, RUST_SOURCE_FILES } from '../engine/rustFiles';
 export const RustSourcesView: React.FC = () => {
   const [selectedPath, setSelectedPath] = useState<string>(RUST_SOURCE_FILES[0].path);
   const [copied, setCopied] = useState<boolean>(false);
+  const [copyError, setCopyError] = useState<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -19,9 +20,16 @@ export const RustSourcesView: React.FC = () => {
     RUST_SOURCE_FILES.find((f) => f.path === selectedPath) ?? RUST_SOURCE_FILES[0];
 
   const handleCopy = () => {
+    if (!navigator.clipboard?.writeText) {
+      setCopyError(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopyError(false), 2500);
+      return;
+    }
     navigator.clipboard
-      ?.writeText(activeFile.content)
+      .writeText(activeFile.content)
       .then(() => {
+        setCopyError(false);
         setCopied(true);
         if (copyTimerRef.current !== null) {
           window.clearTimeout(copyTimerRef.current);
@@ -29,7 +37,12 @@ export const RustSourcesView: React.FC = () => {
         copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
       })
       .catch(() => {
-        // Ignore clipboard permission denials cleanly
+        setCopied(false);
+        setCopyError(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => setCopyError(false), 2500);
       });
   };
 
@@ -112,7 +125,7 @@ export const RustSourcesView: React.FC = () => {
               className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-neutral-700 bg-neutral-800 text-neutral-200 hover:text-white whitespace-nowrap shrink-0 transition-colors cursor-pointer"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-amber-400" /> : <Copy className="w-3.5 h-3.5" />}
-              {copied ? 'Copiato' : 'Copia'}
+              {copied ? 'Copiato' : copyError ? 'Copia non riuscita' : 'Copia'}
             </button>
           </div>
           <pre className="p-4 text-xs font-mono text-neutral-200 overflow-x-auto max-h-[620px] leading-relaxed">

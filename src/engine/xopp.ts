@@ -8,11 +8,22 @@ import type {
   StrokePoint,
 } from './types';
 
-export const MAX_XOPP_INPUT_BYTES = 15 * 1024 * 1024;
-const MAX_XOPP_DECOMPRESSED_BYTES = 20 * 1024 * 1024;
-const MAX_XOPP_PAGES = 100;
-const MAX_XOPP_STROKES_PER_PAGE = 20_000;
-const MAX_XOPP_POINTS_PER_STROKE = 15_000;
+import {
+  MAX_POINTS_PER_STROKE,
+  MAX_SMART_NOTES_PER_PAGE,
+  MAX_SMART_NOTE_CHARS,
+  MAX_STROKES_PER_PAGE,
+  MAX_TOTAL_XOPP_PAGES,
+  MAX_TOTAL_XOPP_POINTS,
+  MAX_TOTAL_XOPP_STROKES,
+  MAX_XOPP_DECOMPRESSED_BYTES,
+  MAX_XOPP_UPLOAD_BYTES,
+} from './limits';
+
+export const MAX_XOPP_INPUT_BYTES = MAX_XOPP_UPLOAD_BYTES;
+const MAX_XOPP_PAGES = MAX_TOTAL_XOPP_PAGES;
+const MAX_XOPP_STROKES_PER_PAGE = MAX_STROKES_PER_PAGE;
+const MAX_XOPP_POINTS_PER_STROKE = MAX_POINTS_PER_STROKE;
 
 function escapeXml(raw: string): string {
   return raw
@@ -24,12 +35,39 @@ function escapeXml(raw: string): string {
 }
 
 function unescapeXml(raw: string): string {
-  return raw
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+  return raw.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g, (full, ent: string) => {
+    switch (ent) {
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'quot':
+        return '"';
+      case 'apos':
+        return "'";
+      case 'amp':
+        return '&';
+      default: {
+        let code = -1;
+        if (ent.startsWith('#x')) {
+          code = Number.parseInt(ent.slice(2), 16);
+        } else if (ent.startsWith('#')) {
+          code = Number.parseInt(ent.slice(1), 10);
+        }
+        // Only allow printable Unicode scalars (reject NUL and surrogates)
+        if (
+          Number.isInteger(code) &&
+          code > 0 &&
+          code <= 0x10ffff &&
+          (code < 0xd800 || code > 0xdfff) &&
+          (code >= 0x20 || code === 0x09 || code === 0x0a || code === 0x0d)
+        ) {
+          return String.fromCodePoint(code);
+        }
+        return full;
+      }
+    }
+  });
 }
 
 function normalizeHexRgba(hex: string, defaultAlpha = 'ff'): string {
@@ -270,12 +308,6 @@ function parseXoppColor(raw: string | undefined): string {
   return '#18181b';
 }
 
-function parseAttr(attrs: string, name: string): string | undefined {
-  const re = new RegExp(`(?:^|\\s)${name}=["']([^"']*)["']`, 'i');
-  const m = re.exec(attrs);
-  return m?.[1];
-}
-
 export interface ImportedXoppPage {
   strokes: CanvasStroke[];
   smartNotes: SmartNote[];
@@ -326,13 +358,71 @@ function centerPageContent(strokes: CanvasStroke[], smartNotes: SmartNote[]): vo
   }
 }
 
+function parseAttrsMap(rawAttrs: string): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
+  let i = 0;
+  const len = rawAttrs.length;
+  while (i < len) {
+    while (i < len && rawAttrs.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len && rawAttrs.charCodeAt(i) > 32 && rawAttrs[i] !== '=' && rawAttrs[i] !== '/') {
+      i++;
+    }
+    const name = rawAttrs.slice(nameStart, i).toLowerCase();
+    while (i < len && rawAttrs.charCodeAt(i) <= 32) i++;
+    if (!name || i >= len || rawAttrs[i] !== '=') {
+      if (i < len && rawAttrs[i] !== '/') i++;
+      continue;
+    }
+    i++; // skip '='
+    while (i < len && rawAttrs.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    const quote = rawAttrs[i];
+    if (quote === '"' || quote === "'") {
+      i++;
+      const valEnd = rawAttrs.indexOf(quote, i);
+      if (valEnd === -1) break;
+      out[name] = rawAttrs.slice(i, valEnd);
+      i = valEnd + 1;
+    } else {
+      const valStart = i;
+      while (i < len && rawAttrs.charCodeAt(i) > 32 && rawAttrs[i] !== '/') i++;
+      out[name] = rawAttrs.slice(valStart, i);
+    }
+  }
+  return out;
+}
+
 function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
+  // Reject DTD / entity declarations upfront to prevent entity expansion attacks
+  if (/<!(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
+    throw new Error('File .xopp non valido: dichiarazioni DTD/ENTITY non consentite.');
+  }
+
   let detectedBg: CanvasBackground = 'paper';
-  const bgMatch = /<background\b([^>]*)\/?>/i.exec(xml);
-  if (bgMatch) {
-    const attrs = bgMatch[1];
-    const style = (parseAttr(attrs, 'style') ?? '').toLowerCase();
-    const color = (parseAttr(attrs, 'color') ?? '').toLowerCase();
+  let sawBg = false;
+  let nextId = startStrokeId;
+  let nextNoteId = 1;
+  let totalStrokes = 0;
+  let totalPoints = 0;
+
+  const pages: ImportedXoppPage[] = [];
+  let hasExplicitPages = false;
+  let currentPage: ImportedXoppPage | null = null;
+  let fallbackPage: ImportedXoppPage = { strokes: [], smartNotes: [] };
+
+  const getTargetPage = (): ImportedXoppPage | null => {
+    if (currentPage) return currentPage;
+    if (!hasExplicitPages) return fallbackPage;
+    return null;
+  };
+
+  const handleBackground = (attrs: Record<string, string>) => {
+    if (sawBg) return;
+    sawBg = true;
+    const style = (attrs.style ?? '').toLowerCase();
+    const color = (attrs.color ?? '').toLowerCase();
     const isDarkColor =
       color.startsWith('#0') || color.startsWith('#1') || color === 'black';
     if (isDarkColor) {
@@ -346,126 +436,207 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     } else {
       detectedBg = 'paper';
     }
-  }
-
-  let nextId = startStrokeId;
-  let nextNoteId = 1;
-  const pages: ImportedXoppPage[] = [];
-
-  const extractBlock = (block: string): ImportedXoppPage => {
-    const pageStrokes: CanvasStroke[] = [];
-    const pageNotes: SmartNote[] = [];
-
-    const strokeRe = /<stroke\b([^>]*)>([\s\S]*?)<\/stroke>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = strokeRe.exec(block)) !== null) {
-      if (pageStrokes.length >= MAX_XOPP_STROKES_PER_PAGE) break;
-      const attrs = m[1];
-      const body = m[2].trim();
-      if (!body) continue;
-
-      const toolAttr = (parseAttr(attrs, 'tool') ?? 'pen').toLowerCase();
-      const isHl = toolAttr === 'highlighter';
-      const rawColorAttr = parseAttr(attrs, 'color');
-      const color = parseXoppColor(rawColorAttr);
-      const importedLineStyle = !isHl ? mapXoppToLineStyle(parseAttr(attrs, 'style')) : undefined;
-      let importedOpacity: number | undefined;
-      if (isHl && rawColorAttr) {
-        const trimmedColor = rawColorAttr.trim().toLowerCase();
-        if (/^#[0-9a-f]{8}$/.test(trimmedColor)) {
-          const alphaByte = Number.parseInt(trimmedColor.slice(7, 9), 16);
-          if (Number.isFinite(alphaByte)) {
-            importedOpacity = Math.max(0.18, Math.min(0.65, Number((alphaByte / 255).toFixed(2))));
-          }
-        }
-      }
-      const widthTokens = (parseAttr(attrs, 'width') ?? '2.4')
-        .trim()
-        .split(/\s+/)
-        .map(Number)
-        .filter((n) => Number.isFinite(n) && n > 0);
-      const peakWidth =
-        widthTokens.length > 0 ? Math.max(...widthTokens) : isHl ? 22 : 2.4;
-      const nominalWidth = widthTokens[0] ?? peakWidth;
-      const baseWidth = isHl
-        ? Math.min(Math.max(peakWidth, 8), 60)
-        : Math.min(Math.max(peakWidth, 1.5), 8.0);
-
-      const rawTokens = body.split(/\s+/);
-      const pts: StrokePoint[] = [];
-      for (let i = 0; i + 1 < rawTokens.length && pts.length < MAX_XOPP_POINTS_PER_STROKE; i += 2) {
-        const x = Number(rawTokens[i]);
-        const yRaw = Number(rawTokens[i + 1]);
-        if (!Number.isFinite(x) || !Number.isFinite(yRaw)) continue;
-        const pIdx = pts.length;
-        const wSample = widthTokens[pIdx] ?? nominalWidth;
-        const pressure = isHl
-          ? 0.65
-          : Math.min(Math.max(wSample / Math.max(baseWidth, 0.5), 0.2), 1.0);
-        pts.push({ x, y: yRaw, pressure, t_s: pIdx * 0.008 });
-      }
-      if (pts.length < 2) continue;
-
-      pageStrokes.push({
-        id: nextId++,
-        mode: 'freehand',
-        tool: isHl ? 'highlighter' : 'pen',
-        color,
-        baseWidth,
-        ...(importedOpacity !== undefined ? { opacity: importedOpacity } : {}),
-        ...(importedLineStyle ? { lineStyle: importedLineStyle } : {}),
-        rawPoints: pts,
-        displayPoints: pts.map((p) => ({ ...p })),
-        isBeautified: false,
-        deleted: false,
-        usedSyntheticPressure: false,
-      });
-    }
-
-    const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
-    let tm: RegExpExecArray | null;
-    while ((tm = textRe.exec(block)) !== null) {
-      if (pageNotes.length >= 2000) break;
-      const attrs = tm[1];
-      const text = unescapeXml(tm[2]).trim().slice(0, 8000);
-      if (!text) continue;
-      const x = Number(parseAttr(attrs, 'x') ?? 0);
-      const y = Number(parseAttr(attrs, 'y') ?? 0);
-      const rawSize = Number(parseAttr(attrs, 'size') ?? 20);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-      const fontSize = Math.max(16, Math.min(1024, Number.isFinite(rawSize) ? rawSize / 0.65 : 32));
-      const color = parseXoppColor(parseAttr(attrs, 'color'));
-      const id = nextNoteId++;
-      pageNotes.push({
-        id,
-        clusterId: id,
-        text,
-        x,
-        y,
-        fontSize,
-        maxWidth: Math.max(200, text.length * fontSize * 0.58),
-        angleRad: 0,
-        color,
-        sourceStrokeIds: [],
-      });
-    }
-
-    return { strokes: pageStrokes, smartNotes: pageNotes };
   };
 
-  const pageRe = /<page\b([^>]*)>([\s\S]*?)<\/page>/gi;
-  let pageMatch: RegExpExecArray | null;
-  while ((pageMatch = pageRe.exec(xml)) !== null) {
-    if (pages.length >= MAX_XOPP_PAGES) break;
-    const pg = extractBlock(pageMatch[2]);
-    centerPageContent(pg.strokes, pg.smartNotes);
-    pages.push(pg);
+  const handleStroke = (attrs: Record<string, string>, body: string) => {
+    const target = getTargetPage();
+    if (!target) return;
+    if (target.strokes.length >= MAX_XOPP_STROKES_PER_PAGE) return;
+    if (totalStrokes >= MAX_TOTAL_XOPP_STROKES || totalPoints >= MAX_TOTAL_XOPP_POINTS) return;
+    const trimmedBody = body.trim();
+    if (!trimmedBody) return;
+
+    const toolAttr = (attrs.tool ?? 'pen').toLowerCase();
+    const isHl = toolAttr === 'highlighter';
+    const rawColorAttr = attrs.color;
+    const color = parseXoppColor(rawColorAttr);
+    const importedLineStyle = !isHl ? mapXoppToLineStyle(attrs.style) : undefined;
+    let importedOpacity: number | undefined;
+    if (isHl && rawColorAttr) {
+      const trimmedColor = rawColorAttr.trim().toLowerCase();
+      if (/^#[0-9a-f]{8}$/.test(trimmedColor)) {
+        const alphaByte = Number.parseInt(trimmedColor.slice(7, 9), 16);
+        if (Number.isFinite(alphaByte)) {
+          importedOpacity = Math.max(0.18, Math.min(0.65, Number((alphaByte / 255).toFixed(2))));
+        }
+      }
+    }
+
+    // Parse width tokens iteratively (never spread into Math.max to avoid stack overflow)
+    const widthRaw = (attrs.width ?? '2.4').trim();
+    const widthTokens: number[] = [];
+    let peakWidth = 0;
+    if (widthRaw) {
+      const parts = widthRaw.split(/\s+/);
+      const maxWidthTokens = Math.min(parts.length, MAX_XOPP_POINTS_PER_STROKE);
+      for (let i = 0; i < maxWidthTokens; i++) {
+        const n = Number(parts[i]);
+        if (Number.isFinite(n) && n > 0) {
+          widthTokens.push(n);
+          if (n > peakWidth) peakWidth = n;
+        }
+      }
+    }
+    if (peakWidth <= 0) peakWidth = isHl ? 22 : 2.4;
+    const nominalWidth = widthTokens[0] ?? peakWidth;
+    const baseWidth = isHl
+      ? Math.min(Math.max(peakWidth, 8), 60)
+      : Math.min(Math.max(peakWidth, 1.5), 8.0);
+
+    const rawTokens = trimmedBody.split(/\s+/);
+    const remainingGlobalPoints = MAX_TOTAL_XOPP_POINTS - totalPoints;
+    const maxPts = Math.min(MAX_XOPP_POINTS_PER_STROKE, remainingGlobalPoints);
+    const pts: StrokePoint[] = [];
+    for (let i = 0; i + 1 < rawTokens.length && pts.length < maxPts; i += 2) {
+      const x = Number(rawTokens[i]);
+      const yRaw = Number(rawTokens[i + 1]);
+      if (!Number.isFinite(x) || !Number.isFinite(yRaw)) continue;
+      const pIdx = pts.length;
+      const wSample = widthTokens[pIdx] ?? nominalWidth;
+      const pressure = isHl
+        ? 0.65
+        : Math.min(Math.max(wSample / Math.max(baseWidth, 0.5), 0.2), 1.0);
+      pts.push({ x, y: yRaw, pressure, t_s: pIdx * 0.008 });
+    }
+    if (pts.length < 2) return;
+
+    totalStrokes += 1;
+    totalPoints += pts.length;
+    target.strokes.push({
+      id: nextId++,
+      mode: 'freehand',
+      tool: isHl ? 'highlighter' : 'pen',
+      color,
+      baseWidth,
+      ...(importedOpacity !== undefined ? { opacity: importedOpacity } : {}),
+      ...(importedLineStyle ? { lineStyle: importedLineStyle } : {}),
+      rawPoints: pts,
+      displayPoints: pts.map((p) => ({ ...p })),
+      isBeautified: false,
+      deleted: false,
+      usedSyntheticPressure: false,
+    });
+  };
+
+  const handleText = (attrs: Record<string, string>, body: string) => {
+    const target = getTargetPage();
+    if (!target || target.smartNotes.length >= MAX_SMART_NOTES_PER_PAGE) return;
+    const text = unescapeXml(body).trim().slice(0, MAX_SMART_NOTE_CHARS);
+    if (!text) return;
+    const x = Number(attrs.x ?? 0);
+    const y = Number(attrs.y ?? 0);
+    const rawSize = Number(attrs.size ?? 20);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const fontSize = Math.max(16, Math.min(1024, Number.isFinite(rawSize) ? rawSize / 0.65 : 32));
+    const color = parseXoppColor(attrs.color);
+    const id = nextNoteId++;
+    target.smartNotes.push({
+      id,
+      clusterId: id,
+      text,
+      x,
+      y,
+      fontSize,
+      maxWidth: Math.max(200, text.length * fontSize * 0.58),
+      angleRad: 0,
+      color,
+      sourceStrokeIds: [],
+    });
+  };
+
+  // Single-pass linear scanner: O(n) even on malformed files with unclosed tags
+  let pos = 0;
+  const len = xml.length;
+  while (pos < len) {
+    const lt = xml.indexOf('<', pos);
+    if (lt === -1) break;
+
+    // Skip XML comments <!-- ... -->
+    if (xml.startsWith('<!--', lt)) {
+      const endComment = xml.indexOf('-->', lt + 4);
+      pos = endComment === -1 ? len : endComment + 3;
+      continue;
+    }
+    // Skip processing instructions <? ... ?>
+    if (xml.startsWith('<?', lt)) {
+      const endPi = xml.indexOf('?>', lt + 2);
+      pos = endPi === -1 ? len : endPi + 2;
+      continue;
+    }
+    // Skip CDATA sections
+    if (xml.startsWith('<![CDATA[', lt)) {
+      const endCdata = xml.indexOf(']]>', lt + 9);
+      pos = endCdata === -1 ? len : endCdata + 3;
+      continue;
+    }
+
+    const gt = xml.indexOf('>', lt + 1);
+    if (gt === -1) break;
+    const inner = xml.slice(lt + 1, gt);
+    pos = gt + 1;
+
+    if (!inner) continue;
+    const isClosing = inner[0] === '/';
+    const selfClosing = !isClosing && inner[inner.length - 1] === '/';
+    const trimmed = inner.slice(isClosing ? 1 : 0, selfClosing ? -1 : undefined).trim();
+    if (!trimmed) continue;
+
+    let nameEnd = 0;
+    while (nameEnd < trimmed.length && trimmed.charCodeAt(nameEnd) > 32) nameEnd++;
+    const tag = trimmed.slice(0, nameEnd).toLowerCase();
+    const attrsRaw = trimmed.slice(nameEnd);
+
+    if (tag === 'page') {
+      if (isClosing) {
+        if (currentPage && pages.length < MAX_XOPP_PAGES) {
+          centerPageContent(currentPage.strokes, currentPage.smartNotes);
+          pages.push(currentPage);
+        }
+        currentPage = null;
+      } else if (!selfClosing) {
+        if (currentPage && pages.length < MAX_XOPP_PAGES) {
+          centerPageContent(currentPage.strokes, currentPage.smartNotes);
+          pages.push(currentPage);
+        }
+        hasExplicitPages = true;
+        currentPage = pages.length < MAX_XOPP_PAGES ? { strokes: [], smartNotes: [] } : null;
+      }
+      continue;
+    }
+
+    if (isClosing) continue;
+
+    if (tag === 'background') {
+      handleBackground(parseAttrsMap(attrsRaw));
+      continue;
+    }
+
+    if (tag === 'stroke' && !selfClosing) {
+      const closeIdx = xml.indexOf('</stroke>', pos);
+      if (closeIdx === -1) continue;
+      handleStroke(parseAttrsMap(attrsRaw), xml.slice(pos, closeIdx));
+      pos = closeIdx + 9;
+      continue;
+    }
+
+    if (tag === 'text' && !selfClosing) {
+      const closeIdx = xml.indexOf('</text>', pos);
+      if (closeIdx === -1) continue;
+      handleText(parseAttrsMap(attrsRaw), xml.slice(pos, closeIdx));
+      pos = closeIdx + 7;
+      continue;
+    }
+  }
+
+  // Handle unclosed trailing <page> gracefully without losing parsed strokes
+  if (currentPage && pages.length < MAX_XOPP_PAGES) {
+    centerPageContent(currentPage.strokes, currentPage.smartNotes);
+    pages.push(currentPage);
   }
 
   if (pages.length === 0) {
-    const pg = extractBlock(xml);
-    centerPageContent(pg.strokes, pg.smartNotes);
-    pages.push(pg);
+    centerPageContent(fallbackPage.strokes, fallbackPage.smartNotes);
+    pages.push(fallbackPage);
   }
 
   const allStrokes = pages.flatMap((p) => p.strokes);

@@ -301,7 +301,6 @@ export async function saveLibrarySelectiveToIdb(
           cache.strokesByPageId.delete(deadId);
           cache.bgByPageId.delete(deadId);
         }
-        db.close();
         resolve(true);
       };
       tx.onerror = () => {

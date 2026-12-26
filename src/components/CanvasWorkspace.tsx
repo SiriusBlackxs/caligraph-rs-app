@@ -114,7 +114,12 @@ import {
   splitPointsByCircle,
   splitStrokeByCapsule,
 } from '../engine/eraser';
-import { renderPdfFileToImages } from '../engine/pdfImport';
+import {
+  MAX_BG_IMAGE_BYTES,
+  MAX_BG_IMAGE_PIXELS,
+  MAX_BG_IMAGE_SIDE,
+  MAX_PDF_UPLOAD_BYTES,
+} from '../engine/limits';
 import {
   cloneSmartNoteWithOffset,
   cloneStrokesWithOffset,
@@ -181,6 +186,7 @@ interface CanvasWorkspaceProps {
   onLoadSample: () => void;
   docGeneration?: number;
   externalNotice?: string | null;
+  externalNoticeLevel?: 'info' | 'error';
   onClearNotice?: () => void;
   notebookTitle?: string;
   pageIndex?: number;
@@ -338,6 +344,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onLoadSample,
   docGeneration = 0,
   externalNotice,
+  externalNoticeLevel = 'info',
   onClearNotice,
   notebookTitle,
   pageIndex = 0,
@@ -1038,13 +1045,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     (file: File) => {
       if (!setBackgroundImage) return;
       const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-      const maxBytes = isPdf ? 30 * 1024 * 1024 : 15 * 1024 * 1024;
+      const maxBytes = isPdf ? MAX_PDF_UPLOAD_BYTES : MAX_BG_IMAGE_BYTES;
       if (file.size > maxBytes) {
         setContextStatus(isPdf ? 'PDF troppo grande (limite 30 MB)' : 'Immagine troppo grande (limite 15 MB)');
         return;
       }
       if (isPdf) {
-        void renderPdfFileToImages(file, { maxPages: 1 })
+        void import('../engine/pdfImport')
+          .then(({ renderPdfFileToImages }) => renderPdfFileToImages(file, { maxPages: 1 }))
           .then((pages) => {
             if (pages[0]) {
               setBackgroundImage(pages[0].dataUrl);
@@ -1061,31 +1069,84 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         setContextStatus('Usa immagini PNG, JPEG o WebP');
         return;
       }
+
+      const drawToDataUrl = (source: CanvasImageSource, srcW: number, srcH: number): boolean => {
+        if (
+          srcW <= 0 ||
+          srcH <= 0 ||
+          srcW > MAX_BG_IMAGE_SIDE ||
+          srcH > MAX_BG_IMAGE_SIDE ||
+          srcW * srcH > MAX_BG_IMAGE_PIXELS
+        ) {
+          setContextStatus('Risoluzione immagine troppo elevata (max 8192 px)');
+          return false;
+        }
+        const maxDim = 1400;
+        const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+        const w = Math.max(1, Math.round(srcW * scale));
+        const h = Math.max(1, Math.round(srcH * scale));
+        const off = document.createElement('canvas');
+        off.width = w;
+        off.height = h;
+        const ctx = off.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(source, 0, 0, w, h);
+          setBackgroundImage(off.toDataURL('image/jpeg', 0.78));
+        }
+        off.width = 0;
+        off.height = 0;
+        return true;
+      };
+
+      // Prefer createImageBitmap with resize check when supported to avoid decoding huge rasters directly
+      if (typeof createImageBitmap === 'function') {
+        const timeout = window.setTimeout(() => {
+          setContextStatus('Tempo scaduto nel caricamento dell’immagine');
+        }, 12_000);
+        void createImageBitmap(file)
+          .then((bitmap) => {
+            window.clearTimeout(timeout);
+            try {
+              drawToDataUrl(bitmap, bitmap.width, bitmap.height);
+            } finally {
+              bitmap.close();
+            }
+          })
+          .catch(() => {
+            window.clearTimeout(timeout);
+            setContextStatus('Impossibile aprire l’immagine selezionata');
+          });
+        return;
+      }
+
       const objUrl = URL.createObjectURL(file);
       const img = new Image();
+      let settled = false;
+      const cleanup = () => {
+        window.clearTimeout(timeout);
+        img.onload = null;
+        img.onerror = null;
+        URL.revokeObjectURL(objUrl);
+      };
+      const timeout = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        setContextStatus('Tempo scaduto nel caricamento dell’immagine');
+      }, 12_000);
       img.onload = () => {
+        if (settled) return;
+        settled = true;
         try {
-          const maxDim = 1400;
-          const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-          const w = Math.max(1, Math.round(img.naturalWidth * scale));
-          const h = Math.max(1, Math.round(img.naturalHeight * scale));
-          const off = document.createElement('canvas');
-          off.width = w;
-          off.height = h;
-          const ctx = off.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, w, h);
-            const dataUrl = off.toDataURL('image/jpeg', 0.78);
-            setBackgroundImage(dataUrl);
-          }
-          off.width = 0;
-          off.height = 0;
+          drawToDataUrl(img, img.naturalWidth, img.naturalHeight);
         } finally {
-          URL.revokeObjectURL(objUrl);
+          cleanup();
         }
       };
       img.onerror = () => {
-        URL.revokeObjectURL(objUrl);
+        if (settled) return;
+        settled = true;
+        cleanup();
         setContextStatus('Impossibile aprire l’immagine selezionata');
       };
       img.src = objUrl;
@@ -5859,29 +5920,37 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                       >
                         {contextStatus}
                       </button>
-                    ) : (
-                      <span
-                        role="status"
-                        aria-live="polite"
-                        className={`inline-flex items-center gap-1 max-w-full truncate font-medium rounded-xl px-2.5 py-1 sm:p-0 border sm:border-0 backdrop-blur-md sm:backdrop-blur-none ${
-                          background === 'dark'
-                            ? 'bg-neutral-900/90 sm:bg-transparent border-white/10 text-amber-400'
-                            : 'bg-white/90 sm:bg-transparent border-neutral-300/80 text-amber-700'
-                        }`}
-                      >
-                        <span className="truncate">{displayStatus}</span>
-                        {!contextStatus && !loadingLabel && externalNotice && onClearNotice && (
-                          <button
-                            type="button"
-                            aria-label="Chiudi avviso"
-                            onClick={onClearNotice}
-                            className="pointer-events-auto p-0.5 rounded hover:bg-neutral-800/40 cursor-pointer shrink-0"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        )}
-                      </span>
-                    )}
+                    ) : (() => {
+                      const isExternalError =
+                        !contextStatus && !loadingLabel && Boolean(externalNotice) && externalNoticeLevel === 'error';
+                      return (
+                        <span
+                          role={isExternalError ? 'alert' : 'status'}
+                          aria-live={isExternalError ? 'assertive' : 'polite'}
+                          className={`inline-flex items-center gap-1 max-w-full truncate font-medium rounded-xl px-2.5 py-1 sm:p-0 border sm:border-0 backdrop-blur-md sm:backdrop-blur-none ${
+                            isExternalError
+                              ? background === 'dark'
+                                ? 'bg-rose-950/90 sm:bg-transparent border-rose-500/40 text-rose-300'
+                                : 'bg-rose-50/95 sm:bg-transparent border-rose-300 text-rose-700'
+                              : background === 'dark'
+                                ? 'bg-neutral-900/90 sm:bg-transparent border-white/10 text-amber-400'
+                                : 'bg-white/90 sm:bg-transparent border-neutral-300/80 text-amber-700'
+                          }`}
+                        >
+                          <span className="truncate">{displayStatus}</span>
+                          {!contextStatus && !loadingLabel && externalNotice && onClearNotice && (
+                            <button
+                              type="button"
+                              aria-label="Chiudi avviso"
+                              onClick={onClearNotice}
+                              className="pointer-events-auto p-0.5 rounded hover:bg-neutral-800/40 cursor-pointer shrink-0"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })()}
                   </>
                 )}
               </div>

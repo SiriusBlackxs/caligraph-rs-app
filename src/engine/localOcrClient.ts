@@ -10,6 +10,20 @@ import {
 } from './recognitionEngines';
 import type { StrokePoint } from './types';
 
+const LOCAL_ENGINE_ID_SET = new Set<string>(LOCAL_ENGINE_IDS);
+function isValidLocalEngineId(val: unknown): val is LocalEngineId {
+  return typeof val === 'string' && LOCAL_ENGINE_ID_SET.has(val);
+}
+
+function urlMatchesModelId(url: string, modelId: string): boolean {
+  try {
+    const pathname = new URL(url).pathname;
+    return pathname.includes(`/${modelId}/`) || pathname.endsWith(`/${modelId}`);
+  } catch {
+    return false;
+  }
+}
+
 export type LocalEngineStates = Record<LocalEngineId, LocalEngineState>;
 
 type StateListener = (states: LocalEngineStates) => void;
@@ -89,7 +103,8 @@ function ensureWorker(): Worker {
   worker.addEventListener('message', (event: MessageEvent<Record<string, unknown>>) => {
     const data = event.data;
     if (!data || typeof data.type !== 'string') return;
-    const engineId = data.engineId as LocalEngineId | undefined;
+    const rawEngineId = data.engineId;
+    const engineId = isValidLocalEngineId(rawEngineId) ? rawEngineId : undefined;
     const reqId = typeof data.requestId === 'number' ? data.requestId : -1;
 
     if (data.type === 'progress' && engineId) {
@@ -295,7 +310,7 @@ async function probeCachedEnginesOnce() {
       if (!modelId) continue;
       const hasWeights = urls.some((u) => {
         const lower = u.toLowerCase();
-        return u.includes(modelId) && (lower.endsWith('.onnx') || lower.includes('.onnx_data'));
+        return urlMatchesModelId(u, modelId) && (lower.endsWith('.onnx') || lower.includes('.onnx_data'));
       });
       if (hasWeights) {
         updateEngineState(engineId, {
@@ -331,7 +346,11 @@ export async function loadLocalEngine(engineId: LocalEngineId): Promise<void> {
   if (states[engineId].status === 'unsupported') {
     throw new Error(states[engineId].error || 'Motore non supportato su questo dispositivo.');
   }
-  if (states[engineId].status === 'ready' || states[engineId].status === 'running') {
+  if (
+    states[engineId].status === 'ready' ||
+    states[engineId].status === 'running' ||
+    states[engineId].status === 'loading'
+  ) {
     return;
   }
   const w = ensureWorker();
@@ -459,7 +478,7 @@ export async function unloadLocalEngine(engineId: LocalEngineId): Promise<void> 
           const cache = await caches.open(key);
           const reqs = await cache.keys();
           for (const req of reqs) {
-            if (req.url.includes(modelId)) {
+            if (urlMatchesModelId(req.url, modelId)) {
               await cache.delete(req);
             }
           }
@@ -566,7 +585,10 @@ export function renderStrokesForOcr(
     ctx.stroke();
   }
 
-  return canvas.toDataURL('image/png');
+  const dataUrl = canvas.toDataURL('image/png');
+  canvas.width = 0;
+  canvas.height = 0;
+  return dataUrl;
 }
 
 export async function recognizeWithLocalEngine(
@@ -592,7 +614,7 @@ export async function recognizeWithLocalEngine(
   });
 
   const res = await new Promise<{ text?: string; elapsedMs?: number }>((resolve, reject) => {
-    const onAbort = () => {
+    const cancelRequest = (err: Error) => {
       if (!pending.has(requestId)) return;
       pending.delete(requestId);
       try {
@@ -613,11 +635,18 @@ export async function recognizeWithLocalEngine(
               : 'Pronto offline',
         });
       }
+      reject(err);
+    };
+    const onAbort = () => {
       const abortErr = new Error('Richiesta annullata.');
       abortErr.name = 'AbortError';
-      reject(abortErr);
+      cancelRequest(abortErr);
     };
+    const timeoutId = globalThis.setTimeout(() => {
+      cancelRequest(new Error(`Timeout riconoscimento locale (${RECOGNITION_ENGINE_MAP[engineId].label}).`));
+    }, 90_000);
     const cleanup = () => {
+      globalThis.clearTimeout(timeoutId);
       signal?.removeEventListener('abort', onAbort);
     };
     pending.set(requestId, {
