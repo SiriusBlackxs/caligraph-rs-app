@@ -53,10 +53,32 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
-          globIgnores: ['**/assets/aistudio/**'],
+          globIgnores: [
+            '**/assets/aistudio/**',
+            '**/assets/pdf.worker.min*.mjs',
+            '**/assets/localOcr.worker*.js',
+            '**/assets/exportMedia*.js',
+            '**/assets/html2canvas*.js',
+            '**/assets/RustSourcesView*.js',
+            '**/assets/ort-wasm*.wasm',
+          ],
           navigateFallbackDenylist: [/^\/api\//],
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/(?:pdf\.worker\.min|localOcr\.worker|exportMedia|html2canvas|RustSourcesView).*\.(?:js|mjs)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'lazy-app-chunks-cache',
+                expiration: {
+                  maxEntries: 12,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -88,8 +110,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

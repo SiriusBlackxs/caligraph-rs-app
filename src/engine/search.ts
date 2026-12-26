@@ -9,8 +9,15 @@ export interface NotebookSearchHit {
   snippet: string;
 }
 
+function normalizeForSearch(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 /**
- * Searches all notebooks and pages for a case-insensitive substring across
+ * Searches all notebooks and pages case- and accent-insensitively across
  * notebook titles, page titles, and SmartNote text content.
  */
 export function searchNotebooks(
@@ -18,7 +25,7 @@ export function searchNotebooks(
   rawQuery: string,
   maxResults = 30,
 ): NotebookSearchHit[] {
-  const q = rawQuery.trim().toLowerCase();
+  const q = normalizeForSearch(rawQuery.trim());
   if (!q) return [];
 
   const hits: NotebookSearchHit[] = [];
@@ -26,7 +33,7 @@ export function searchNotebooks(
   for (const nb of notebooks) {
     if (hits.length >= maxResults) break;
 
-    if (nb.title.toLowerCase().includes(q) && nb.pages.length > 0) {
+    if (normalizeForSearch(nb.title).includes(q) && nb.pages.length > 0) {
       hits.push({
         notebookId: nb.id,
         notebookTitle: nb.title,
@@ -41,7 +48,7 @@ export function searchNotebooks(
       if (hits.length >= maxResults) break;
       const pg = nb.pages[pi];
 
-      if (pg.title.toLowerCase().includes(q)) {
+      if (normalizeForSearch(pg.title).includes(q)) {
         hits.push({
           notebookId: nb.id,
           notebookTitle: nb.title,
@@ -54,8 +61,8 @@ export function searchNotebooks(
 
       for (const note of pg.smartNotes) {
         if (hits.length >= maxResults) break;
-        const lower = note.text.toLowerCase();
-        const idx = lower.indexOf(q);
+        const normalized = normalizeForSearch(note.text);
+        const idx = normalized.indexOf(q);
         if (idx === -1) continue;
         const start = Math.max(0, idx - 22);
         const end = Math.min(note.text.length, idx + q.length + 34);

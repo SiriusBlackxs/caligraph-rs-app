@@ -85,11 +85,14 @@ export function invalidateSelectiveSaveCache(cache: SelectiveSaveCache): void {
   cache.bgByPageId.clear();
 }
 
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openLibraryDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') {
     return Promise.resolve(null);
   }
-  return new Promise((resolve) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -98,13 +101,31 @@ function openLibraryDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch {
+      dbPromise = null;
       resolve(null);
     }
   });
+  return dbPromise;
 }
 
 function idbGet<T>(store: IDBObjectStore, key: IDBValidKey): Promise<T | undefined> {
@@ -154,39 +175,44 @@ export async function loadLibraryFromIdb<T = unknown>(): Promise<T | null> {
     const meta = await idbGet<PersistedMetaV3>(store, META_KEY_V3);
 
     if (meta && meta.version === 3 && Array.isArray(meta.notebooks)) {
-      const hydratedNotebooks: Notebook[] = [];
-      for (const nb of meta.notebooks) {
-        if (!nb || !Array.isArray(nb.pages)) continue;
-        const pages: NotebookPage[] = [];
-        for (const pg of nb.pages) {
-          if (!pg || typeof pg.id !== 'string') continue;
-          const storedStrokes = await idbGet<CanvasStroke[]>(store, PAGE_STROKES_PREFIX + pg.id);
-          const storedBg = pg.hasBackgroundImage
-            ? await idbGet<string>(store, PAGE_BG_PREFIX + pg.id)
-            : undefined;
-          pages.push({
-            id: pg.id,
-            title: pg.title,
-            smartNotes: Array.isArray(pg.smartNotes) ? pg.smartNotes : [],
-            strokes: Array.isArray(storedStrokes) ? storedStrokes : [],
-            ...(typeof storedBg === 'string' && storedBg.length > 0
-              ? { backgroundImage: storedBg }
-              : {}),
-          });
-        }
-        hydratedNotebooks.push({
-          id: nb.id,
-          title: nb.title,
-          updatedAt: nb.updatedAt,
-          background: nb.background,
-          mode: nb.mode,
-          strength: nb.strength,
-          noteStyle: nb.noteStyle,
-          showOriginalInk: nb.showOriginalInk,
-          pages,
-        });
-      }
-      db.close();
+      const hydratedNotebooks: Notebook[] = await Promise.all(
+        meta.notebooks
+          .filter((nb): nb is PersistedMetaNotebookV3 => Boolean(nb) && Array.isArray(nb.pages))
+          .map(async (nb) => {
+            const pages: NotebookPage[] = await Promise.all(
+              nb.pages
+                .filter((pg): pg is PersistedMetaPageV3 => Boolean(pg) && typeof pg.id === 'string')
+                .map(async (pg) => {
+                  const [storedStrokes, storedBg] = await Promise.all([
+                    idbGet<CanvasStroke[]>(store, PAGE_STROKES_PREFIX + pg.id),
+                    pg.hasBackgroundImage
+                      ? idbGet<string>(store, PAGE_BG_PREFIX + pg.id)
+                      : Promise.resolve(undefined),
+                  ]);
+                  return {
+                    id: pg.id,
+                    title: pg.title,
+                    smartNotes: Array.isArray(pg.smartNotes) ? pg.smartNotes : [],
+                    strokes: Array.isArray(storedStrokes) ? storedStrokes : [],
+                    ...(typeof storedBg === 'string' && storedBg.length > 0
+                      ? { backgroundImage: storedBg }
+                      : {}),
+                  };
+                }),
+            );
+            return {
+              id: nb.id,
+              title: nb.title,
+              updatedAt: nb.updatedAt,
+              background: nb.background,
+              mode: nb.mode,
+              strength: nb.strength,
+              noteStyle: nb.noteStyle,
+              showOriginalInk: nb.showOriginalInk,
+              pages,
+            };
+          }),
+      );
       return {
         activeNotebookId: meta.activeNotebookId,
         activePageId: meta.activePageId,
@@ -198,10 +224,8 @@ export async function loadLibraryFromIdb<T = unknown>(): Promise<T | null> {
 
     // Seamless fallback for existing v2 single-key IndexedDB libraries
     const legacy = await idbGet<T>(store, LEGACY_LIBRARY_KEY);
-    db.close();
     return legacy ?? null;
   } catch {
-    db.close();
     return null;
   }
 }
@@ -281,15 +305,12 @@ export async function saveLibrarySelectiveToIdb(
         resolve(true);
       };
       tx.onerror = () => {
-        db.close();
         resolve(false);
       };
       tx.onabort = () => {
-        db.close();
         resolve(false);
       };
     } catch {
-      db.close();
       resolve(false);
     }
   });
@@ -304,19 +325,15 @@ export async function saveLibraryToIdb(payload: unknown): Promise<boolean> {
       const store = tx.objectStore(STORE_NAME);
       store.put(payload, LEGACY_LIBRARY_KEY);
       tx.oncomplete = () => {
-        db.close();
         resolve(true);
       };
       tx.onerror = () => {
-        db.close();
         resolve(false);
       };
       tx.onabort = () => {
-        db.close();
         resolve(false);
       };
     } catch {
-      db.close();
       resolve(false);
     }
   });

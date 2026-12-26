@@ -54,7 +54,7 @@ test('recognitionEngines exposes valid free engine metadata and safe fallbacks',
   assert.equal(parseRecognitionEngineId('trocr'), 'auto');
   assert.equal(parseRecognitionEngineId('texify'), 'auto');
   assert.equal(parseRecognitionEngineId('invalid'), 'auto');
-  assert.equal(isLocalRecognitionEngine('auto'), false);
+  assert.equal(isLocalRecognitionEngine('auto'), true);
   assert.equal(isLocalRecognitionEngine('lighton'), true);
   assert.equal(isLocalRecognitionEngine('glm'), true);
   assert.equal(isLocalRecognitionEngine('qwen'), true);
@@ -74,7 +74,7 @@ test('recognitionEngines exposes valid free engine metadata and safe fallbacks',
   );
   assert.match(
     resolveFallbackNotice('glm', { status: 'idle', progress: 0, statusText: '' }) ?? '',
-    /uso Rapido/,
+    /uso Browser locale/,
   );
   assert.match(
     resolveFallbackNotice('qwen', { status: 'loading', progress: 42.3, statusText: '' }) ?? '',
@@ -86,7 +86,7 @@ test('recognitionEngines exposes valid free engine metadata and safe fallbacks',
   );
   assert.match(
     resolveFallbackNotice('glm', { status: 'cached', progress: 0, statusText: '' }) ?? '',
-    /disattivato.*uso Rapido/i,
+    /disattivato.*uso Browser locale/i,
   );
 });
 

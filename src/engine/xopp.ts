@@ -1,4 +1,4 @@
-import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
+import { Gunzip, gzipSync, strFromU8, strToU8 } from 'fflate';
 import type {
   CanvasBackground,
   CanvasStroke,
@@ -7,6 +7,12 @@ import type {
   StrokeLineStyle,
   StrokePoint,
 } from './types';
+
+export const MAX_XOPP_INPUT_BYTES = 15 * 1024 * 1024;
+const MAX_XOPP_DECOMPRESSED_BYTES = 20 * 1024 * 1024;
+const MAX_XOPP_PAGES = 100;
+const MAX_XOPP_STROKES_PER_PAGE = 20_000;
+const MAX_XOPP_POINTS_PER_STROKE = 15_000;
 
 function escapeXml(raw: string): string {
   return raw
@@ -204,9 +210,36 @@ export function encodeNotebookXoppGzip(
 }
 
 export function decodeXoppGzip(bytes: Uint8Array): string {
+  if (bytes.length > MAX_XOPP_INPUT_BYTES) {
+    throw new Error('File .xopp troppo grande.');
+  }
   // Support both GZIP-compressed .xopp and raw plain XML .xoj/.xopp
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    return strFromU8(gunzipSync(bytes));
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    const gunzip = new Gunzip((chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_XOPP_DECOMPRESSED_BYTES) {
+        throw new Error('Contenuto .xopp decompresso troppo grande.');
+      }
+      chunks.push(chunk);
+    });
+    // Push in slices so large zip bombs abort early without allocating everything first
+    const sliceSize = 64 * 1024;
+    for (let offset = 0; offset < bytes.length; offset += sliceSize) {
+      const end = Math.min(offset + sliceSize, bytes.length);
+      gunzip.push(bytes.subarray(offset, end), end === bytes.length);
+    }
+    const merged = new Uint8Array(totalBytes);
+    let pos = 0;
+    for (const c of chunks) {
+      merged.set(c, pos);
+      pos += c.length;
+    }
+    return strFromU8(merged);
+  }
+  if (bytes.length > MAX_XOPP_DECOMPRESSED_BYTES) {
+    throw new Error('Contenuto XML .xopp troppo grande.');
   }
   return strFromU8(bytes);
 }
@@ -326,6 +359,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     const strokeRe = /<stroke\b([^>]*)>([\s\S]*?)<\/stroke>/gi;
     let m: RegExpExecArray | null;
     while ((m = strokeRe.exec(block)) !== null) {
+      if (pageStrokes.length >= MAX_XOPP_STROKES_PER_PAGE) break;
       const attrs = m[1];
       const body = m[2].trim();
       if (!body) continue;
@@ -359,7 +393,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
 
       const rawTokens = body.split(/\s+/);
       const pts: StrokePoint[] = [];
-      for (let i = 0; i + 1 < rawTokens.length; i += 2) {
+      for (let i = 0; i + 1 < rawTokens.length && pts.length < MAX_XOPP_POINTS_PER_STROKE; i += 2) {
         const x = Number(rawTokens[i]);
         const yRaw = Number(rawTokens[i + 1]);
         if (!Number.isFinite(x) || !Number.isFinite(yRaw)) continue;
@@ -391,8 +425,9 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
     let tm: RegExpExecArray | null;
     while ((tm = textRe.exec(block)) !== null) {
+      if (pageNotes.length >= 2000) break;
       const attrs = tm[1];
-      const text = unescapeXml(tm[2]).trim();
+      const text = unescapeXml(tm[2]).trim().slice(0, 8000);
       if (!text) continue;
       const x = Number(parseAttr(attrs, 'x') ?? 0);
       const y = Number(parseAttr(attrs, 'y') ?? 0);
@@ -421,6 +456,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
   const pageRe = /<page\b([^>]*)>([\s\S]*?)<\/page>/gi;
   let pageMatch: RegExpExecArray | null;
   while ((pageMatch = pageRe.exec(xml)) !== null) {
+    if (pages.length >= MAX_XOPP_PAGES) break;
     const pg = extractBlock(pageMatch[2]);
     centerPageContent(pg.strokes, pg.smartNotes);
     pages.push(pg);

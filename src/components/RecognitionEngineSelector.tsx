@@ -317,7 +317,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
             {activeLocalState.status === 'unsupported' && (
               <p className="text-[11px] text-amber-200/80 leading-snug">
                 WebGPU non disponibile su questo browser. Finché non lo cambi, verrà usato il
-                motore Rapido.
+                riconoscimento locale del browser.
               </p>
             )}
           </>

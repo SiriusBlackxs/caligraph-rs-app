@@ -37,6 +37,7 @@ import {
   seedSelectiveSaveCache,
 } from './engine/storageDb';
 import { createSaveScheduler } from './engine/saveScheduler';
+import { sanitizeExportFilename } from './engine/filename';
 
 type ActiveTab = 'canvas' | 'ai' | 'rust' | 'arch';
 
@@ -44,6 +45,16 @@ const LEGACY_STORAGE_KEY = 'caligraph_rs_notebook_v1';
 const STORAGE_KEY_V2 = 'caligraph_rs_notebooks_v2';
 const DEFAULT_SETTLE_DELAY_MS = 1500;
 const MAX_BACKUP_BYTES = 25 * 1024 * 1024;
+const MAX_PDF_UPLOAD_BYTES = 30 * 1024 * 1024;
+const MAX_XOPP_UPLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_PAGES_PER_NOTEBOOK = 200;
+const MAX_STROKES_PER_PAGE = 20_000;
+const MAX_POINTS_PER_STROKE = 15_000;
+const MAX_BG_IMAGE_CHARS = 8 * 1024 * 1024;
+const SAFE_COLOR_RE =
+  /^(?:#[0-9a-fA-F]{3,4}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
+const SAFE_BG_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/i;
+const VALID_LINE_STYLES = new Set(['solid', 'dashed', 'dotted']);
 
 interface SavedLibraryV2 {
   activeNotebookId: string;
@@ -72,11 +83,18 @@ const VALID_STRENGTHS = new Set<BeautifyStrength>(['weak', 'strong']);
 const VALID_NOTE_STYLES = new Set<NoteFontStyle>(['caveat', 'kalam', 'cormorant']);
 
 function genId(prefix: string): string {
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isSafeColor(raw: unknown): raw is string {
+  return typeof raw === 'string' && SAFE_COLOR_RE.test(raw.trim());
 }
 
 function isValidStrokeArray(raw: unknown): raw is CanvasStroke[] {
-  if (!Array.isArray(raw)) return false;
+  if (!Array.isArray(raw) || raw.length > MAX_STROKES_PER_PAGE) return false;
   return raw.every((s) => {
     if (!s || typeof s !== 'object') return false;
     const item = s as Partial<CanvasStroke>;
@@ -85,11 +103,39 @@ function isValidStrokeArray(raw: unknown): raw is CanvasStroke[] {
       !Number.isFinite(item.id) ||
       (item.mode !== 'calligraphy' && item.mode !== 'freehand') ||
       (item.tool !== 'pen' && item.tool !== 'highlighter') ||
-      typeof item.color !== 'string' ||
+      !isSafeColor(item.color) ||
       typeof item.baseWidth !== 'number' ||
       !Number.isFinite(item.baseWidth) ||
+      item.baseWidth <= 0 ||
+      item.baseWidth > 120 ||
       !Array.isArray(item.rawPoints) ||
-      !Array.isArray(item.displayPoints)
+      !Array.isArray(item.displayPoints) ||
+      item.rawPoints.length > MAX_POINTS_PER_STROKE ||
+      item.displayPoints.length > MAX_POINTS_PER_STROKE
+    ) {
+      return false;
+    }
+    if (
+      item.opacity !== undefined &&
+      (typeof item.opacity !== 'number' ||
+        !Number.isFinite(item.opacity) ||
+        item.opacity < 0 ||
+        item.opacity > 1)
+    ) {
+      return false;
+    }
+    if (item.lineStyle !== undefined && !VALID_LINE_STYLES.has(item.lineStyle)) {
+      return false;
+    }
+    if (item.deleted !== undefined && typeof item.deleted !== 'boolean') {
+      return false;
+    }
+    if (item.isBeautified !== undefined && typeof item.isBeautified !== 'boolean') {
+      return false;
+    }
+    if (
+      item.clusterId !== undefined &&
+      (typeof item.clusterId !== 'number' || !Number.isFinite(item.clusterId))
     ) {
       return false;
     }
@@ -132,11 +178,14 @@ function sanitizeSmartNotes(raw: unknown): SmartNote[] {
       !Number.isFinite(n.maxWidth) ||
       typeof n.angleRad !== 'number' ||
       !Number.isFinite(n.angleRad) ||
-      typeof n.color !== 'string' ||
+      !isSafeColor(n.color) ||
       !Array.isArray(n.sourceStrokeIds)
     ) {
       continue;
     }
+    const cleanSourceIds = (n.sourceStrokeIds as unknown[])
+      .filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
+      .slice(0, 200);
     const cleanMarks = Array.isArray(n.eraseMarks)
       ? n.eraseMarks
           .filter(
@@ -152,11 +201,28 @@ function sanitizeSmartNotes(raw: unknown): SmartNote[] {
               (m as { r: number }).r <= 200,
           )
           .slice(0, 400)
+          .map((m: unknown) => {
+            const mark = m as { x: number; y: number; r: number };
+            return { x: mark.x, y: mark.y, r: mark.r };
+          })
       : undefined;
-    result.push({
-      ...(n as SmartNote),
-      ...(cleanMarks && cleanMarks.length > 0 ? { eraseMarks: cleanMarks } : { eraseMarks: undefined }),
-    });
+    // Copy only explicitly allowlisted fields to avoid carrying arbitrary JSON properties
+    const cleanNote: SmartNote = {
+      id: n.id,
+      clusterId: n.clusterId,
+      text: n.text.slice(0, 8000),
+      x: n.x,
+      y: n.y,
+      fontSize: Math.max(8, Math.min(1024, n.fontSize)),
+      maxWidth: Math.max(20, Math.min(20_000, n.maxWidth)),
+      angleRad: n.angleRad,
+      color: n.color,
+      sourceStrokeIds: cleanSourceIds,
+      ...(typeof n.isMath === 'boolean' ? { isMath: n.isMath } : {}),
+      ...(cleanMarks && cleanMarks.length > 0 ? { eraseMarks: cleanMarks } : {}),
+    };
+    result.push(cleanNote);
+    if (result.length >= 2000) break;
   }
   return dedupeSmartNoteIds(result);
 }
@@ -204,13 +270,16 @@ function parseSavedLibraryPayload(raw: unknown): SavedLibraryV2 | null {
       continue;
     }
     const cleanPages: NotebookPage[] = nb.pages
+      .slice(0, MAX_PAGES_PER_NOTEBOOK)
       .filter((pg) => pg && typeof pg === 'object' && typeof pg.id === 'string' && isValidStrokeArray(pg.strokes))
       .map((pg, idx) => ({
         id: pg.id,
-        title: typeof pg.title === 'string' && pg.title.trim() ? pg.title : `Pagina ${idx + 1}`,
+        title: typeof pg.title === 'string' && pg.title.trim() ? pg.title.slice(0, 120) : `Pagina ${idx + 1}`,
         strokes: pg.strokes,
         smartNotes: sanitizeSmartNotes(pg.smartNotes),
-        ...(typeof pg.backgroundImage === 'string' && pg.backgroundImage.startsWith('data:image/')
+        ...(typeof pg.backgroundImage === 'string' &&
+        pg.backgroundImage.length <= MAX_BG_IMAGE_CHARS &&
+        SAFE_BG_DATA_URL_RE.test(pg.backgroundImage)
           ? { backgroundImage: pg.backgroundImage }
           : {}),
       }));
@@ -728,6 +797,10 @@ export default function App() {
   );
 
   const handleImportPdfFile = useCallback(async (file: File) => {
+    if (file.size > MAX_PDF_UPLOAD_BYTES) {
+      setImportNotice('File PDF troppo grande (limite 30 MB)');
+      return;
+    }
     try {
       setImportNotice('Preparazione pagine PDF…');
       const { renderPdfFileToImages } = await import('./engine/pdfImport');
@@ -786,6 +859,10 @@ export default function App() {
   }, []);
 
   const handleImportXoppFile = useCallback(async (file: File) => {
+    if (file.size > MAX_XOPP_UPLOAD_BYTES) {
+      setImportNotice('File .xopp troppo grande (limite 15 MB)');
+      return;
+    }
     try {
       const [{ importXoppGzip }, buf] = await Promise.all([
         import('./engine/xopp'),
@@ -849,7 +926,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${activeNotebook.title.toLowerCase().replace(/[^a-z0-9]+/gi, '-') || 'caligraph-appunti'}.xopp`;
+      a.download = `${sanitizeExportFilename(activeNotebook.title)}.xopp`;
       document.body.appendChild(a);
       a.click();
       a.remove();

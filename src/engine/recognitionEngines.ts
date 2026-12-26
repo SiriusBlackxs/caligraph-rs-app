@@ -40,10 +40,10 @@ export const RECOGNITION_ENGINE_STORAGE_KEY = 'caligraph.recognitionEngine.v1';
 export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
   {
     id: 'auto',
-    label: 'Rapido',
-    meta: 'Immediato · Online',
-    description: 'Nessun download. Usa tratti digitali e dizionario IT/EN con fallback nativo del browser.',
-    isLocal: false,
+    label: 'Browser',
+    meta: 'Immediato · Locale',
+    description: 'Nessuna API esterna e nessuna quota. Usa il riconoscimento nativo del browser quando disponibile; per italiano e formule scarica un modello qui sotto.',
+    isLocal: true,
   },
   {
     id: 'lighton',
@@ -156,7 +156,7 @@ export function resolveFallbackNotice(
     return `${meta.label} in preparazione (${Math.round(localState.progress)}%)`;
   }
   if (localState.status === 'cached') {
-    return `${meta.label} disattivato · uso Rapido`;
+    return `${meta.label} disattivato · uso Browser locale`;
   }
-  return `${meta.label} non ancora scaricato · uso Rapido`;
+  return `${meta.label} non ancora scaricato · uso Browser locale`;
 }

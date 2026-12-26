@@ -69,15 +69,29 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
 }) => {
   const [editingNbId, setEditingNbId] = useState<string | null>(null);
   const [confirmDeleteNbId, setConfirmDeleteNbId] = useState<string | null>(null);
+  const [confirmDeletePageId, setConfirmDeletePageId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedQuery, setDebouncedQuery] = useState<string>('');
   const [pendingBackupFile, setPendingBackupFile] = useState<File | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(searchQuery), 120);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   const searchResults = useMemo(
-    () => (open && searchQuery.trim() ? searchNotebooks(notebooks, searchQuery) : []),
-    [notebooks, open, searchQuery],
+    () => (open && debouncedQuery.trim() ? searchNotebooks(notebooks, debouncedQuery) : []),
+    [debouncedQuery, notebooks, open],
   );
 
   useEffect(() => {
@@ -87,11 +101,35 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   }, [confirmDeleteNbId]);
 
   useEffect(() => {
+    if (!confirmDeletePageId) return;
+    const timer = window.setTimeout(() => setConfirmDeletePageId(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDeletePageId]);
+
+  useEffect(() => {
+    if (open) {
+      previousFocusRef.current = document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+      const raf = window.requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (previousFocusRef.current && typeof previousFocusRef.current.focus === 'function') {
+      previousFocusRef.current.focus();
+      previousFocusRef.current = null;
+    }
+  }, [open]);
+
+  useEffect(() => {
     if (!open) {
       setEditingNbId(null);
       setConfirmDeleteNbId(null);
+      setConfirmDeletePageId(null);
       setPendingBackupFile(null);
       setSearchQuery('');
+      setDebouncedQuery('');
       return;
     }
     const onKey = (e: KeyboardEvent) => {
@@ -100,11 +138,19 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
         setPendingBackupFile(null);
         return;
       }
+      if (confirmDeleteNbId) {
+        setConfirmDeleteNbId(null);
+        return;
+      }
+      if (confirmDeletePageId) {
+        setConfirmDeletePageId(null);
+        return;
+      }
       if (editingNbId === null) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingNbId, onClose, open, pendingBackupFile]);
+  }, [confirmDeleteNbId, confirmDeletePageId, editingNbId, onClose, open, pendingBackupFile]);
 
   if (!open) return null;
 
@@ -133,7 +179,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
             type="button"
             aria-label="Chiudi quaderni"
             onClick={onClose}
-            className="p-1.5 rounded-xl text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            className="p-2 rounded-xl text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -143,19 +189,23 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
           <div className="relative flex items-center">
             <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-2.5 pointer-events-none" />
             <input
+              ref={searchInputRef}
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Cerca note o quaderni…"
               aria-label="Cerca note o quaderni"
-              className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-neutral-950 border border-neutral-800 focus:border-amber-500/60 text-neutral-100 placeholder:text-neutral-500 outline-none text-xs transition-colors"
+              className="w-full pl-8 pr-8 py-1.5 rounded-lg bg-neutral-950 border border-neutral-800 focus:border-amber-500/60 text-neutral-100 placeholder:text-neutral-500 outline-none text-xs transition-colors"
             />
             {hasQuery && (
               <button
                 type="button"
                 aria-label="Cancella ricerca"
-                onClick={() => setSearchQuery('')}
-                className="p-0.5 text-neutral-500 hover:text-neutral-200 absolute right-2 cursor-pointer"
+                onClick={() => {
+                  setSearchQuery('');
+                  setDebouncedQuery('');
+                }}
+                className="p-1 text-neutral-500 hover:text-neutral-200 absolute right-1.5 cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -169,9 +219,13 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
               <span className="px-1 text-xs font-medium text-neutral-300">
                 Risultati ({searchResults.length})
               </span>
-              {searchResults.length === 0 ? (
+              {searchQuery.trim() !== debouncedQuery.trim() ? (
                 <div className="px-2 py-6 text-center text-neutral-500 text-xs">
-                  Nessuna corrispondenza per “{searchQuery.trim()}”
+                  Ricerca in corso…
+                </div>
+              ) : searchResults.length === 0 ? (
+                <div className="px-2 py-6 text-center text-neutral-500 text-xs">
+                  Nessuna corrispondenza per “{debouncedQuery.trim()}”
                 </div>
               ) : (
                 searchResults.map((hit, idx) => (
@@ -245,19 +299,28 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                         <input
                           autoFocus
                           type="text"
+                          aria-label={`Nuovo nome per ${nb.title}`}
                           value={draftTitle}
                           onChange={(e) => setDraftTitle(e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === 'Escape') setEditingNbId(null);
                           }}
-                          className="flex-1 min-w-0 px-1.5 py-0.5 rounded bg-neutral-950 border border-amber-500 text-neutral-100 outline-none"
+                          className="flex-1 min-w-0 px-1.5 py-1 rounded bg-neutral-950 border border-amber-500 text-neutral-100 outline-none"
                         />
                         <button
                           type="submit"
                           aria-label="Salva nome"
-                          className="p-1.5 rounded-lg text-amber-400 hover:text-amber-300 hover:bg-white/10 cursor-pointer"
+                          className="p-2 rounded-lg text-amber-400 hover:text-amber-300 hover:bg-white/10 cursor-pointer"
                         >
                           <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Annulla rinomina"
+                          onClick={() => setEditingNbId(null)}
+                          className="p-2 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
                         </button>
                       </form>
                     ) : (
@@ -278,10 +341,11 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                           title="Rinomina"
                           onClick={() => {
                             setConfirmDeleteNbId(null);
+                            setConfirmDeletePageId(null);
                             setDraftTitle(nb.title);
                             setEditingNbId(nb.id);
                           }}
-                          className="p-1.5 rounded text-neutral-400 hover:text-white hover:bg-neutral-700/60 opacity-80 hover:opacity-100 cursor-pointer"
+                          className="p-2 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-700/60 opacity-80 hover:opacity-100 cursor-pointer"
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
@@ -299,13 +363,14 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                                 setConfirmDeleteNbId(null);
                                 onDeleteNotebook(nb.id);
                               } else {
+                                setConfirmDeletePageId(null);
                                 setConfirmDeleteNbId(nb.id);
                               }
                             }}
-                            className={`rounded cursor-pointer transition-colors ${
+                            className={`rounded-lg cursor-pointer transition-colors ${
                               isConfirmDelete
-                                ? 'px-2 py-1 text-[11px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/50'
-                                : 'p-1.5 text-neutral-400 hover:text-rose-300 hover:bg-rose-500/15 opacity-80 hover:opacity-100'
+                                ? 'px-2 py-1.5 text-[11px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/50'
+                                : 'p-2 text-neutral-400 hover:text-rose-300 hover:bg-rose-500/15 opacity-80 hover:opacity-100'
                             }`}
                           >
                             {isConfirmDelete ? 'Sicuro?' : <Trash2 className="w-3.5 h-3.5" />}
@@ -380,17 +445,40 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                               : `${activeStrokeCount} tratti${pg.smartNotes.length > 0 ? ` · ${pg.smartNotes.length} note` : ''}`}
                           </div>
                         </button>
-                        {activeNotebook.pages.length > 1 && (
-                          <button
-                            type="button"
-                            aria-label={`Elimina pagina ${idx + 1}`}
-                            title="Elimina pagina"
-                            onClick={() => onDeletePage(pg.id)}
-                            className="shrink-0 p-1.5 rounded-lg text-neutral-500 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        {activeNotebook.pages.length > 1 && (() => {
+                          const isConfirmPageDelete = confirmDeletePageId === pg.id;
+                          return (
+                            <button
+                              type="button"
+                              aria-label={
+                                isConfirmPageDelete
+                                  ? `Conferma eliminazione pagina ${idx + 1}`
+                                  : `Elimina pagina ${idx + 1}`
+                              }
+                              title={
+                                isConfirmPageDelete
+                                  ? 'Tocca ancora per eliminare'
+                                  : 'Elimina pagina'
+                              }
+                              onClick={() => {
+                                if (isConfirmPageDelete) {
+                                  setConfirmDeletePageId(null);
+                                  onDeletePage(pg.id);
+                                } else {
+                                  setConfirmDeleteNbId(null);
+                                  setConfirmDeletePageId(pg.id);
+                                }
+                              }}
+                              className={`shrink-0 rounded-lg transition-colors cursor-pointer ${
+                                isConfirmPageDelete
+                                  ? 'px-2 py-1.5 text-[11px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/50'
+                                  : 'p-2 text-neutral-500 hover:text-rose-300 hover:bg-rose-500/15'
+                              }`}
+                            >
+                              {isConfirmPageDelete ? 'Sicuro?' : <Trash2 className="w-3.5 h-3.5" />}
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
                   );

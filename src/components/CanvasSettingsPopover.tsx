@@ -102,7 +102,7 @@ const BACKGROUND_OPTIONS: readonly {
 }[] = [
   {
     id: 'dark',
-    label: 'Dark',
+    label: 'Scuro',
     swatchClass: 'bg-[#0f1115]',
   },
   {
@@ -742,8 +742,8 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
               </div>
 
               <p className="pt-2 border-t border-neutral-800/70 text-[11px] leading-relaxed text-neutral-500">
-                I quaderni restano salvati in locale nel browser. Per il riconoscimento scrittura i
-                tratti vengono inviati al motore attivo (Google Input Tools o Gemini, se abilitato).
+                Tutto funziona solo in locale nel browser: quaderni e tratti non vengono mai inviati
+                a servizi esterni né consumano quote API.
               </p>
             </div>
           </>

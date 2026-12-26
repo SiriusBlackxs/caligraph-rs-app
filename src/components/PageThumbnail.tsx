@@ -1,6 +1,4 @@
-'use client';
-
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getCachedBounds } from '../engine/boundsCache';
 import { normalizeMathExpression } from '../engine/digitalInk';
 import { drawRibbonOnCanvas } from '../engine/ribbon';
@@ -108,9 +106,34 @@ function drawThumbBackground(
 
 export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
   ({ page, background, noteStyle, strength, showOriginalInk }) => {
+    const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const [isVisible, setIsVisible] = useState<boolean>(
+      () => typeof IntersectionObserver === 'undefined',
+    );
 
     useEffect(() => {
+      if (isVisible) return;
+      const el = containerRef.current;
+      if (!el || typeof IntersectionObserver === 'undefined') {
+        setIsVisible(true);
+        return;
+      }
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            setIsVisible(true);
+            observer.disconnect();
+          }
+        },
+        { rootMargin: '120px' },
+      );
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, [isVisible]);
+
+    useEffect(() => {
+      if (!isVisible) return;
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
@@ -264,7 +287,7 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
       return () => {
         cancelled = true;
       };
-    }, [background, noteStyle, page.backgroundImage, page.smartNotes, page.strokes, showOriginalInk, strength]);
+    }, [background, isVisible, noteStyle, page.backgroundImage, page.smartNotes, page.strokes, showOriginalInk, strength]);
 
     const hasContent =
       Boolean(page.backgroundImage) ||
@@ -272,7 +295,10 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
       page.strokes.some((s) => !s.deleted && s.displayPoints.length > 0);
 
     return (
-      <div className="relative w-full aspect-[136/92] rounded-lg overflow-hidden border border-white/10 bg-neutral-950/80">
+      <div
+        ref={containerRef}
+        className="relative w-full aspect-[136/92] rounded-lg overflow-hidden border border-white/10 bg-neutral-950/80"
+      >
         <canvas
           ref={canvasRef}
           className="w-full h-full block"

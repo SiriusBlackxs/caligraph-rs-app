@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf';
 import { boundingBox } from './calligraphy';
+import { sanitizeExportFilename } from './filename';
 import { drawRibbonOnCanvas } from './ribbon';
 import { drawSmartNoteOnCanvas, estimateSmartNoteBounds, resolveNoteFontCss } from './smartNotes';
 import type {
@@ -311,15 +312,6 @@ async function ensureFontsReady(noteStyle: NoteFontStyle): Promise<void> {
   }
 }
 
-function sanitizeFilename(raw: string): string {
-  const clean = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9àèéìòù_-]+/gi, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
-  return clean || 'caligraph-appunti';
-}
-
 export async function exportPageAsPng(
   options: RenderPageOptions,
   title: string,
@@ -330,11 +322,13 @@ export async function exportPageAsPng(
   const blob = await new Promise<Blob | null>((resolve) =>
     canvas.toBlob((b) => resolve(b), 'image/png'),
   );
+  canvas.width = 0;
+  canvas.height = 0;
   if (!blob) return;
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${sanitizeFilename(title)}.png`;
+  a.download = `${sanitizeExportFilename(title)}.png`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -371,10 +365,18 @@ export async function exportPagesAsPdf(
       },
       bgImg,
     );
-    const imgData = canvas.toDataURL('image/png');
-    const isLandscape = canvas.width >= canvas.height;
+    const useJpeg = Boolean(bgImg);
+    const imgData = useJpeg
+      ? canvas.toDataURL('image/jpeg', 0.88)
+      : canvas.toDataURL('image/png');
+    const cw = canvas.width;
+    const ch = canvas.height;
+    canvas.width = 0;
+    canvas.height = 0;
+
+    const isLandscape = cw >= ch;
     const orientation = isLandscape ? 'landscape' : 'portrait';
-    const format: [number, number] = [canvas.width * 0.5, canvas.height * 0.5];
+    const format: [number, number] = [cw * 0.5, ch * 0.5];
 
     if (!doc) {
       doc = new jsPDF({ orientation, unit: 'px', format, hotfixes: ['px_scaling'] });
@@ -384,10 +386,10 @@ export async function exportPagesAsPdf(
 
     const pageW = doc.internal.pageSize.getWidth();
     const pageH = doc.internal.pageSize.getHeight();
-    doc.addImage(imgData, 'PNG', 0, 0, pageW, pageH, undefined, 'FAST');
+    doc.addImage(imgData, useJpeg ? 'JPEG' : 'PNG', 0, 0, pageW, pageH, undefined, 'FAST');
   }
 
   if (doc) {
-    doc.save(`${sanitizeFilename(title)}.pdf`);
+    doc.save(`${sanitizeExportFilename(title)}.pdf`);
   }
 }

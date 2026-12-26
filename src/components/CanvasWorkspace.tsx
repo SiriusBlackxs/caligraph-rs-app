@@ -56,21 +56,13 @@ import { collectOrphanedHiddenClusterStrokeIds, HistoryStack } from '../engine/h
 import { appendLassoPoint, polygonContainsStroke, type Point2D } from '../engine/lasso';
 import {
   clearPersonalLexiconStorage,
-  isInPersonalLexicon,
   learnPersonalPhrase,
   loadPersonalLexicon,
   savePersonalLexicon,
 } from '../engine/personalLexicon';
 import { applyPressureCurve, predictNextFrame, VelocityPressureEstimator } from '../engine/prediction';
 import { drawRibbonOnCanvas } from '../engine/ribbon';
-import {
-  buildGoogleInkPayload,
-  detectMathExpression,
-  detectNearbyMathContext,
-  findPreviousLineContext,
-  rankInkCandidates,
-} from '../engine/digitalInk';
-import { isKnownLexiconWord } from '../engine/lexicon';
+import { detectMathExpression } from '../engine/digitalInk';
 import {
   LOCAL_ENGINE_IDS,
   RECOGNITION_ENGINE_MAP,
@@ -318,183 +310,6 @@ function buildShape(
   }
 }
 
-const SNAPSHOT_PALETTE = [
-  '#1d4ed8',
-  '#b91c1c',
-  '#047857',
-  '#7c3aed',
-  '#b45309',
-  '#0f766e',
-];
-
-function renderClusterContextSnapshot(
-  strokes: Array<{ id: number; points: StrokePoint[] }>,
-): {
-  imageBase64: string;
-  strokesMeta: Array<{
-    id: number;
-    bounds: { min_x: number; min_y: number; max_x: number; max_y: number };
-    point_count: number;
-    order: number;
-    duration_ms: number;
-    closed: boolean;
-    start_x: number;
-    start_y: number;
-    end_x: number;
-    end_y: number;
-  }>;
-  indexToId: Map<number, number>;
-} | null {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const s of strokes) {
-    const [bx0, by0, bx1, by1] = boundingBox(s.points);
-    minX = Math.min(minX, bx0);
-    minY = Math.min(minY, by0);
-    maxX = Math.max(maxX, bx1);
-    maxY = Math.max(maxY, by1);
-  }
-  if (!Number.isFinite(minX)) return null;
-
-  const spanX = Math.max(maxX - minX, 24);
-  const spanY = Math.max(maxY - minY, 24);
-  const padX = 40;
-  const padTop = 30;
-  const dividerGap = 32;
-  const padBot = 40;
-  const maxDim = 1200;
-  const scale = Math.min((maxDim - padX * 2) / spanX, (300 - padTop) / spanY, 4.0);
-  const stripH = Math.max(Math.round(spanY * scale), 68);
-  const width = Math.max(Math.round(spanX * scale + padX * 2), 300);
-  const strip2Top = padTop + stripH + dividerGap;
-  const height = Math.max(strip2Top + stripH + padBot, 290);
-
-  const offscreen = document.createElement('canvas');
-  offscreen.width = width;
-  offscreen.height = height;
-  const ctx = offscreen.getContext('2d');
-  if (!ctx) return null;
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, width, height);
-
-  const drawSnapshotStroke = (pts: readonly StrokePoint[], topOffset: number) => {
-    const [bx0, by0, bx1, by1] = boundingBox(pts);
-    const isTinyDot = bx1 - bx0 < 1.2 && by1 - by0 < 1.2;
-    if (isTinyDot) {
-      const px = padX + (0.5 * (bx0 + bx1) - minX) * scale;
-      const py = topOffset + (0.5 * (by0 + by1) - minY) * scale;
-      ctx.beginPath();
-      ctx.arc(px, py, 2.6, 0, Math.PI * 2);
-      ctx.fill();
-      return;
-    }
-    ctx.beginPath();
-    const mapX = (x: number) => padX + (x - minX) * scale;
-    const mapY = (y: number) => topOffset + (y - minY) * scale;
-    ctx.moveTo(mapX(pts[0].x), mapY(pts[0].y));
-    if (pts.length >= 4) {
-      for (let i = 1; i < pts.length - 1; i++) {
-        const cx = mapX(pts[i].x);
-        const cy = mapY(pts[i].y);
-        const nx = 0.5 * (cx + mapX(pts[i + 1].x));
-        const ny = 0.5 * (cy + mapY(pts[i + 1].y));
-        ctx.quadraticCurveTo(cx, cy, nx, ny);
-      }
-      const last = pts[pts.length - 1];
-      ctx.lineTo(mapX(last.x), mapY(last.y));
-    } else {
-      for (let i = 1; i < pts.length; i++) {
-        ctx.lineTo(mapX(pts[i].x), mapY(pts[i].y));
-      }
-    }
-    ctx.stroke();
-  };
-
-  // Top strip: pure clean monochrome ink with zero labels for accurate OCR
-  for (const s of strokes) {
-    ctx.save();
-    ctx.strokeStyle = '#111827';
-    ctx.fillStyle = '#111827';
-    ctx.lineWidth = 3.0;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    drawSnapshotStroke(s.points, padTop);
-    ctx.restore();
-  }
-
-  // Subtle horizontal divider between clean top strip and labeled bottom strip
-  ctx.save();
-  ctx.strokeStyle = '#cbd5e1';
-  ctx.lineWidth = 1;
-  ctx.setLineDash([5, 4]);
-  const sepY = padTop + stripH + Math.floor(dividerGap * 0.5);
-  ctx.beginPath();
-  ctx.moveTo(12, sepY);
-  ctx.lineTo(width - 12, sepY);
-  ctx.stroke();
-  ctx.restore();
-
-  // Bottom strip: aligned color-coded strokes numbered cleanly 1..N
-  const indexToId = new Map<number, number>();
-  const strokesMeta = strokes.map((s, idx) => {
-    const shortIdx = idx + 1;
-    indexToId.set(shortIdx, s.id);
-    const [bx0, by0, bx1, by1] = boundingBox(s.points);
-    const strokeColor = SNAPSHOT_PALETTE[idx % SNAPSHOT_PALETTE.length];
-
-    ctx.save();
-    ctx.strokeStyle = strokeColor;
-    ctx.fillStyle = strokeColor;
-    ctx.lineWidth = 2.6;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    drawSnapshotStroke(s.points, strip2Top);
-
-    ctx.font = 'bold 12px monospace';
-    ctx.lineWidth = 3.2;
-    ctx.strokeStyle = '#ffffff';
-    ctx.fillStyle = strokeColor;
-    const lx = Math.max(6, Math.min(width - 20, padX + (0.5 * (bx0 + bx1) - minX) * scale - 4));
-    const ly = Math.min(height - 6, strip2Top + (by1 - minY) * scale + 14 + (idx % 2) * 12);
-    const label = String(shortIdx);
-    ctx.strokeText(label, lx, ly);
-    ctx.fillText(label, lx, ly);
-    ctx.restore();
-
-    const firstPt = s.points[0];
-    const lastPt = s.points[s.points.length - 1];
-    const diag = Math.max(Math.hypot(bx1 - bx0, by1 - by0), 1);
-    const closed = s.points.length >= 4 && Math.hypot(lastPt.x - firstPt.x, lastPt.y - firstPt.y) / diag <= 0.34;
-    const durationMs = Math.max(0, Math.round((lastPt.t_s - firstPt.t_s) * 1000));
-
-    return {
-      id: shortIdx,
-      bounds: {
-        min_x: ((bx0 - minX) / spanX) * 1000,
-        min_y: ((by0 - minY) / spanY) * 1000,
-        max_x: ((bx1 - minX) / spanX) * 1000,
-        max_y: ((by1 - minY) / spanY) * 1000,
-      },
-      point_count: s.points.length,
-      order: shortIdx,
-      duration_ms: durationMs,
-      closed,
-      start_x: ((firstPt.x - minX) / spanX) * 1000,
-      start_y: ((firstPt.y - minY) / spanY) * 1000,
-      end_x: ((lastPt.x - minX) / spanX) * 1000,
-      end_y: ((lastPt.y - minY) / spanY) * 1000,
-    };
-  });
-
-  return {
-    imageBase64: offscreen.toDataURL('image/png'),
-    strokesMeta,
-    indexToId,
-  };
-}
 
 export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   strokes,
@@ -1222,14 +1037,28 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const handleAttachBackgroundImage = useCallback(
     (file: File) => {
       if (!setBackgroundImage) return;
-      if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+      const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+      const maxBytes = isPdf ? 30 * 1024 * 1024 : 15 * 1024 * 1024;
+      if (file.size > maxBytes) {
+        setContextStatus(isPdf ? 'PDF troppo grande (limite 30 MB)' : 'Immagine troppo grande (limite 15 MB)');
+        return;
+      }
+      if (isPdf) {
         void renderPdfFileToImages(file, { maxPages: 1 })
           .then((pages) => {
-            if (pages[0]) setBackgroundImage(pages[0].dataUrl);
+            if (pages[0]) {
+              setBackgroundImage(pages[0].dataUrl);
+            } else {
+              setContextStatus('Nessuna pagina leggibile nel PDF');
+            }
           })
           .catch(() => {
-            // Ignore unreadable PDF files
+            setContextStatus('Impossibile leggere il PDF selezionato');
           });
+        return;
+      }
+      if (!/^image\/(?:png|jpeg|webp)$/i.test(file.type)) {
+        setContextStatus('Usa immagini PNG, JPEG o WebP');
         return;
       }
       const objUrl = URL.createObjectURL(file);
@@ -1249,12 +1078,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             const dataUrl = off.toDataURL('image/jpeg', 0.78);
             setBackgroundImage(dataUrl);
           }
+          off.width = 0;
+          off.height = 0;
         } finally {
           URL.revokeObjectURL(objUrl);
         }
       };
       img.onerror = () => {
         URL.revokeObjectURL(objUrl);
+        setContextStatus('Impossibile aprire l’immagine selezionata');
       };
       img.src = objUrl;
     },
@@ -1485,7 +1317,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               }
             }
             if (localFallbackError && !isStaleRequest()) {
-              setContextStatus(`${localFallbackError} · uso Rapido…`);
+              setContextStatus(`${localFallbackError} · provo Browser locale…`);
             }
           } else {
             const hint = resolveFallbackNotice(
@@ -1498,112 +1330,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           }
         }
 
-        // 1) Fast engine: free Google Digital Ink on real (x, y, t) strokes
-        //    enhanced with corner-preserving RDP sampling, reliable pre_context,
-        //    and local IT/EN lexicon reranking
-        const clusterBounds = boundingBox(input.flatMap((s) => s.points));
-        const hasValidBounds = Number.isFinite(clusterBounds[0]);
-        const preContext = hasValidBounds
-          ? findPreviousLineContext(smartNotesRef.current, clusterId, clusterBounds)
-          : '';
-        const preferMathContext = hasValidBounds
-          ? detectNearbyMathContext(smartNotesRef.current, clusterId, clusterBounds)
-          : false;
-        const inkPayload = buildGoogleInkPayload(
-          input,
-          recognitionLangRef.current,
-          preContext || undefined,
-        );
-        if (inkPayload) {
-          try {
-            const inkRes = await fetch('/api/ink-recognize', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              signal: controller.signal,
-              body: JSON.stringify(inkPayload),
-            });
-            if (inkRes.ok) {
-              const inkJson = (await inkRes.json()) as {
-                text?: string;
-                candidates?: string[];
-                elapsed_ms?: number;
-              };
-              const isKnownWithPersonal = (w: string) =>
-                isKnownLexiconWord(w) || isInPersonalLexicon(personalLexiconRef.current, w);
-              const ranked = rankInkCandidates(
-                Array.isArray(inkJson.candidates) && inkJson.candidates.length > 0
-                  ? inkJson.candidates
-                  : inkJson.text
-                    ? [inkJson.text]
-                    : [],
-                input,
-                isKnownWithPersonal,
-                preferMathContext,
-              );
-              if (ranked) {
-                if (ranked.isDiagram) {
-                  clusterAlternativesRef.current.delete(clusterId);
-                  applyResolvedAiResult({
-                    cluster_id: clusterId,
-                    recognized_text: '',
-                    context_type: 'diagram',
-                    notes: 'Tratto geometrico o separatore mantenuto.',
-                    words: [],
-                    stroke_corrections: [],
-                  });
-                  return;
-                }
-                if (ranked.text) {
-                  if (ranked.alternatives.length > 0) {
-                    clusterAlternativesRef.current.set(clusterId, ranked.alternatives);
-                  } else {
-                    clusterAlternativesRef.current.delete(clusterId);
-                  }
-                  applyResolvedAiResult(
-                    {
-                      cluster_id: clusterId,
-                      recognized_text: ranked.text,
-                      context_type: ranked.isMath ? 'math' : 'word',
-                      notes: `Riconoscimento tratti digitali (${Math.round(inkJson.elapsed_ms ?? 0)} ms)`,
-                      words: [
-                        {
-                          text: ranked.text,
-                          stroke_ids: input.map((s) => s.id),
-                          is_diagram: false,
-                        },
-                      ],
-                      stroke_corrections: [],
-                    },
-                    selectedEngine === 'auto'
-                      ? 'Riconosciuto'
-                      : localFallbackError
-                        ? 'Rapido (fallback)'
-                        : 'Rapido',
-                  );
-                  return;
-                }
-              }
-            }
-          } catch (inkErr) {
-            if (inkErr instanceof Error && inkErr.name === 'AbortError') {
-              throw inkErr;
-            }
-            // Fall through smoothly to browser offline API / Gemini Vision fallback
-          }
-        }
-
-        // 2) Offline browser Web Handwriting API when available (Chromium/Edge)
+        // 1) Local browser Web Handwriting API when supported (100% offline, zero API calls)
         const inputKind = activeUsedSyntheticRef.current ? 'mouse' : 'stylus';
         const webHint = await recognizeWithWebHandwriting(input, inputKind);
-        const applyWebHintFallback = () => {
-          if (!webHint) return false;
+        if (isStaleRequest()) return;
+        if (webHint) {
           clusterAlternativesRef.current.delete(clusterId);
           applyResolvedAiResult(
             {
               cluster_id: clusterId,
               recognized_text: webHint,
               context_type: detectMathExpression(webHint) ? 'math' : 'word',
-              notes: 'Riconoscimento offline nativo del browser',
+              notes: 'Riconoscimento locale del browser',
               words: [
                 {
                   text: webHint,
@@ -1613,64 +1351,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               ],
               stroke_corrections: [],
             },
-            'Offline browser',
+            'Browser locale',
           );
-          return true;
-        };
-        if (typeof navigator !== 'undefined' && !navigator.onLine && applyWebHintFallback()) {
           return;
         }
 
-        // 3) Secondary fallback: Gemini Vision multimodal recognition (when server key exists)
-        try {
-          const snapshot = renderClusterContextSnapshot(input);
-          if (!snapshot) {
-            throw new Error('Impossibile acquisire lo snapshot del cluster.');
-          }
-          const res = await fetch('/api/context-correct', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              cluster_id: clusterId,
-              strength: targetStrength,
-              image_base64: snapshot.imageBase64,
-              strokes: snapshot.strokesMeta,
-              ...(webHint ? { web_hint: webHint } : {}),
-            }),
-          });
-          const aiResult = (await res.json()) as AiContextResult & { error?: string };
-          if (!res.ok) {
-            throw new Error(aiResult.error || `Errore ${res.status}`);
-          }
-          const mappedCorrections = (aiResult.stroke_corrections ?? []).map((c) => {
-            const cleanGlyph = (c.glyph ?? '').trim();
-            return {
-              ...c,
-              id: snapshot.indexToId.get(c.id) ?? c.id,
-              glyph: cleanGlyph.length === 1 ? cleanGlyph : '',
-            };
-          });
-          const mappedWords = (aiResult.words ?? []).map((w) => ({
-            text: (w.text ?? '').trim(),
-            stroke_ids: (w.stroke_ids ?? []).map((sid) => snapshot.indexToId.get(sid) ?? sid),
-            is_diagram: Boolean(w.is_diagram),
-          }));
-          applyResolvedAiResult({
-            ...aiResult,
-            words: mappedWords,
-            stroke_corrections: mappedCorrections,
-          });
-        } catch (visionErr) {
-          if (visionErr instanceof Error && visionErr.name === 'AbortError') {
-            throw visionErr;
-          }
-          // Even when online, use a valid browser Web Handwriting result if both server APIs fail
-          if (applyWebHintFallback()) {
-            return;
-          }
-          throw localFallbackError ? new Error(localFallbackError) : visionErr;
-        }
+        // No external API fallback: keep smoothed handwritten ink locally
+        throw new Error(
+          localFallbackError ??
+            'Nessun motore locale pronto: scarica un modello in Impostazioni → Scrittura',
+        );
       };
 
       void runPipeline()
@@ -1685,8 +1375,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               : 'Errore riconoscimento';
           onUpdateClusterPayload(clusterId, undefined, msg);
 
-          // Never silently overwrite real handwriting with unreliable local guesses
-          // when both online engines fail or time out.
           if (latestAiRequestClusterIdRef.current === clusterId) {
             setEditableCluster(null);
             setContextStatus(
@@ -1694,7 +1382,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 ? 'Riconoscimento lento — tratto mantenuto'
                 : willUseLocalAtStart
                   ? `${msg} — tratto mantenuto`
-                  : 'Riconoscimento AI non disponibile — tratto mantenuto',
+                  : `${msg} — tratto mantenuto`,
             );
           }
         })
@@ -3072,7 +2760,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }
         markDirty();
 
-        // Phase 2: Recognize via Google Digital Ink (with Gemini Vision fallback) only in Forte mode
+        // Phase 2: Recognize strictly locally (downloaded WebGPU model or native browser API)
         if (useContextAi && activeStrength === 'strong' && changes.length > 0) {
           requestClusterAiCorrection(clusterId, input, activeStrength, refXHeight);
         }
@@ -3110,7 +2798,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const resize = () => {
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.max(1, Math.floor(rect.width * dpr));
       canvas.height = Math.max(1, Math.floor(rect.height * dpr));
       markDirty();
@@ -3150,7 +2838,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         dirtyRef.current = false;
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          const dpr = window.devicePixelRatio || 1;
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
           const cssW = canvas.width / dpr;
           const cssH = canvas.height / dpr;
           const centerX = cssW * 0.5;
@@ -6173,6 +5861,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                       </button>
                     ) : (
                       <span
+                        role="status"
+                        aria-live="polite"
                         className={`inline-flex items-center gap-1 max-w-full truncate font-medium rounded-xl px-2.5 py-1 sm:p-0 border sm:border-0 backdrop-blur-md sm:backdrop-blur-none ${
                           background === 'dark'
                             ? 'bg-neutral-900/90 sm:bg-transparent border-white/10 text-amber-400'
