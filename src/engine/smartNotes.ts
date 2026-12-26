@@ -152,8 +152,11 @@ function getNoteFontMeta(style: NoteFontStyle) {
   return NOTE_FONT_OPTIONS.find((o) => o.id === style) ?? NOTE_FONT_OPTIONS[0];
 }
 
+export const MIN_NOTE_FONT_SIZE = 16;
+export const MAX_NOTE_FONT_SIZE = 1024;
+
 export function resolveNoteFontCss(style: NoteFontStyle, fontSizePx: number, isMath = false): string {
-  const safeSize = Math.max(12, Math.min(fontSizePx, 240));
+  const safeSize = Math.max(12, Math.min(fontSizePx, 4096));
   if (isMath) {
     const scaled = safeSize * MATH_FONT_SCALE;
     return `italic 500 ${scaled.toFixed(1)}px "STIX Two Text", "Cambria Math", "Times New Roman", serif`;

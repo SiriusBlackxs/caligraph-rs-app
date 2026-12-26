@@ -104,6 +104,8 @@ export interface CanvasStroke {
   baseWidth: number;
   opacity?: number;
   lineStyle?: StrokeLineStyle;
+  isShape?: boolean;
+  shapeKind?: 'line' | 'arrow' | 'rect' | 'ellipse';
   rawPoints: StrokePoint[];
   displayPoints: StrokePoint[];
   isBeautified: boolean;

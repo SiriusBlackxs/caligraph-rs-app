@@ -1,6 +1,6 @@
 {
   "name": "caligraph-rs",
-  "description": "Freeform GPU-accelerated calligraphic note-taking studio and native Rust Wayland/X11 crate.",
+  "description": "Studio web di scrittura a mano libera e calligrafia digitale con abbellimento in tempo reale, annotazione PDF, quaderni salvati in locale ed esportazione Xournal++.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

@@ -3,18 +3,12 @@ import {
   ArrowLeftRight,
   ChevronLeft,
   ChevronRight,
-  Copy,
   CornerUpRight,
-  FlipVertical2,
   Maximize2,
-  Minus,
   MoveUpRight,
-  Pencil,
   PenTool,
   Plus,
   Redo2,
-  RotateCcw,
-  RotateCw,
   SlidersHorizontal,
   Sparkles,
   Spline,
@@ -38,6 +32,12 @@ import {
   XOURNAL_PEN_PRESETS_DARK,
   XOURNAL_PEN_PRESETS_LIGHT,
 } from './ColorWheelPopover';
+import {
+  ArrowStyleDock,
+  SmartNoteSelectionDock,
+  StrokeSelectionDock,
+} from './SelectionDock';
+import { getCachedBounds, isGeometricShapeStroke } from '../engine/boundsCache';
 import {
   beautifyCluster,
   beautifyClusterWithGlyphs,
@@ -657,6 +657,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [editingWord, setEditingWord] = useState<boolean>(false);
   const [editDraft, setEditDraft] = useState<string>('');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [selectionAngleRad, setSelectionAngleRad] = useState<number>(0);
+  const selectionAngleRadRef = useRef<number>(0);
+  selectionAngleRadRef.current = selectionAngleRad;
   const [selectedNoteId, setSelectedNoteId] = useState<number | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<number | null>(null);
   const [editingNoteDraft, setEditingNoteDraft] = useState<string>('');
@@ -2430,9 +2433,48 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
   }, []);
 
+  const strokeAngleDragRef = useRef<{
+    startAngleRad: number;
+    centerX: number;
+    centerY: number;
+    snapshots: Map<number, { prevRaw: StrokePoint[]; prevDisplay: StrokePoint[] }>;
+  } | null>(null);
+  const noteAngleDragRef = useRef<{
+    id: number;
+    prevAngleRad: number;
+    prevX: number;
+    prevY: number;
+    center: { x: number; y: number };
+  } | null>(null);
+
+  const selectionIdsKey = useMemo(() => selectedIds.join(','), [selectedIds]);
+  useEffect(() => {
+    strokeAngleDragRef.current = null;
+    selectionAngleRadRef.current = 0;
+    setSelectionAngleRad(0);
+  }, [selectionIdsKey, docGeneration]);
+
+  useEffect(() => {
+    noteAngleDragRef.current = null;
+  }, [selectedNoteId, docGeneration]);
+
+  const canBeautifySelection = useMemo(() => {
+    if (selectedIds.length === 0) return false;
+    const selSet = new Set(selectedIds);
+    return strokes.some(
+      (s) =>
+        selSet.has(s.id) &&
+        !s.deleted &&
+        s.tool !== 'highlighter' &&
+        !isGeometricShapeStroke(s),
+    );
+  }, [selectedIds, strokes]);
+
   const rotateSelectedStrokesBy = useCallback(
-    (deltaRad: number) => {
+    (deltaRadOrReset: number | 'reset') => {
       const selIds = selectedIdsRef.current;
+      const deltaRad =
+        deltaRadOrReset === 'reset' ? -selectionAngleRadRef.current : deltaRadOrReset;
       if (selIds.length === 0 || Math.abs(deltaRad) < 1e-5) return;
       const selSet = new Set(selIds);
       let sMinX = Infinity;
@@ -2443,7 +2485,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       for (const s of strokesRef.current) {
         if (s.deleted || !selSet.has(s.id) || s.displayPoints.length === 0) continue;
         targets.push(s);
-        const [bx0, by0, bx1, by1] = boundingBox(s.displayPoints);
+        const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
         sMinX = Math.min(sMinX, bx0);
         sMinY = Math.min(sMinY, by0);
         sMaxX = Math.max(sMaxX, bx1);
@@ -2466,8 +2508,82 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           return ch ? { ...s, rawPoints: ch.nextRaw, displayPoints: ch.nextDisplay } : s;
         }),
       );
+      const nextAngle = deltaRadOrReset === 'reset' ? 0 : selectionAngleRadRef.current + deltaRad;
+      selectionAngleRadRef.current = nextAngle;
+      setSelectionAngleRad(nextAngle);
       historyRef.current.push({ type: 'transform_strokes', changes });
       setHistoryTick((t) => t + 1);
+      markDirty();
+    },
+    [historyRef, markDirty, setStrokes],
+  );
+
+  const setSelectedStrokesAngleDeg = useCallback(
+    (targetDeg: number, commit = true) => {
+      const selIds = selectedIdsRef.current;
+      if (selIds.length === 0 || !Number.isFinite(targetDeg)) return;
+      const targetRad = (targetDeg * Math.PI) / 180;
+
+      if (!strokeAngleDragRef.current) {
+        const selSet = new Set(selIds);
+        let sMinX = Infinity;
+        let sMinY = Infinity;
+        let sMaxX = -Infinity;
+        let sMaxY = -Infinity;
+        const snapshots = new Map<
+          number,
+          { prevRaw: StrokePoint[]; prevDisplay: StrokePoint[] }
+        >();
+        for (const s of strokesRef.current) {
+          if (s.deleted || !selSet.has(s.id) || s.displayPoints.length === 0) continue;
+          snapshots.set(s.id, { prevRaw: s.rawPoints, prevDisplay: s.displayPoints });
+          const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
+          sMinX = Math.min(sMinX, bx0);
+          sMinY = Math.min(sMinY, by0);
+          sMaxX = Math.max(sMaxX, bx1);
+          sMaxY = Math.max(sMaxY, by1);
+        }
+        if (snapshots.size === 0 || !Number.isFinite(sMinX)) return;
+        strokeAngleDragRef.current = {
+          startAngleRad: selectionAngleRadRef.current,
+          centerX: (sMinX + sMaxX) * 0.5,
+          centerY: (sMinY + sMaxY) * 0.5,
+          snapshots,
+        };
+      }
+
+      const drag = strokeAngleDragRef.current;
+      const deltaRad = targetRad - drag.startAngleRad;
+
+      const changes = Array.from(drag.snapshots.entries()).map(([id, snap]) => ({
+        id,
+        prevRaw: snap.prevRaw,
+        prevDisplay: snap.prevDisplay,
+        nextRaw: rotatePointsAroundCenter(snap.prevRaw, drag.centerX, drag.centerY, deltaRad),
+        nextDisplay: rotatePointsAroundCenter(
+          snap.prevDisplay,
+          drag.centerX,
+          drag.centerY,
+          deltaRad,
+        ),
+      }));
+      const chMap = new Map(changes.map((c) => [c.id, c]));
+      setStrokes((prev) =>
+        prev.map((s) => {
+          const ch = chMap.get(s.id);
+          return ch ? { ...s, rawPoints: ch.nextRaw, displayPoints: ch.nextDisplay } : s;
+        }),
+      );
+      selectionAngleRadRef.current = targetRad;
+      setSelectionAngleRad(targetRad);
+
+      if (commit) {
+        strokeAngleDragRef.current = null;
+        if (Math.abs(deltaRad) > 1e-5) {
+          historyRef.current.push({ type: 'transform_strokes', changes });
+          setHistoryTick((t) => t + 1);
+        }
+      }
       markDirty();
     },
     [historyRef, markDirty, setStrokes],
@@ -2504,6 +2620,53 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     [historyRef, markDirty, setSmartNotes],
   );
 
+  const setSelectedNoteAngleDeg = useCallback(
+    (targetDeg: number, commit = true) => {
+      const targetId = selectedNoteIdRef.current;
+      if (targetId === null || !Number.isFinite(targetDeg)) return;
+      const note = smartNotesRef.current.find((n) => n.id === targetId);
+      if (!note) return;
+      const targetRad = (targetDeg * Math.PI) / 180;
+
+      if (!noteAngleDragRef.current || noteAngleDragRef.current.id !== note.id) {
+        noteAngleDragRef.current = {
+          id: note.id,
+          prevAngleRad: note.angleRad,
+          prevX: note.x,
+          prevY: note.y,
+          center: getSmartNoteCenter(note, noteStyleRef.current),
+        };
+      }
+
+      const drag = noteAngleDragRef.current;
+      const rotated = rotateSmartNoteAroundCenter(note, noteStyleRef.current, targetRad, drag.center);
+      setSmartNotes((prev) =>
+        prev.map((n) =>
+          n.id === note.id ? { ...n, x: rotated.x, y: rotated.y, angleRad: rotated.angleRad } : n,
+        ),
+      );
+
+      if (commit) {
+        noteAngleDragRef.current = null;
+        if (Math.abs(rotated.angleRad - drag.prevAngleRad) > 1e-4) {
+          historyRef.current.push({
+            type: 'rotate_smart_note',
+            id: note.id,
+            prevAngleRad: drag.prevAngleRad,
+            nextAngleRad: rotated.angleRad,
+            prevX: drag.prevX,
+            prevY: drag.prevY,
+            nextX: rotated.x,
+            nextY: rotated.y,
+          });
+          setHistoryTick((t) => t + 1);
+        }
+      }
+      markDirty();
+    },
+    [historyRef, markDirty, setSmartNotes],
+  );
+
   const handleSnapGuidesChange = useCallback((enabled: boolean) => {
     setSnapGuidesEnabled(enabled);
     if (!enabled) activeGuidesRef.current = null;
@@ -2521,7 +2684,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       if (targetId === null) return;
       const note = smartNotesRef.current.find((n) => n.id === targetId);
       if (!note) return;
-      const nextFontSize = Math.max(16, Math.min(128, Math.round(requestedSize)));
+      const nextFontSize = Math.max(16, Math.min(1024, Math.round(requestedSize)));
       if (nextFontSize === Math.round(note.fontSize)) return;
       const ratio = nextFontSize / Math.max(1, note.fontSize);
       const nextMaxWidth = Math.max(nextFontSize * 2, Math.round(note.maxWidth * ratio));
@@ -2550,7 +2713,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const ids = new Set(selectedIdsRef.current);
     if (ids.size === 0) return;
     const targetStrokes = strokesRef.current.filter(
-      (s) => ids.has(s.id) && !s.deleted && s.tool !== 'highlighter',
+      (s) =>
+        ids.has(s.id) &&
+        !s.deleted &&
+        s.tool !== 'highlighter' &&
+        !isGeometricShapeStroke(s),
     );
     if (targetStrokes.length === 0) return;
 
@@ -3323,7 +3490,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             let sMaxY = -Infinity;
             for (const s of strokesRef.current) {
               if (s.deleted || !selSet.has(s.id) || s.displayPoints.length === 0) continue;
-              const [bx0, by0, bx1, by1] = boundingBox(s.displayPoints);
+              const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
               sMinX = Math.min(sMinX, bx0);
               sMinY = Math.min(sMinY, by0);
               sMaxX = Math.max(sMaxX, bx1);
@@ -3939,7 +4106,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         let sMaxY = -Infinity;
         for (const s of strokesRef.current) {
           if (s.deleted || !selSet.has(s.id) || s.displayPoints.length === 0) continue;
-          const [bx0, by0, bx1, by1] = boundingBox(s.displayPoints);
+          const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
           sMinX = Math.min(sMinX, bx0);
           sMinY = Math.min(sMinY, by0);
           sMaxX = Math.max(sMaxX, bx1);
@@ -4192,7 +4359,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           for (const sid of targetNote.sourceStrokeIds) hiddenIds.add(sid);
           for (const s of strokesRef.current) {
             if (s.deleted || hiddenIds.has(s.id) || s.displayPoints.length === 0) continue;
-            const [bx0, by0, bx1, by1] = boundingBox(s.displayPoints);
+            const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
             otherBounds.push({ minX: bx0, minY: by0, maxX: bx1, maxY: by1 });
           }
           const snap = computeAlignmentGuides(candidateBounds, otherBounds, 10 / zoomRef.current);
@@ -4295,7 +4462,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         let mMaxY = -Infinity;
         for (const snap of ms.snapshots.values()) {
           if (snap.prevDisplay.length === 0) continue;
-          const [bx0, by0, bx1, by1] = boundingBox(snap.prevDisplay);
+          const [bx0, by0, bx1, by1] = getCachedBounds(snap.prevDisplay);
           mMinX = Math.min(mMinX, bx0 + rawDx);
           mMinY = Math.min(mMinY, by0 + rawDy);
           mMaxX = Math.max(mMaxX, bx1 + rawDx);
@@ -4319,7 +4486,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             ) {
               continue;
             }
-            const [bx0, by0, bx1, by1] = boundingBox(s.displayPoints);
+            const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
             otherBounds.push({ minX: bx0, minY: by0, maxX: bx1, maxY: by1 });
           }
           const snap = computeAlignmentGuides(
@@ -4613,6 +4780,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             rot.deltaAngleRad,
           ),
         }));
+        const nextAngle = selectionAngleRadRef.current + rot.deltaAngleRad;
+        selectionAngleRadRef.current = nextAngle;
+        setSelectionAngleRad(nextAngle);
         historyRef.current.push({ type: 'transform_strokes', changes });
         setHistoryTick((t) => t + 1);
       }
@@ -4697,7 +4867,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         const hits: number[] = [];
         for (const s of strokesRef.current) {
           if (s.deleted || s.displayPoints.length === 0) continue;
-          const [bx0, by0, bx1, by1] = boundingBox(s.displayPoints);
+          const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
           if (!(bx1 < rx0 || bx0 > rx1 || by1 < ry0 || by0 > ry1)) {
             hits.push(s.id);
           }
@@ -4726,6 +4896,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         );
         if (pts.length >= 2) {
           const id = nextStrokeIdRef.current++;
+          const shapeKind = SHAPE_TOOLS.has(toolRef.current)
+            ? (toolRef.current as 'line' | 'arrow' | 'rect' | 'ellipse')
+            : undefined;
           const stroke: CanvasStroke = {
             id,
             mode: 'freehand',
@@ -4738,6 +4911,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             deleted: false,
             usedSyntheticPressure: false,
             lineStyle: penLineStyleRef.current,
+            ...(shapeKind ? { isShape: true, shapeKind } : {}),
           };
           setStrokes((prev) => [...prev, stroke]);
           historyRef.current.push({ type: 'add_stroke', id });
@@ -4925,7 +5099,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     let maxY = -Infinity;
     for (const s of strokesRef.current) {
       if (s.deleted || s.displayPoints.length === 0) continue;
-      const [bx0, by0, bx1, by1] = boundingBox(s.displayPoints);
+      const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
       minX = Math.min(minX, bx0);
       minY = Math.min(minY, by0);
       maxX = Math.max(maxX, bx1);
@@ -5227,6 +5401,24 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 style={{ backgroundColor: activeSwatchColor }}
               />
             </button>
+
+            {!isHighlighter && tool !== 'eraser' && penLineStyle !== 'solid' && (
+              <button
+                type="button"
+                onClick={() => setColorPickerOpen(true)}
+                title={`Stile tratto attivo: ${penLineStyle === 'dashed' ? 'Tratteggiata' : 'Punteggiata'} (clicca per cambiare)`}
+                aria-label={`Stile tratto ${penLineStyle === 'dashed' ? 'tratteggiata' : 'punteggiata'}`}
+                className="flex items-center gap-1.5 h-7 px-2 rounded-lg border border-amber-400/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 text-[10.5px] font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`w-4 border-t-2 ${penLineStyle === 'dashed' ? 'border-dashed' : 'border-dotted'} border-amber-300`}
+                />
+                <span className="hidden md:inline">
+                  {penLineStyle === 'dashed' ? 'Tratteggiata' : 'Punteggiata'}
+                </span>
+              </button>
+            )}
 
             {colorPickerOpen && (
               <ColorWheelPopover
@@ -5773,193 +5965,34 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
           {/* Floating Arrow Style Dock (only visible when Arrow tool is active) */}
           {tool === 'arrow' && selectedIds.length === 0 && selectedNoteId === null && (
-            <div
-              role="group"
-              aria-label="Stile freccia"
-              className="absolute top-3 left-1/2 -translate-x-1/2 max-w-[calc(100%-24px)] flex items-center gap-0.5 p-1 rounded-2xl bg-neutral-900/90 backdrop-blur-md border border-white/10 text-xs text-neutral-200 shadow-2xl z-10 overflow-x-auto"
-            >
-              {ARROW_STYLE_OPTIONS.map((opt) => {
-                const Icon = opt.icon;
-                const active = arrowStyle === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    title={opt.title}
-                    aria-pressed={active}
-                    onClick={() => handleArrowStyleChange(opt.id)}
-                    className={`flex items-center gap-1.5 h-9 sm:h-8 px-2.5 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      active
-                        ? 'bg-amber-500 text-neutral-950 font-semibold shadow-sm'
-                        : 'text-neutral-300 hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                    <span>{opt.label}</span>
-                  </button>
-                );
-              })}
-              {(arrowStyle === 'note' || arrowStyle === 'curved') && (
-                <>
-                  <div className="w-px h-5 bg-white/10 mx-1 shrink-0" aria-hidden="true" />
-                  <button
-                    type="button"
-                    title="Inverti lato della curva"
-                    aria-label="Inverti curva"
-                    aria-pressed={arrowCurveFlip}
-                    onClick={() => setArrowCurveFlip((cur) => !cur)}
-                    className={`flex items-center justify-center w-9 h-9 sm:w-8 sm:h-8 rounded-xl transition-colors shrink-0 cursor-pointer ${
-                      arrowCurveFlip
-                        ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
-                        : 'text-neutral-300 hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    <FlipVertical2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                  </button>
-                </>
-              )}
-            </div>
+            <ArrowStyleDock
+              options={ARROW_STYLE_OPTIONS}
+              arrowStyle={arrowStyle}
+              arrowCurveFlip={arrowCurveFlip}
+              onSelectStyle={handleArrowStyleChange}
+              onToggleCurveFlip={() => setArrowCurveFlip((cur) => !cur)}
+            />
           )}
 
-          {/* Floating Selection Dock for strokes/arrows/shapes — exact uniform twin of SmartNote dock */}
+          {/* Floating Selection Dock for strokes/arrows/shapes */}
           {selectedIds.length > 0 && (
-            <div
-              role="toolbar"
-              aria-label="Azioni selezione"
-              className="absolute bottom-16 left-3 right-3 sm:bottom-auto sm:top-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-10 flex flex-col sm:flex-row sm:items-center gap-1 p-1.5 rounded-2xl bg-neutral-900/90 backdrop-blur-md border border-white/10 text-xs text-neutral-100 shadow-2xl"
-            >
-              {/* Row 1 (mobile): Count label + quick actions + close */}
-              <div className="flex items-center justify-between sm:justify-start gap-1 min-w-0">
-                <span className="pl-2 pr-1.5 font-mono tabular-nums text-[12px] sm:text-xs font-medium text-amber-300 whitespace-nowrap">
-                  {selectedIds.length} {selectedIds.length === 1 ? 'tratto' : 'tratti'}
-                </span>
-                <div className="flex items-center gap-0.5 sm:hidden shrink-0">
-                  <button
-                    type="button"
-                    title="Abbellisci selezione"
-                    aria-label="Abbellisci"
-                    onClick={handleBeautifySelection}
-                    className="flex items-center justify-center w-10 h-10 rounded-xl text-amber-300 hover:bg-amber-500/15 transition-colors cursor-pointer"
-                  >
-                    <Sparkles className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    title="Duplica"
-                    aria-label="Duplica"
-                    onClick={handleDuplicateSelection}
-                    className="flex items-center justify-center w-10 h-10 rounded-xl text-neutral-200 hover:bg-white/10 transition-colors cursor-pointer"
-                  >
-                    <Copy className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    title="Elimina"
-                    aria-label="Elimina"
-                    onClick={handleDeleteSelection}
-                    className="flex items-center justify-center w-10 h-10 rounded-xl text-neutral-300 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Deseleziona"
-                    title="Deseleziona"
-                    onClick={() => setSelectedIds([])}
-                    className="flex items-center justify-center w-9 h-10 rounded-xl text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="h-px bg-white/10 mx-1 sm:hidden" aria-hidden="true" />
-              <div className="hidden sm:block w-px h-5 bg-white/10 mx-0.5 shrink-0" aria-hidden="true" />
-
-              {/* Row 2 (mobile) / Inline controls (desktop): Rotate controls */}
-              <div className="flex items-center justify-between sm:justify-start gap-1">
-                <span className="pl-2 text-[11px] text-neutral-400 sm:hidden">Ruota</span>
-                <div
-                  role="group"
-                  aria-label="Rotazione selezione"
-                  className="flex items-center gap-0.5"
-                >
-                  <button
-                    type="button"
-                    title="Ruota -15°"
-                    aria-label="Ruota -15 gradi"
-                    onClick={() => rotateSelectedStrokesBy(-Math.PI / 12)}
-                    className="flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl text-neutral-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    title="Ruota +15°"
-                    aria-label="Ruota +15 gradi"
-                    onClick={() => rotateSelectedStrokesBy(Math.PI / 12)}
-                    className="flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl text-neutral-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-                  >
-                    <RotateCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Desktop actions — identical rhythm & icon-only Duplica/Elimina as SmartNote dock */}
-              <div className="hidden sm:flex items-center gap-0.5">
-                <div className="w-px h-5 bg-white/10 mx-0.5 shrink-0" aria-hidden="true" />
-                <button
-                  type="button"
-                  title="Abbellisci selezione"
-                  onClick={handleBeautifySelection}
-                  className="flex items-center gap-1.5 h-8 px-2.5 rounded-xl text-amber-300 hover:bg-amber-500/15 font-medium transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  Abbellisci
-                </button>
-                <button
-                  type="button"
-                  title="Duplica (Ctrl+D)"
-                  aria-label="Duplica"
-                  onClick={handleDuplicateSelection}
-                  className="flex items-center justify-center w-8 h-8 rounded-xl text-neutral-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title="Elimina"
-                  aria-label="Elimina"
-                  onClick={handleDeleteSelection}
-                  className="flex items-center justify-center w-8 h-8 rounded-xl text-neutral-300 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-                <div className="w-px h-5 bg-white/10 mx-0.5 shrink-0" aria-hidden="true" />
-                <button
-                  type="button"
-                  aria-label="Deseleziona"
-                  title="Deseleziona"
-                  onClick={() => setSelectedIds([])}
-                  className="flex items-center justify-center w-8 h-8 rounded-xl text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
+            <StrokeSelectionDock
+              selectedCount={selectedIds.length}
+              selectionAngleDeg={normalizeAngleDeg(selectionAngleRad)}
+              canBeautify={canBeautifySelection}
+              onRotateBy={rotateSelectedStrokesBy}
+              onSetAngleDeg={setSelectedStrokesAngleDeg}
+              onBeautify={handleBeautifySelection}
+              onDuplicate={handleDuplicateSelection}
+              onDelete={handleDeleteSelection}
+              onClear={() => setSelectedIds([])}
+            />
           )}
 
-          {/* Floating Selected Smart Note Dock — 2-row thumb dock on mobile, 1-row centered pill on desktop */}
+          {/* Floating Selected Smart Note Dock */}
           {selectedIds.length === 0 && selectedNoteId !== null && (() => {
             const note = smartNotes.find((n) => n.id === selectedNoteId);
             if (!note) return null;
-            const noteDeg = normalizeAngleDeg(note.angleRad);
-            const roundedSize = Math.round(note.fontSize);
-            const SIZE_PRESETS = [24, 34, 48, 64, 84];
-            const cycleSize = () => {
-              const next = SIZE_PRESETS.find((s) => s > roundedSize + 2) ?? SIZE_PRESETS[0];
-              resizeSelectedNoteTo(next);
-            };
             const openEditor = () => {
               const rect = canvasRef.current?.getBoundingClientRect();
               if (!rect) return;
@@ -5974,179 +6007,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               });
             };
             return (
-              <div
-                role="toolbar"
-                aria-label="Azioni testo selezionato"
-                className="absolute bottom-16 left-3 right-3 sm:bottom-auto sm:top-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-10 flex flex-col sm:flex-row sm:items-center gap-1 p-1.5 rounded-2xl bg-neutral-900/90 backdrop-blur-md border border-white/10 text-xs text-neutral-100 shadow-2xl"
-              >
-                {/* Row 1 (mobile): Label + primary quick actions + close */}
-                <div className="flex items-center justify-between sm:justify-start gap-1 min-w-0">
-                  <span className="pl-2 pr-1.5 max-w-[140px] sm:max-w-[130px] truncate text-amber-300 font-medium text-[13px] sm:text-xs">
-                    “{note.text}”
-                  </span>
-                  <div className="flex items-center gap-0.5 sm:hidden shrink-0">
-                    <button
-                      type="button"
-                      onClick={openEditor}
-                      aria-label="Modifica testo"
-                      title="Modifica"
-                      className="flex items-center justify-center w-10 h-10 rounded-xl text-amber-300 hover:bg-amber-500/15 transition-colors cursor-pointer"
-                    >
-                      <Pencil className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      title="Duplica"
-                      aria-label="Duplica"
-                      onClick={handleDuplicateSelection}
-                      className="flex items-center justify-center w-10 h-10 rounded-xl text-neutral-200 hover:bg-white/10 transition-colors cursor-pointer"
-                    >
-                      <Copy className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      title="Elimina"
-                      aria-label="Elimina"
-                      onClick={() => deleteSmartNote(note)}
-                      className="flex items-center justify-center w-10 h-10 rounded-xl text-neutral-300 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Deseleziona nota"
-                      title="Deseleziona"
-                      onClick={() => setSelectedNoteId(null)}
-                      className="flex items-center justify-center w-9 h-10 rounded-xl text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="h-px bg-white/10 mx-1 sm:hidden" aria-hidden="true" />
-                <div className="hidden sm:block w-px h-5 bg-white/10 mx-0.5 shrink-0" aria-hidden="true" />
-
-                {/* Row 2 (mobile) / Inline controls (desktop): Size stepper + Rotate */}
-                <div className="flex items-center justify-between sm:justify-start gap-1">
-                  {/* Font size stepper */}
-                  <div
-                    role="group"
-                    aria-label="Dimensione testo"
-                    className="flex items-center gap-0.5"
-                  >
-                    <button
-                      type="button"
-                      title="Riduci dimensione"
-                      aria-label="Riduci dimensione testo"
-                      disabled={roundedSize <= 16}
-                      onClick={() => resizeSelectedNoteTo(roundedSize - 4)}
-                      className="flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl text-neutral-200 hover:bg-white/10 hover:text-white disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
-                    >
-                      <Minus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title="Clicca per cambiare rapidamente dimensione"
-                      aria-label={`Dimensione attuale ${roundedSize} pixel`}
-                      onClick={cycleSize}
-                      className="min-w-[44px] sm:min-w-[40px] h-10 sm:h-8 px-1.5 rounded-xl font-mono tabular-nums text-xs font-medium text-neutral-100 hover:bg-white/10 transition-colors cursor-pointer"
-                    >
-                      {roundedSize}
-                    </button>
-                    <button
-                      type="button"
-                      title="Aumenta dimensione"
-                      aria-label="Aumenta dimensione testo"
-                      disabled={roundedSize >= 128}
-                      onClick={() => resizeSelectedNoteTo(roundedSize + 4)}
-                      className="flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl text-neutral-200 hover:bg-white/10 hover:text-white disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
-                    >
-                      <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                    </button>
-                  </div>
-
-                  <div className="hidden sm:block w-px h-5 bg-white/10 mx-0.5 shrink-0" aria-hidden="true" />
-
-                  {/* Rotate controls */}
-                  <div
-                    role="group"
-                    aria-label="Rotazione testo"
-                    className="flex items-center gap-0.5"
-                  >
-                    <button
-                      type="button"
-                      title="Ruota -15°"
-                      aria-label="Ruota nota -15 gradi"
-                      onClick={() => rotateSelectedNoteBy(-Math.PI / 12)}
-                      className="flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl text-neutral-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-                    >
-                      <RotateCcw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title="Ruota +15°"
-                      aria-label="Ruota nota +15 gradi"
-                      onClick={() => rotateSelectedNoteBy(Math.PI / 12)}
-                      className="flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl text-neutral-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-                    >
-                      <RotateCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                    </button>
-                    {Math.abs(note.angleRad) > 0.01 && (
-                      <button
-                        type="button"
-                        title="Riporta a 0°"
-                        aria-label="Riporta angolo nota a 0 gradi"
-                        onClick={() => rotateSelectedNoteBy('reset')}
-                        className="h-10 sm:h-8 px-2 rounded-xl font-mono tabular-nums text-[11px] font-medium text-amber-300 hover:bg-amber-500/15 transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        {noteDeg}°
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Desktop actions */}
-                <div className="hidden sm:flex items-center gap-0.5">
-                  <div className="w-px h-5 bg-white/10 mx-0.5 shrink-0" aria-hidden="true" />
-                  <button
-                    type="button"
-                    onClick={openEditor}
-                    className="flex items-center gap-1.5 h-8 px-2.5 rounded-xl text-amber-300 hover:bg-amber-500/15 font-medium transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <Pencil className="w-3.5 h-3.5" />
-                    Modifica
-                  </button>
-                  <button
-                    type="button"
-                    title="Duplica (Ctrl+D)"
-                    aria-label="Duplica"
-                    onClick={handleDuplicateSelection}
-                    className="flex items-center justify-center w-8 h-8 rounded-xl text-neutral-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    title="Elimina"
-                    aria-label="Elimina"
-                    onClick={() => deleteSmartNote(note)}
-                    className="flex items-center justify-center w-8 h-8 rounded-xl text-neutral-300 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                  <div className="w-px h-5 bg-white/10 mx-0.5 shrink-0" aria-hidden="true" />
-                  <button
-                    type="button"
-                    aria-label="Deseleziona nota"
-                    title="Deseleziona"
-                    onClick={() => setSelectedNoteId(null)}
-                    className="flex items-center justify-center w-8 h-8 rounded-xl text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
+              <SmartNoteSelectionDock
+                note={note}
+                noteDeg={normalizeAngleDeg(note.angleRad)}
+                onResizeTo={resizeSelectedNoteTo}
+                onRotateBy={rotateSelectedNoteBy}
+                onSetAngleDeg={setSelectedNoteAngleDeg}
+                onEdit={openEditor}
+                onDuplicate={handleDuplicateSelection}
+                onDelete={() => deleteSmartNote(note)}
+                onClear={() => setSelectedNoteId(null)}
+              />
             );
           })()}
 

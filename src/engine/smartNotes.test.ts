@@ -19,6 +19,11 @@ import {
   rotateSmartNoteAroundCenter,
 } from './smartNotes';
 import { computeAlignmentGuides } from './alignmentGuides';
+import {
+  getCachedBounds,
+  isGeometricShapeStroke,
+  isUniformPressureStroke,
+} from './boundsCache';
 import { buildArrowPoints } from './shapes';
 import { applyPressureCurve } from './prediction';
 import {
@@ -1033,3 +1038,71 @@ test('dedupeSmartNoteIds preserves unique arrays and repairs colliding note IDs 
   assert.equal(fixed[1].text, 'Titolo Due');
   assert.equal(fixed[2].id, 10005);
 });
+
+test('boundsCache memoizes bounding boxes and detects geometric shapes accurately', () => {
+  const pts: StrokePoint[] = [
+    { x: 10, y: 20, pressure: 0.58, t_s: 0 },
+    { x: 110, y: 20, pressure: 0.58, t_s: 0.1 },
+    { x: 110, y: 70, pressure: 0.58, t_s: 0.2 },
+  ];
+  const b1 = getCachedBounds(pts);
+  const b2 = getCachedBounds(pts);
+  assert.deepEqual(b1, [10, 20, 110, 70]);
+  assert.equal(b1, b2, 'Expected WeakMap to return the exact cached tuple');
+  assert.equal(isUniformPressureStroke(pts), true);
+
+  const handwritingPts: StrokePoint[] = [
+    { x: 0, y: 0, pressure: 0.22, t_s: 0 },
+    { x: 15, y: 12, pressure: 0.78, t_s: 0.05 },
+    { x: 30, y: 2, pressure: 0.31, t_s: 0.1 },
+  ];
+  assert.equal(isUniformPressureStroke(handwritingPts), false);
+
+  assert.equal(
+    isGeometricShapeStroke({
+      isShape: true,
+      mode: 'freehand',
+      tool: 'pen',
+      rawPoints: handwritingPts,
+      displayPoints: handwritingPts,
+    }),
+    true,
+  );
+  assert.equal(
+    isGeometricShapeStroke({
+      mode: 'freehand',
+      tool: 'pen',
+      rawPoints: pts,
+      displayPoints: pts,
+    }),
+    true,
+  );
+  assert.equal(
+    isGeometricShapeStroke({
+      mode: 'freehand',
+      tool: 'pen',
+      rawPoints: handwritingPts,
+      displayPoints: handwritingPts,
+    }),
+    false,
+  );
+  assert.equal(
+    isGeometricShapeStroke({
+      mode: 'calligraphy',
+      tool: 'pen',
+      rawPoints: pts,
+      displayPoints: pts,
+    }),
+    false,
+  );
+  assert.equal(
+    isGeometricShapeStroke({
+      mode: 'freehand',
+      tool: 'highlighter',
+      rawPoints: pts,
+      displayPoints: pts,
+    }),
+    false,
+  );
+});
+

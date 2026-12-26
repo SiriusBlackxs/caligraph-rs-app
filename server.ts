@@ -110,11 +110,83 @@ function isFallbackableError(err: unknown): boolean {
   return false;
 }
 
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  const cleanupTimer = setInterval(() => {
+    const cutoff = Date.now() - windowMs;
+    for (const [ip, timestamps] of hits) {
+      const recent = timestamps.filter((t) => t > cutoff);
+      if (recent.length === 0) {
+        hits.delete(ip);
+      } else {
+        hits.set(ip, recent);
+      }
+    }
+  }, Math.max(windowMs, 60_000));
+  cleanupTimer.unref?.();
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const key = req.ip || req.socket.remoteAddress || "unknown";
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const recent = (hits.get(key) ?? []).filter((t) => t > cutoff);
+    if (recent.length >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      res.status(429).json({
+        error: "Troppe richieste ravvicinate. Riprova tra qualche secondo.",
+      });
+      return;
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    next();
+  };
+}
+
+const VALID_CONTEXT_TYPES = new Set(["word", "math", "note", "diagram"]);
+
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    next();
+  });
+
   app.use(express.json({ limit: "4mb" }));
 
-  app.post("/api/ink-recognize", async (req, res) => {
+  // Return clean Italian JSON instead of HTML stack traces for malformed or oversized payloads
+  app.use(
+    (
+      err: { status?: number; type?: string },
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (err?.type === "entity.too.large" || err?.status === 413) {
+        res.status(413).json({ error: "Richiesta troppo grande (limite 4 MB)." });
+        return;
+      }
+      if (err instanceof SyntaxError && err?.status === 400) {
+        res.status(400).json({ error: "Formato JSON non valido." });
+        return;
+      }
+      next(err);
+    },
+  );
+
+  app.get("/api/health", (_req, res) => {
+    res.json({ status: "ok" });
+  });
+
+  const inkRateLimit = createRateLimiter(60, 60_000);
+  const contextRateLimit = createRateLimiter(20, 60_000);
+
+  app.post("/api/ink-recognize", inkRateLimit, async (req, res) => {
     const body = (req.body ?? {}) as {
       width?: unknown;
       height?: unknown;
@@ -230,7 +302,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/context-correct", async (req, res) => {
+  app.post("/api/context-correct", contextRateLimit, async (req, res) => {
     const body = (req.body ?? {}) as ContextCorrectBody;
     if (
       typeof body.cluster_id !== "number" ||
@@ -255,10 +327,18 @@ async function startServer() {
     const heliumAi = getGeminiClient(6000)!;
     const hydrogenAi = getGeminiClient(6500)!;
 
+    const mimeMatch = body.image_base64.match(/^data:image\/(png|jpeg|webp);base64,/i);
+    const imageMimeType = mimeMatch ? `image/${mimeMatch[1].toLowerCase()}` : "image/png";
     const cleanBase64 = body.image_base64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "").trim();
     if (cleanBase64.length < 16) {
       res.status(400).json({
         error: "Richiesta non valida: image_base64 vuoto o non valido.",
+      });
+      return;
+    }
+    if (cleanBase64.length > 3_500_000) {
+      res.status(413).json({
+        error: "Immagine troppo grande per l'analisi contestuale.",
       });
       return;
     }
@@ -425,7 +505,7 @@ async function startServer() {
       parts: [
         {
           inlineData: {
-            mimeType: "image/png",
+            mimeType: imageMimeType,
             data: cleanBase64,
           },
         },
@@ -539,7 +619,10 @@ async function startServer() {
       res.json({
         cluster_id: body.cluster_id,
         recognized_text: sanitizeAiText(parsed.recognized_text),
-        context_type: parsed.context_type ?? "note",
+        context_type:
+          typeof parsed.context_type === "string" && VALID_CONTEXT_TYPES.has(parsed.context_type)
+            ? parsed.context_type
+            : "note",
         notes: sanitizeAiText(parsed.notes),
         words: sanitizedWords,
         stroke_corrections: sanitizedCorrections,
@@ -575,14 +658,79 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, "dist");
-    app.use(express.static(distDir));
-    app.get("*", (_req, res) => {
-      const indexFile = path.join(distDir, "index.html");
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send("Build not found");
+    const indexFile = path.join(distDir, "index.html");
+    const rawIndexHtml = fs.existsSync(indexFile) ? fs.readFileSync(indexFile, "utf8") : "";
+
+    const escapeHtmlAttr = (val: string) =>
+      val.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+    const resolveSafeOrigin = (req: express.Request): string => {
+      const configured = process.env.APP_URL?.trim();
+      if (configured) {
+        try {
+          const parsed = new URL(configured);
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+            return parsed.origin;
+          }
+        } catch {
+          // Ignore invalid APP_URL and fall back to validated request host
+        }
       }
+      const rawHost = (req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
+      const rawProto = (req.get("x-forwarded-proto") || req.protocol || "https")
+        .split(",")[0]
+        .trim()
+        .toLowerCase();
+      if (
+        rawHost &&
+        /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) &&
+        (rawProto === "http" || rawProto === "https")
+      ) {
+        return `${rawProto}://${rawHost}`;
+      }
+      return "";
+    };
+
+    const renderIndexWithOrigin = (req: express.Request): string => {
+      if (!rawIndexHtml) return "";
+      const origin = resolveSafeOrigin(req);
+      if (!origin) return rawIndexHtml;
+      const safeOrigin = escapeHtmlAttr(origin);
+      const canonicalTag = `    <link rel="canonical" href="${safeOrigin}/" />\n    <meta property="og:url" content="${safeOrigin}/" />`;
+      return rawIndexHtml
+        .replace(/content="\/og-image\.jpg"/g, `content="${safeOrigin}/og-image.jpg"`)
+        .replace("</head>", `${canonicalTag}\n  </head>`);
+    };
+
+    app.get("/", (req, res) => {
+      if (!rawIndexHtml) {
+        res.status(404).send("Build not found");
+        return;
+      }
+      res.type("html").send(renderIndexWithOrigin(req));
+    });
+
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(".webmanifest")) {
+            res.setHeader("Content-Type", "application/manifest+json");
+          }
+        },
+      }),
+    );
+
+    app.get("*", (req, res) => {
+      if (req.path.startsWith("/api/")) {
+        res.status(404).json({ error: "Endpoint API non trovato." });
+        return;
+      }
+      if (!rawIndexHtml) {
+        res.status(404).send("Build not found");
+        return;
+      }
+      res.type("html").send(renderIndexWithOrigin(req));
     });
   }
 

@@ -740,6 +740,11 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
                   </button>
                 )}
               </div>
+
+              <p className="pt-2 border-t border-neutral-800/70 text-[11px] leading-relaxed text-neutral-500">
+                I quaderni restano salvati in locale nel browser. Per il riconoscimento scrittura i
+                tratti vengono inviati al motore attivo (Google Input Tools o Gemini, se abilitato).
+              </p>
             </div>
           </>
         )}

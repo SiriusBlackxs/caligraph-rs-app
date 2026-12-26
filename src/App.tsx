@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Download, FileImage, FileText, Loader2, Upload } from 'lucide-react';
-import { AiBridgeView } from './components/AiBridgeView';
-import { ArchitectureView } from './components/ArchitectureView';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
 import { NotebooksDrawer } from './components/NotebooksDrawer';
-import { RustSourcesView } from './components/RustSourcesView';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { buildAiClusterPayload } from './engine/aiBridge';
-import { exportPageAsPng, exportPagesAsPdf } from './engine/exportMedia';
 import { HistoryStack } from './engine/history';
+
+const AiBridgeView = lazy(() =>
+  import('./components/AiBridgeView').then((m) => ({ default: m.AiBridgeView })),
+);
+const ArchitectureView = lazy(() =>
+  import('./components/ArchitectureView').then((m) => ({ default: m.ArchitectureView })),
+);
+const RustSourcesView = lazy(() =>
+  import('./components/RustSourcesView').then((m) => ({ default: m.RustSourcesView })),
+);
 import { createDemoStrokes } from './engine/sampleData';
 import { createDemoSmartNotes, dedupeSmartNoteIds } from './engine/smartNotes';
 import type {
@@ -22,15 +29,21 @@ import type {
   NoteFontStyle,
   SmartNote,
 } from './engine/types';
-import { encodeNotebookXoppGzip, importXoppGzip } from './engine/xopp';
-import { renderPdfFileToImages } from './engine/pdfImport';
-import { loadLibraryFromIdb, saveLibraryToIdb } from './engine/storageDb';
+import {
+  createSelectiveSaveCache,
+  invalidateSelectiveSaveCache,
+  loadLibraryFromIdb,
+  saveLibrarySelectiveToIdb,
+  seedSelectiveSaveCache,
+} from './engine/storageDb';
+import { createSaveScheduler } from './engine/saveScheduler';
 
 type ActiveTab = 'canvas' | 'ai' | 'rust' | 'arch';
 
 const LEGACY_STORAGE_KEY = 'caligraph_rs_notebook_v1';
 const STORAGE_KEY_V2 = 'caligraph_rs_notebooks_v2';
 const DEFAULT_SETTLE_DELAY_MS = 1500;
+const MAX_BACKUP_BYTES = 25 * 1024 * 1024;
 
 interface SavedLibraryV2 {
   activeNotebookId: string;
@@ -430,6 +443,8 @@ export default function App() {
     [updateActivePage],
   );
 
+  const saveCacheRef = useRef(createSelectiveSaveCache());
+
   // Hydrate once from IndexedDB (auto-migrating from localStorage if empty)
   useEffect(() => {
     let cancelled = false;
@@ -438,6 +453,7 @@ export default function App() {
       const restored = rawIdb ? parseSavedLibraryPayload(rawIdb) : null;
       if (restored && !userEditedBeforeIdbRef.current) {
         historyRef.current.clear();
+        seedSelectiveSaveCache(saveCacheRef.current, restored.notebooks);
         setNotebooks(restored.notebooks);
         setActiveNotebookId(restored.activeNotebookId);
         setActivePageId(restored.activePageId);
@@ -452,33 +468,31 @@ export default function App() {
     };
   }, []);
 
-  // Persist multi-notebook library to IndexedDB (with safe localStorage fallback)
-  useEffect(() => {
-    if (idbReadyRef.current) {
-      userEditedBeforeIdbRef.current = true;
-    }
-    const timer = window.setTimeout(() => {
+  const saveSchedulerRef = useRef<ReturnType<typeof createSaveScheduler<SavedLibraryV2>> | null>(
+    null,
+  );
+  if (!saveSchedulerRef.current) {
+    saveSchedulerRef.current = createSaveScheduler<SavedLibraryV2>((persisted) => {
       if (!idbReadyRef.current) return;
-      const persisted: SavedLibraryV2 = {
-        activeNotebookId: activeNotebook.id,
-        activePageId: activePage.id,
-        contextAiEnabled,
-        settleDelayMs,
-        notebooks: notebooks.map((nb) => ({
-          ...nb,
-          pages: nb.pages.map((pg) => ({
-            ...pg,
-            strokes: pg.strokes.filter((s) => !s.deleted),
-          })),
-        })),
-      };
-      saveLibraryToIdb(persisted).then((ok) => {
+      saveLibrarySelectiveToIdb(persisted, saveCacheRef.current).then((ok) => {
         if (ok) {
           quotaWarnedRef.current = false;
           return;
         }
         try {
-          window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(persisted));
+          const compact: SavedLibraryV2 = {
+            ...persisted,
+            notebooks: persisted.notebooks.map((nb) => ({
+              ...nb,
+              pages: nb.pages.map((pg) => ({
+                ...pg,
+                strokes: pg.strokes.some((s) => s.deleted)
+                  ? pg.strokes.filter((s) => !s.deleted)
+                  : pg.strokes,
+              })),
+            })),
+          };
+          window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(compact));
           quotaWarnedRef.current = false;
         } catch {
           if (!quotaWarnedRef.current) {
@@ -488,8 +502,44 @@ export default function App() {
         }
       });
     }, 350);
-    return () => window.clearTimeout(timer);
+  }
+
+  // Persist multi-notebook library selectively per page to IndexedDB (with safe localStorage fallback)
+  useEffect(() => {
+    if (idbReadyRef.current) {
+      userEditedBeforeIdbRef.current = true;
+    }
+    const persisted: SavedLibraryV2 = {
+      activeNotebookId: activeNotebook.id,
+      activePageId: activePage.id,
+      contextAiEnabled,
+      settleDelayMs,
+      notebooks,
+    };
+    saveSchedulerRef.current?.schedule(persisted);
   }, [activeNotebook.id, activePage.id, contextAiEnabled, notebooks, settleDelayMs]);
+
+  // Flush any pending debounced save immediately when hiding, reloading, or closing the tab
+  useEffect(() => {
+    const flushNow = () => {
+      if (!idbReadyRef.current) return;
+      saveSchedulerRef.current?.flush();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushNow();
+      }
+    };
+    window.addEventListener('pagehide', flushNow);
+    window.addEventListener('beforeunload', flushNow);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushNow);
+      window.removeEventListener('beforeunload', flushNow);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      saveSchedulerRef.current?.dispose();
+    };
+  }, []);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -680,6 +730,7 @@ export default function App() {
   const handleImportPdfFile = useCallback(async (file: File) => {
     try {
       setImportNotice('Preparazione pagine PDF…');
+      const { renderPdfFileToImages } = await import('./engine/pdfImport');
       const rendered = await renderPdfFileToImages(file, {
         maxPages: 25,
         onProgress: (cur, total) => setImportNotice(`Conversione PDF ${cur}/${total}…`),
@@ -736,7 +787,10 @@ export default function App() {
 
   const handleImportXoppFile = useCallback(async (file: File) => {
     try {
-      const buf = new Uint8Array(await file.arrayBuffer());
+      const [{ importXoppGzip }, buf] = await Promise.all([
+        import('./engine/xopp'),
+        file.arrayBuffer().then((ab) => new Uint8Array(ab)),
+      ]);
       const doc = importXoppGzip(buf, 100);
       const totalItems = doc.pages.reduce(
         (acc, p) => acc + p.strokes.length + p.smartNotes.length,
@@ -782,22 +836,27 @@ export default function App() {
     }
   }, []);
 
-  const handleExportXopp = useCallback(() => {
+  const handleExportXopp = useCallback(async () => {
     setExportOpen(false);
-    const gz = encodeNotebookXoppGzip(
-      activeNotebook.pages,
-      activeNotebook.background,
-      activeNotebook.title,
-    );
-    const blob = new Blob([new Uint8Array(gz)], { type: 'application/gzip' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${activeNotebook.title.toLowerCase().replace(/[^a-z0-9]+/gi, '-') || 'caligraph-appunti'}.xopp`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    try {
+      const { encodeNotebookXoppGzip } = await import('./engine/xopp');
+      const gz = encodeNotebookXoppGzip(
+        activeNotebook.pages,
+        activeNotebook.background,
+        activeNotebook.title,
+      );
+      const blob = new Blob([new Uint8Array(gz)], { type: 'application/gzip' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeNotebook.title.toLowerCase().replace(/[^a-z0-9]+/gi, '-') || 'caligraph-appunti'}.xopp`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setImportNotice('Errore durante esportazione .xopp');
+    }
   }, [activeNotebook.background, activeNotebook.pages, activeNotebook.title]);
 
   const handleExportBackup = useCallback(() => {
@@ -827,6 +886,10 @@ export default function App() {
   }, [activeNotebook.id, activePage.id, contextAiEnabled, notebooks, settleDelayMs]);
 
   const handleImportBackup = useCallback(async (file: File) => {
+    if (file.size > MAX_BACKUP_BYTES) {
+      setImportNotice('File di backup troppo grande (limite 25 MB)');
+      return;
+    }
     try {
       const text = await file.text();
       const restored = parseSavedLibraryPayload(JSON.parse(text));
@@ -835,6 +898,7 @@ export default function App() {
         return;
       }
       historyRef.current.clear();
+      invalidateSelectiveSaveCache(saveCacheRef.current);
       setNotebooks(restored.notebooks);
       setActiveNotebookId(restored.activeNotebookId);
       setActivePageId(restored.activePageId);
@@ -854,6 +918,7 @@ export default function App() {
     setExportOpen(false);
     setExportBusy(true);
     try {
+      const { exportPageAsPng } = await import('./engine/exportMedia');
       await exportPageAsPng(
         {
           strokes: activePage.strokes,
@@ -878,6 +943,7 @@ export default function App() {
     setExportOpen(false);
     setExportBusy(true);
     try {
+      const { exportPagesAsPdf } = await import('./engine/exportMedia');
       await exportPagesAsPdf(
         activeNotebook.pages,
         {
@@ -1031,7 +1097,7 @@ export default function App() {
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={handleExportXopp}
+                  onClick={() => void handleExportXopp()}
                   className="flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left text-neutral-200 hover:bg-white/10 transition-colors cursor-pointer"
                 >
                   <Download className="w-4 h-4 text-neutral-400 shrink-0" />
@@ -1093,14 +1159,25 @@ export default function App() {
           onAddPage={handleAddPage}
           onOpenNotebooks={() => setNotebooksOpen(true)}
         />
-        {activeTab === 'ai' && (
-          <AiBridgeView
-            payloads={aiPayloads}
-            onClearPayloads={() => setAiPayloads([])}
-          />
+        {activeTab !== 'canvas' && (
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-neutral-400 text-xs gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                <span>Caricamento vista…</span>
+              </div>
+            }
+          >
+            {activeTab === 'ai' && (
+              <AiBridgeView
+                payloads={aiPayloads}
+                onClearPayloads={() => setAiPayloads([])}
+              />
+            )}
+            {activeTab === 'rust' && <RustSourcesView />}
+            {activeTab === 'arch' && <ArchitectureView />}
+          </Suspense>
         )}
-        {activeTab === 'rust' && <RustSourcesView />}
-        {activeTab === 'arch' && <ArchitectureView />}
       </main>
 
       <NotebooksDrawer
@@ -1109,6 +1186,10 @@ export default function App() {
         notebooks={notebooks}
         activeNotebookId={activeNotebook.id}
         activePageId={activePage.id}
+        background={activeNotebook.background}
+        noteStyle={activeNotebook.noteStyle}
+        strength={activeNotebook.strength}
+        showOriginalInk={activeNotebook.showOriginalInk}
         onSelectNotebook={handleSelectNotebook}
         onCreateNotebook={handleCreateNotebook}
         onRenameNotebook={handleRenameNotebook}
@@ -1127,6 +1208,7 @@ export default function App() {
         onExportBackup={handleExportBackup}
         onImportBackup={handleImportBackup}
       />
+      <OfflineIndicator />
     </div>
   );
 }

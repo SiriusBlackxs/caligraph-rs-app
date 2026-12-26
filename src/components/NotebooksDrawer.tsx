@@ -13,7 +13,14 @@ import {
   X,
 } from 'lucide-react';
 import { searchNotebooks } from '../engine/search';
-import type { Notebook } from '../engine/types';
+import type {
+  BeautifyStrength,
+  CanvasBackground,
+  Notebook,
+  NoteFontStyle,
+} from '../engine/types';
+import { PageThumbnail } from './PageThumbnail';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface NotebooksDrawerProps {
   open: boolean;
@@ -21,6 +28,10 @@ interface NotebooksDrawerProps {
   notebooks: Notebook[];
   activeNotebookId: string;
   activePageId: string;
+  background?: CanvasBackground;
+  noteStyle?: NoteFontStyle;
+  strength?: BeautifyStrength;
+  showOriginalInk?: boolean;
   onSelectNotebook: (notebookId: string) => void;
   onCreateNotebook: () => void;
   onRenameNotebook: (notebookId: string, nextTitle: string) => void;
@@ -40,6 +51,10 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   notebooks,
   activeNotebookId,
   activePageId,
+  background,
+  noteStyle,
+  strength,
+  showOriginalInk,
   onSelectNotebook,
   onCreateNotebook,
   onRenameNotebook,
@@ -56,6 +71,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   const [confirmDeleteNbId, setConfirmDeleteNbId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [pendingBackupFile, setPendingBackupFile] = useState<File | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -74,15 +90,21 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
     if (!open) {
       setEditingNbId(null);
       setConfirmDeleteNbId(null);
+      setPendingBackupFile(null);
       setSearchQuery('');
       return;
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && editingNbId === null) onClose();
+      if (e.key !== 'Escape') return;
+      if (pendingBackupFile) {
+        setPendingBackupFile(null);
+        return;
+      }
+      if (editingNbId === null) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingNbId, onClose, open]);
+  }, [editingNbId, onClose, open, pendingBackupFile]);
 
   if (!open) return null;
 
@@ -324,7 +346,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                   return (
                     <div
                       key={pg.id}
-                      className={`flex flex-col justify-between p-2.5 rounded-lg border transition-colors ${
+                      className={`group flex flex-col p-1.5 rounded-xl border transition-colors ${
                         isActivePage
                           ? 'bg-amber-500/10 border-amber-500/60 text-amber-200'
                           : 'bg-neutral-950/70 border-neutral-800 text-neutral-300 hover:bg-neutral-800/50'
@@ -335,26 +357,41 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                         onClick={() => onSelectPage(pg.id)}
                         className="text-left cursor-pointer"
                       >
-                        <div className="font-semibold tabular-nums">Pagina {idx + 1}</div>
-                        <div className="mt-0.5 text-[11px] text-neutral-400 tabular-nums">
-                          {itemsCount === 0
-                            ? 'Vuota'
-                            : `${activeStrokeCount} tratti${pg.smartNotes.length > 0 ? ` · ${pg.smartNotes.length} note` : ''}`}
-                        </div>
+                        <PageThumbnail
+                          page={pg}
+                          background={background ?? activeNotebook.background}
+                          noteStyle={noteStyle ?? activeNotebook.noteStyle}
+                          strength={strength ?? activeNotebook.strength}
+                          showOriginalInk={showOriginalInk ?? activeNotebook.showOriginalInk}
+                        />
                       </button>
-                      {activeNotebook.pages.length > 1 && (
-                        <div className="mt-2 flex justify-end">
+                      <div className="mt-1.5 px-1 flex items-center justify-between gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onSelectPage(pg.id)}
+                          className="min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          <div className="font-semibold tabular-nums leading-tight">
+                            Pagina {idx + 1}
+                          </div>
+                          <div className="text-[10px] text-neutral-400 tabular-nums truncate">
+                            {itemsCount === 0
+                              ? 'Vuota'
+                              : `${activeStrokeCount} tratti${pg.smartNotes.length > 0 ? ` · ${pg.smartNotes.length} note` : ''}`}
+                          </div>
+                        </button>
+                        {activeNotebook.pages.length > 1 && (
                           <button
                             type="button"
                             aria-label={`Elimina pagina ${idx + 1}`}
                             title="Elimina pagina"
                             onClick={() => onDeletePage(pg.id)}
-                            className="p-1.5 rounded-lg text-neutral-500 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
+                            className="shrink-0 p-1.5 rounded-lg text-neutral-500 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -412,7 +449,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                       onChange={(e) => {
                         const file = e.target.files?.[0];
                         e.target.value = '';
-                        if (file) onImportBackup(file);
+                        if (file) setPendingBackupFile(file);
                       }}
                     />
                     <button
@@ -427,9 +464,51 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                 )}
               </div>
             )}
+            <PWAInstallButton />
           </div>
         )}
       </aside>
+
+      {pendingBackupFile && onImportBackup && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+          onClick={() => setPendingBackupFile(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Conferma ripristino backup"
+            className="w-full max-w-sm rounded-2xl border border-white/10 bg-neutral-900 p-5 shadow-2xl text-neutral-100"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-sm font-semibold">Ripristinare questo backup?</h3>
+            <p className="mt-2 text-xs text-neutral-300 leading-relaxed">
+              Il file <strong className="text-amber-300 break-all">{pendingBackupFile.name}</strong>{' '}
+              sostituirà tutti i quaderni attualmente salvati in questo browser.
+            </p>
+            <div className="mt-4 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingBackupFile(null)}
+                className="flex-1 rounded-xl border border-white/10 bg-neutral-950/60 py-2 text-xs font-medium text-neutral-200 hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                Annulla
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const file = pendingBackupFile;
+                  setPendingBackupFile(null);
+                  onImportBackup(file);
+                }}
+                className="flex-1 rounded-xl bg-amber-500 py-2 text-xs font-semibold text-neutral-950 hover:bg-amber-400 transition-colors cursor-pointer"
+              >
+                Sostituisci quaderni
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

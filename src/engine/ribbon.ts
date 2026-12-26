@@ -1,3 +1,4 @@
+import { getCachedBounds, isUniformPressureStroke } from './boundsCache';
 import type { StrokeLineStyle, StrokePoint } from './types';
 
 export interface DrawRibbonOptions {
@@ -29,14 +30,7 @@ function computeRibbonOffsets(
     };
   }
 
-  let minP = deduped[0].pressure;
-  let maxP = deduped[0].pressure;
-  for (let i = 1; i < n; i++) {
-    const pr = deduped[i].pressure;
-    if (pr < minP) minP = pr;
-    if (pr > maxP) maxP = pr;
-  }
-  const hasPressureVariation = maxP - minP >= 0.045;
+  const hasPressureVariation = !isUniformPressureStroke(deduped, 0.045);
 
   const left: Array<{ x: number; y: number }> = new Array(n);
   const right: Array<{ x: number; y: number }> = new Array(n);
@@ -124,22 +118,13 @@ export function drawRibbonOnCanvas(
 ): number {
   if (points.length === 0) return 0;
 
-  // Fast viewport culling so off-screen strokes incur zero allocation or draw calls during pan/zoom
+  // Fast O(1) cached viewport culling so off-screen strokes incur zero draw calls during pan/zoom
   if (viewW !== undefined && viewH !== undefined && viewW > 0 && viewH > 0) {
-    let minSx = Infinity;
-    let minSy = Infinity;
-    let maxSx = -Infinity;
-    let maxSy = -Infinity;
-    for (let i = 0; i < points.length; i++) {
-      const p = points[i];
-      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
-      const sx = centerX + p.x * zoom + panX;
-      const sy = centerY + p.y * zoom + panY;
-      if (sx < minSx) minSx = sx;
-      if (sy < minSy) minSy = sy;
-      if (sx > maxSx) maxSx = sx;
-      if (sy > maxSy) maxSy = sy;
-    }
+    const [bx0, by0, bx1, by1] = getCachedBounds(points);
+    const minSx = centerX + bx0 * zoom + panX;
+    const minSy = centerY + by0 * zoom + panY;
+    const maxSx = centerX + bx1 * zoom + panX;
+    const maxSy = centerY + by1 * zoom + panY;
     const pad = Math.max(baseWidth * zoom, 8) + 8;
     if (
       !Number.isFinite(minSx) ||
@@ -217,17 +202,12 @@ export function drawRibbonOnCanvas(
   // Uniform-pressure solid strokes (geometric lines, rectangles, circles, straight/curved/double arrows)
   // render via native Canvas2D stroke() so edges stay mathematically straight, ends never pinch,
   // and corners stay crisp without protruding cap blobs.
-  let minP = screenPts[0].pressure;
-  let maxP = screenPts[0].pressure;
   let sumP = screenPts[0].pressure;
   for (let i = 1; i < screenPts.length; i++) {
-    const pr = screenPts[i].pressure;
-    sumP += pr;
-    if (pr < minP) minP = pr;
-    if (pr > maxP) maxP = pr;
+    sumP += screenPts[i].pressure;
   }
   const avgP = sumP / Math.max(screenPts.length, 1);
-  const isUniformPressure = maxP - minP < 0.045;
+  const isUniformPressure = isUniformPressureStroke(screenPts, 0.045);
 
   if (lineStyle !== 'solid' || isUniformPressure) {
     const strokeW = Math.max(baseWidth * avgP * zoom, lineStyle === 'solid' ? 0.9 : 1.1);

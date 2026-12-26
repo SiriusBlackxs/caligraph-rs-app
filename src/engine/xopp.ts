@@ -144,7 +144,7 @@ function buildXoppPageXml(
   for (const n of standaloneNotes) {
     if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
     const rgba = normalizeHexRgba(n.color, 'ff');
-    const size = Math.max(10, Math.min(72, n.fontSize * 0.65));
+    const size = Math.max(10, Math.min(1024, n.fontSize * 0.65));
     const tx = (n.x - minX).toFixed(2);
     const ty = (n.y - minY).toFixed(2);
     lines.push(
@@ -398,7 +398,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
       const y = Number(parseAttr(attrs, 'y') ?? 0);
       const rawSize = Number(parseAttr(attrs, 'size') ?? 20);
       if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-      const fontSize = Math.max(16, Math.min(72, Number.isFinite(rawSize) ? rawSize / 0.65 : 32));
+      const fontSize = Math.max(16, Math.min(1024, Number.isFinite(rawSize) ? rawSize / 0.65 : 32));
       const color = parseXoppColor(parseAttr(attrs, 'color'));
       const id = nextNoteId++;
       pageNotes.push({

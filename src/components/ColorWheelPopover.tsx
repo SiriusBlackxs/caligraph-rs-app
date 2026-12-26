@@ -465,22 +465,37 @@ export function ColorWheelPopover({
       ) : (
         <div className="pt-2.5 border-t border-white/10">
           <div className="text-[11px] text-neutral-400 mb-1.5">Stile tratto</div>
-          <div className="grid grid-cols-3 gap-1">
-            {LINE_STYLE_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={penLineStyle === opt.id}
-                onClick={() => onPenLineStyleChange(opt.id)}
-                className={`py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
-                  penLineStyle === opt.id
-                    ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
-                    : 'border-neutral-800 bg-neutral-900 text-neutral-400 hover:text-white'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+          <div className="grid grid-cols-3 gap-1.5">
+            {LINE_STYLE_OPTIONS.map((opt) => {
+              const active = penLineStyle === opt.id;
+              const borderStyleClass =
+                opt.id === 'dashed'
+                  ? 'border-dashed'
+                  : opt.id === 'dotted'
+                    ? 'border-dotted'
+                    : 'border-solid';
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onPenLineStyleChange(opt.id)}
+                  className={`flex flex-col items-center gap-1.5 py-2 px-1 rounded-xl border text-[11px] font-medium cursor-pointer transition-colors ${
+                    active
+                      ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                      : 'border-neutral-800 bg-neutral-900 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`w-10 border-t-2 ${borderStyleClass} ${
+                      active ? 'border-amber-300' : 'border-neutral-300/80'
+                    }`}
+                  />
+                  <span>{opt.label}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
