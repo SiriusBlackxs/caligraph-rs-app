@@ -349,21 +349,27 @@ const LEXICON_WORDS: ReadonlySet<string> = new Set(
   RAW_WORDS.trim().split(/\s+/).filter(Boolean),
 );
 
-const ITALIAN_ELISION_PREFIX_RE = /^(?:l|d|c|s|m|t|v|n|un|dell|all|nell|sull|dall|quell|quest|bell|buon|sant)['’]/i;
+const ITALIAN_ELISION_PREFIX_RE = /^(?:l|d|c|s|m|t|v|n|gl|un|dell|all|nell|sull|dall|quell|quest|bell|buon|sant)['’]/i;
+
+function hasWordInDictionaries(word: string, extraWords?: ReadonlySet<string>): boolean {
+  if (LEXICON_WORDS.has(word)) return true;
+  if (extraWords?.has(word)) return true;
+  return false;
+}
 
 /**
  * Checks whether a single word token (or its stem after a common Italian elision)
- * exists in the built-in zero-cost IT/EN dictionary.
+ * exists in the built-in zero-cost IT/EN dictionary or optional personal lexicon.
  */
-export function isKnownLexiconWord(rawWord: string): boolean {
+export function isKnownLexiconWord(rawWord: string, extraWords?: ReadonlySet<string>): boolean {
   const cleaned = rawWord
     .trim()
     .toLowerCase()
     .replace(/^[^a-zàèéìòù]+|[^a-zàèéìòù]+$/g, '');
   if (!cleaned) return false;
-  if (LEXICON_WORDS.has(cleaned)) return true;
+  if (hasWordInDictionaries(cleaned, extraWords)) return true;
   const stripped = cleaned.replace(ITALIAN_ELISION_PREFIX_RE, '');
-  if (stripped && stripped !== cleaned && LEXICON_WORDS.has(stripped)) return true;
+  if (stripped && stripped !== cleaned && hasWordInDictionaries(stripped, extraWords)) return true;
   return false;
 }
 
@@ -385,7 +391,7 @@ const HIGH_FREQ_BIGRAMS: ReadonlySet<string> = new Set([
   'qu', 'ua', 'ue', 'ui', 'uo', 'ia', 'ie', 'io', 'iu', 'ai', 'ei', 'oi', 'au', 'eu',
   'tr', 'cr', 'gr', 'dr', 'pl', 'tt', 'ss', 'll', 'mm', 'nn', 'pp', 'rr', 'cc', 'bb', 'gg',
   'th', 'he', 'nd', 'ou', 'wo', 'rl', 'ld', 'oo', 'ee', 'ea', 'sh', 'wh', 'ng', 'ck',
-  'cà', 'là', 'pi', 'nt', 'ns', 'nc', 'mp', 'mb',
+  'cà', 'là', 'nt', 'ns', 'nc', 'mp', 'mb',
 ]);
 
 const AWKWARD_BIGRAMS: ReadonlySet<string> = new Set([
@@ -440,6 +446,7 @@ interface BeamPath {
 export function decodeWordFromCandidates(
   slotCandidates: ReadonlyArray<ReadonlyArray<OfflineGlyphGuess>>,
   rawBest: readonly string[],
+  extraWords?: ReadonlySet<string>,
 ): string[] {
   const n = slotCandidates.length;
   if (n < 2 || n > 16) return [...rawBest];
@@ -468,9 +475,15 @@ export function decodeWordFromCandidates(
     return [...rawBest];
   }
 
-  // Do not alter math/symbolic clusters containing digits or operators
-  const hasSymbol = rawBest.some((g) => /[0-9=+\-*/()∫?!]/.test(g));
-  if (hasSymbol) {
+  // Do not alter math/symbolic clusters containing operators or unambiguous numbers
+  const hasOperator = rawBest.some((g) => /[=+\-*/()∫?!]/.test(g));
+  const hasUnambiguousDigit = prunedPerSlot.some(
+    (slot, idx) =>
+      /[0-9]/.test(rawBest[idx] ?? '') &&
+      !slot.some((c) => isLowerLetter(c.glyph) || isUpperLetter(c.glyph)),
+  );
+  const digitCount = rawBest.filter((g) => /[0-9]/.test(g)).length;
+  if (hasOperator || hasUnambiguousDigit || digitCount >= 2) {
     return [...rawBest];
   }
 
@@ -517,7 +530,7 @@ export function decodeWordFromCandidates(
   for (const path of beam) {
     const wordLower = path.glyphs.join('').toLowerCase();
     let finalCost = path.cost;
-    if (LEXICON_WORDS.has(wordLower)) {
+    if (isKnownLexiconWord(wordLower, extraWords)) {
       // Scale confidence reward with word length (stronger on 3+ letter words)
       finalCost -= wordLower.length >= 4 ? 0.088 : 0.056;
       finalCost -= CORE_FREQ_BONUS[wordLower] ?? 0;

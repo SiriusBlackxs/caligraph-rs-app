@@ -101,26 +101,48 @@ function toScriptChars(value: string, map: Readonly<Record<string, string>>): st
   return out;
 }
 
+function findCommandIndex(src: string, command: string, fromIdx: number): number {
+  let pos = fromIdx;
+  while (pos < src.length) {
+    const idx = src.indexOf(command, pos);
+    if (idx < 0) return -1;
+    const nextChar = src[idx + command.length];
+    if (!nextChar || !/[a-zA-Z]/.test(nextChar)) {
+      return idx;
+    }
+    pos = idx + command.length;
+  }
+  return -1;
+}
+
 function replaceCommandWithTwoGroups(
   src: string,
   command: string,
   formatter: (a: string, b: string) => string,
 ): string {
   let out = src;
+  let searchFrom = 0;
   let guard = 0;
   while (guard++ < 16) {
-    const idx = out.indexOf(command);
+    const idx = findCommandIndex(out, command, searchFrom);
     if (idx < 0) break;
     let cursor = idx + command.length;
     while (cursor < out.length && out[cursor] === ' ') cursor++;
     const g1 = extractBracedGroup(out, cursor);
-    if (!g1) break;
+    if (!g1) {
+      searchFrom = idx + command.length;
+      continue;
+    }
     cursor = g1.end + 1;
     while (cursor < out.length && out[cursor] === ' ') cursor++;
     const g2 = extractBracedGroup(out, cursor);
-    if (!g2) break;
+    if (!g2) {
+      searchFrom = idx + command.length;
+      continue;
+    }
     const replacement = formatter(g1.content, g2.content);
     out = out.slice(0, idx) + replacement + out.slice(g2.end + 1);
+    searchFrom = idx + replacement.length;
   }
   return out;
 }
@@ -131,16 +153,21 @@ function replaceCommandWithOneGroup(
   formatter: (a: string) => string,
 ): string {
   let out = src;
+  let searchFrom = 0;
   let guard = 0;
   while (guard++ < 20) {
-    const idx = out.indexOf(command);
+    const idx = findCommandIndex(out, command, searchFrom);
     if (idx < 0) break;
     let cursor = idx + command.length;
     while (cursor < out.length && out[cursor] === ' ') cursor++;
     const g1 = extractBracedGroup(out, cursor);
-    if (!g1) break;
+    if (!g1) {
+      searchFrom = idx + command.length;
+      continue;
+    }
     const replacement = formatter(g1.content);
     out = out.slice(0, idx) + replacement + out.slice(g1.end + 1);
+    searchFrom = idx + replacement.length;
   }
   return out;
 }
@@ -206,13 +233,14 @@ export function latexToReadableMath(raw: string): string {
   s = s
     .replace(/\\([a-zA-Z]+)/g, '$1')
     .replace(/[{}]/g, '')
-    .replace(/\s*([=+\-·÷±≠≤≥≈])\s*/g, ' $1 ')
+    .replace(/\s*([=+·÷±≠≤≥≈])\s*/g, ' $1 ')
+    .replace(/([^\^(\s])\s*-\s*/g, '$1 - ')
     .replace(/\s*\/\s*/g, '/')
     .replace(/\s+/g, ' ')
     .trim();
 
-  // Tighten unary minus after '=' or '(' or start
-  s = s.replace(/(^|[=(])\s*-\s+/g, '$1-');
+  // Tighten unary minus after '=', '(', '^', or start
+  s = s.replace(/(^|[=(^])\s*-\s+/g, '$1-');
 
   return s;
 }
@@ -226,7 +254,7 @@ const REPEATED_CHAR_LOOP_RE = /([^0-9])\1{6,}/;
 const REPEATED_WORD_LOOP_RE = /\b(\w{2,16})(?:[\s,.;:]+?\1){3,}\b/i;
 const REPEATED_PHRASE_LOOP_RE = /\b(\w+\s+\w+(?:\s+\w+)?)(?:[\s,.;:]+?\1){2,}\b/i;
 const VLM_CAPTION_HALLUCINATION_RE =
-  /(?:\btype\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|\b(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\b|\bit\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|\bhand\s+gesture\b|\bdescription\s*:\s*(?:the|this|a|an)\b|\bno\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\b|\bi(?:\s+am|'m)\s+sorry\b|\bi\s+cannot\s+(?:read|transcribe|see|identify)\b|\bnon\s+c'è\s+testo\b|\bimpossibile\s+leggere\b)/i;
+  /(?:\btype\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|^(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\b|^it\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|^description\s*:\s*(?:the|this|a|an)\b|^no\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\.?$|^i(?:\s+am|'m)\s+sorry\b|^i\s+cannot\s+(?:read|transcribe|see|identify)\b|^non\s+c'è\s+testo\b|^impossibile\s+leggere\b)/i;
 
 /**
  * Detects obvious VLM figure-caption hallucinations or greedy decoding loops
@@ -271,15 +299,18 @@ export function cleanLocalModelOutput(
   isMathModel = false,
   maxExpectedChars?: number,
 ): string {
-  // Reject raw figure-caption hallucinations and decoding loops before tag stripping
-  if (isSuspiciousOcrOutput(raw)) {
+  // Strip <think>...</think> reasoning blocks BEFORE hallucination checks so valid Qwen3.5 answers survive
+  const withoutThink = raw
+    .normalize('NFC')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '');
+
+  // Reject raw figure-caption hallucinations and decoding loops before layout tag stripping
+  if (isSuspiciousOcrOutput(withoutThink)) {
     return '';
   }
 
-  let s = raw
-    .normalize('NFC')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<think>[\s\S]*$/gi, '')
+  let s = withoutThink
     .replace(/<\|(?:im_end|im_start|endoftext|end_of_text|end|begin_of_text|vision_pad|vision_end|image_pad)\|>/gi, '')
     .replace(/<\/s>|<s>/gi, '')
     .replace(FIGURE_TAG_BLOCK_RE, '')
@@ -322,8 +353,11 @@ export function cleanLocalModelOutput(
 
   if (
     isMathModel ||
-    /\\(?:frac|sqrt|times|div|pm|leq|geq|neq|pi|alpha|beta|sum|int)\b/.test(s) ||
-    /^\$[\s\S]*\$$/.test(s)
+    /\\(?:frac|dfrac|tfrac|sqrt|times|cdot|div|pm|mp|leq|le|geq|ge|neq|ne|approx|equiv|infty|Delta|delta|theta|alpha|beta|gamma|epsilon|lambda|mu|pi|sigma|phi|omega|Omega|partial|sum|prod|int|rightarrow|leftarrow|Rightarrow|forall|exists|in|notin)\b/.test(s) ||
+    /^\$[\s\S]*\$$/.test(s) ||
+    /^\\[\(\[][\s\S]*\\[\)\]]$/.test(s) ||
+    /[a-zA-Z0-9]\^(?:\{[^{}]+\}|[0-9ni+-])/.test(s) ||
+    /[a-zA-Z]_(?:\{\d+\}|\d)/.test(s)
   ) {
     const formatted = latexToReadableMath(s);
     if (!formatted || PURE_NOISE_RE.test(formatted) || isSuspiciousOcrOutput(formatted)) {

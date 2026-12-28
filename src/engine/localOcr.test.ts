@@ -20,9 +20,18 @@ import {
   resolveFallbackNotice,
   urlMatchesModelId,
 } from './recognitionEngines';
-import { findPreviousLineContext, rdpSimplifyPoints } from './digitalInk';
+import {
+  detectMathExpression,
+  findPreviousLineContext,
+  hasErraticMixedCase,
+  rdpSimplifyPoints,
+} from './digitalInk';
 import { computeOcrCanvasLayout } from './localOcrClient';
-import type { StrokePoint } from './types';
+import { sanitizeWebHint } from './webHandwriting';
+import { decodeWordFromCandidates, isKnownLexiconWord } from './lexicon';
+import { sanitizeStrokeArray } from './librarySchema';
+import { searchNotebooks } from './search';
+import type { Notebook, StrokePoint } from './types';
 
 function pt(x: number, y: number, t_s = 0): StrokePoint {
   return { x, y, pressure: 0.5, t_s };
@@ -270,4 +279,135 @@ test('computeOcrCanvasLayout aligns to 28px patches and keeps strokes crisp with
   assert.equal(wide.outH % 28, 0);
   assert.ok(wide.outW <= 1008);
   assert.ok(wide.strokeWidth >= 2.2 && wide.strokeWidth <= 3.0);
+});
+
+test('audit fixes: LaTeX boundaries, think-block stripping, brand names, dates/units, web hint noise', () => {
+  // <think> block containing suspicious words must NOT poison the actual answer
+  assert.equal(
+    cleanLocalModelOutput('<think>no text found? wait no</think>Ciao mondo', false),
+    'Ciao mondo',
+  );
+  // \textbf must not be corrupted by \text wrapper matching
+  assert.equal(latexToReadableMath('\\textbf{x} + \\frac{1}{2}'), 'textbfx + 1/2');
+  // Unbraced \frac must not stop replacement of later braced \frac
+  assert.equal(latexToReadableMath('\\frac a b + \\frac{3}{4}'), 'frac a b + 3/4');
+  // Expanded math triggers & unary minus inside exponent
+  assert.equal(cleanLocalModelOutput('\\( \\Delta x + \\theta \\)', false), 'Δ x + θ');
+  assert.equal(latexToReadableMath('2^(-3)'), '2^(-3)');
+  // Legitimate handwritten phrase containing embedded English words survives
+  assert.equal(cleanLocalModelOutput('Appunto: the image shows notes', false), 'Appunto: the image shows notes');
+
+  // Valid brand/camel names accepted; genuinely erratic OCR garbage still rejected
+  assert.equal(hasErraticMixedCase('iPhone'), false);
+  assert.equal(hasErraticMixedCase('LaTeX'), false);
+  assert.equal(hasErraticMixedCase('JavaScript'), false);
+  assert.equal(hasErraticMixedCase('McLaren'), false);
+  assert.equal(hasErraticMixedCase('TizoTA'), true);
+  assert.equal(hasErraticMixedCase('tRotA'), true);
+  assert.equal(hasErraticMixedCase('POMee'), true);
+
+  // Dates, units, abbreviations, hyphenated words, text parens are not misclassified as math
+  assert.equal(detectMathExpression('12/05'), false);
+  assert.equal(detectMathExpression('km/h'), false);
+  assert.equal(detectMathExpression('e/o'), false);
+  assert.equal(detectMathExpression('c/o'), false);
+  assert.equal(detectMathExpression('e-mail'), false);
+  assert.equal(detectMathExpression('1-2'), false);
+  assert.equal(detectMathExpression('word(s)'), false);
+  assert.equal(detectMathExpression('note(1)'), false);
+  assert.equal(detectMathExpression('sin(x)'), true);
+
+  // sanitizeWebHint filters pure line/punctuation noise
+  assert.equal(sanitizeWebHint('---'), null);
+  assert.equal(sanitizeWebHint('...'), null);
+  assert.equal(sanitizeWebHint('Ciao'), 'Ciao');
+});
+
+test('audit fixes: personal lexicon + elisions, librarySchema shape/semanticHint, NFD search snippet offsets', () => {
+  const personal = new Set(['caligraph', 'albero']);
+  assert.equal(isKnownLexiconWord("gl'xzqwk", personal), false);
+  assert.equal(isKnownLexiconWord("gl'albero", personal), true);
+  assert.equal(isKnownLexiconWord("gl'amici"), true);
+  assert.equal(isKnownLexiconWord('caligraph', personal), true);
+
+  const decoded = decodeWordFromCandidates(
+    [
+      [{ glyph: 'c', role: 'x_height', score: 0.08 }],
+      [{ glyph: 'a', role: 'x_height', score: 0.08 }],
+      [{ glyph: 'l', role: 'ascender', score: 0.08 }],
+      [{ glyph: 'i', role: 'x_height', score: 0.08 }],
+      [
+        { glyph: 'q', role: 'descender', score: 0.09 },
+        { glyph: 'g', role: 'descender', score: 0.11 },
+      ],
+      [{ glyph: 'r', role: 'x_height', score: 0.08 }],
+      [{ glyph: 'a', role: 'x_height', score: 0.08 }],
+      [{ glyph: 'p', role: 'descender', score: 0.08 }],
+      [{ glyph: 'h', role: 'ascender', score: 0.08 }],
+    ],
+    ['c', 'a', 'l', 'i', 'q', 'r', 'a', 'p', 'h'],
+    personal,
+  );
+  assert.equal(decoded.join(''), 'caligraph');
+
+  // librarySchema preserves isShape, shapeKind, and valid semanticHint
+  const sanitized = sanitizeStrokeArray([
+    {
+      id: 1,
+      mode: 'freehand',
+      tool: 'pen',
+      color: '#ffffff',
+      baseWidth: 2,
+      rawPoints: [pt(0, 0), pt(10, 10)],
+      displayPoints: [pt(0, 0), pt(10, 10)],
+      isShape: true,
+      shapeKind: 'arrow',
+      semanticHint: { id: 1, role: 'operator', glyph: '+', targetHeightRatio: 1.0 },
+    },
+  ]);
+  assert.ok(sanitized && sanitized.length === 1);
+  assert.equal(sanitized[0].isShape, true);
+  assert.equal(sanitized[0].shapeKind, 'arrow');
+  assert.deepEqual(sanitized[0].semanticHint, {
+    id: 1,
+    role: 'operator',
+    glyph: '+',
+    targetHeightRatio: 1.0,
+  });
+
+  // NFD search snippet keeps correct UTF-16 slice even with decomposed accents & emoji prefix
+  const nb: Notebook = {
+    id: 'nb1',
+    title: 'Appunti',
+    updatedAt: 1,
+    background: 'dark',
+    mode: 'calligraphy',
+    strength: 'strong',
+    noteStyle: 'caveat',
+    showOriginalInk: false,
+    pages: [
+      {
+        id: 'p1',
+        title: 'Uno',
+        strokes: [],
+        smartNotes: [
+          {
+            id: 1,
+            clusterId: 1,
+            text: `🚀 ${'e\u0301'.repeat(18)} citta\u0300 bellissima davvero`,
+            x: 0,
+            y: 0,
+            fontSize: 24,
+            maxWidth: 300,
+            angleRad: 0,
+            color: '#fff',
+            sourceStrokeIds: [],
+          },
+        ],
+      },
+    ],
+  };
+  const hits = searchNotebooks([nb], 'città');
+  assert.equal(hits.length, 1);
+  assert.ok(hits[0].snippet.includes('citta\u0300 bellissima'));
 });

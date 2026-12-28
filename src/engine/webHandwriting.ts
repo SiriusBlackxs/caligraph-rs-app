@@ -1,4 +1,4 @@
-import { hasErraticMixedCase, sanitizePlainText } from './digitalInk';
+import { hasErraticMixedCase, rankInkCandidates, sanitizePlainText } from './digitalInk';
 import type { StrokePoint } from './types';
 
 interface NativeHandwritingPoint {
@@ -53,7 +53,7 @@ async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null
     return null;
   }
   if (!cachedRecognizerPromise) {
-    cachedRecognizerPromise = (async () => {
+    const attempt = (async () => {
       try {
         const candidates = [['it', 'en'], ['it'], ['en']];
         for (const languages of candidates) {
@@ -69,6 +69,12 @@ async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null
         return null;
       }
     })();
+    cachedRecognizerPromise = attempt.then((rec) => {
+      if (!rec && cachedRecognizerPromise) {
+        cachedRecognizerPromise = null;
+      }
+      return rec;
+    });
   }
   return cachedRecognizerPromise;
 }
@@ -77,26 +83,37 @@ async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null
  * Filters out obviously corrupted or erratic mixed-case browser handwriting
  * hints (e.g. "TizoTA", "tRotA", "POMee").
  */
+const WEB_HINT_PUNCT_ONLY_RE = /^[_\-—–/\\|.·,;:'"`~^*#<>()[\]{}]+$/;
+
 export function sanitizeWebHint(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
   const cleaned = sanitizePlainText(raw).slice(0, 120);
   if (!cleaned) return null;
+  // Reject pure divider lines / punctuation noise
+  if (WEB_HINT_PUNCT_ONLY_RE.test(cleaned)) return null;
   // Reject stray subscript/superscript digits often emitted on noisy strokes
   if (/[₀-₉⁰-⁹]/.test(cleaned)) return null;
   if (cleaned.split(' ').some(hasErraticMixedCase)) return null;
   return cleaned;
 }
 
+export interface WebHandwritingResult {
+  text: string;
+  alternatives: string[];
+  isMath: boolean;
+}
+
 /**
  * Runs the browser's built-in temporal online handwriting recognizer (Chromium
- * `navigator.createHandwritingRecognizer`) when available on the user's device.
- * Gracefully returns null on unsupported browsers with zero errors.
+ * `navigator.createHandwritingRecognizer`) when available, ranking all returned
+ * alternatives against an optional lexicon matcher.
  */
-export async function recognizeWithWebHandwriting(
+export async function recognizeWithWebHandwritingCandidates(
   strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
   inputType: 'mouse' | 'stylus' | 'touch' = 'stylus',
   timeoutMs = 400,
-): Promise<string | null> {
+  isKnownWord?: (word: string) => boolean,
+): Promise<WebHandwritingResult | null> {
   if (strokes.length === 0) return null;
   let initTimer: ReturnType<typeof setTimeout> | undefined;
   const recognizer = await Promise.race([
@@ -116,20 +133,37 @@ export async function recognizeWithWebHandwriting(
       inputType,
       alternatives: 3,
     });
-    const baseTs = strokes[0].points[0]?.t_s ?? 0;
+    let baseTs = Infinity;
+    for (const s of strokes) {
+      for (const p of s.points) {
+        if (Number.isFinite(p.t_s) && p.t_s < baseTs) {
+          baseTs = p.t_s;
+        }
+      }
+    }
+    if (!Number.isFinite(baseTs)) baseTs = 0;
+
+    let addedStrokes = 0;
     for (const s of strokes) {
       if (s.points.length < 1) continue;
       const hwStroke = new StrokeCtor();
+      let addedPoints = 0;
       for (const p of s.points) {
         if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
         hwStroke.addPoint({
           x: p.x,
           y: p.y,
-          t: Math.max(0, Math.round((p.t_s - baseTs) * 1000)),
+          t: Number.isFinite(p.t_s) ? Math.max(0, Math.round((p.t_s - baseTs) * 1000)) : 0,
         });
+        addedPoints++;
       }
-      drawing.addStroke(hwStroke);
+      if (addedPoints > 0) {
+        drawing.addStroke(hwStroke);
+        addedStrokes++;
+      }
     }
+    if (addedStrokes === 0) return null;
+
     let predTimer: ReturnType<typeof setTimeout> | undefined;
     const preds = await Promise.race([
       drawing.getPrediction(),
@@ -138,8 +172,17 @@ export async function recognizeWithWebHandwriting(
       }),
     ]);
     if (predTimer !== undefined) clearTimeout(predTimer);
-    const top = preds?.[0]?.text?.trim();
-    return sanitizeWebHint(top);
+    const rawCandidates = (preds ?? [])
+      .map((p) => sanitizeWebHint(p?.text))
+      .filter((c): c is string => Boolean(c));
+    if (rawCandidates.length === 0) return null;
+    const ranked = rankInkCandidates(rawCandidates, strokes, isKnownWord);
+    if (!ranked || ranked.isDiagram || !ranked.text) return null;
+    return {
+      text: ranked.text,
+      alternatives: ranked.alternatives,
+      isMath: ranked.isMath,
+    };
   } catch {
     return null;
   } finally {
@@ -149,4 +192,18 @@ export async function recognizeWithWebHandwriting(
       // Ignore cleanup errors from experimental browser API
     }
   }
+}
+
+/**
+ * Runs the browser's built-in temporal online handwriting recognizer (Chromium
+ * `navigator.createHandwritingRecognizer`) when available on the user's device.
+ * Gracefully returns null on unsupported browsers with zero errors.
+ */
+export async function recognizeWithWebHandwriting(
+  strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
+  inputType: 'mouse' | 'stylus' | 'touch' = 'stylus',
+  timeoutMs = 400,
+): Promise<string | null> {
+  const res = await recognizeWithWebHandwritingCandidates(strokes, inputType, timeoutMs);
+  return res?.text ?? null;
 }

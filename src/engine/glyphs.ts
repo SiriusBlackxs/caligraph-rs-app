@@ -2529,7 +2529,7 @@ export function classifyStrokeCandidates(
 
   // Run fast local neural trajectory+raster classifier
   const nn = classifyWithLocalNn(pts, xHeight, baselineY);
-  if (nn && nn.noiseProb >= 0.48) {
+  if (nn && nn.noiseProb >= 0.72) {
     return [];
   }
 

@@ -239,6 +239,8 @@ export default function App() {
   const quotaWarnedRef = useRef<boolean>(false);
   const idbReadyRef = useRef<boolean>(false);
   const userEditedBeforeIdbRef = useRef<boolean>(false);
+  const notebooksRef = useRef<Notebook[]>(notebooks);
+  notebooksRef.current = notebooks;
 
   const activeNotebook = useMemo(
     () => notebooks.find((n) => n.id === activeNotebookId) ?? notebooks[0],
@@ -348,7 +350,15 @@ export default function App() {
         return;
       }
       const restored = res.data ? parseSavedLibraryPayload(res.data) : null;
-      if (restored && !userEditedBeforeIdbRef.current) {
+      if (restored && userEditedBeforeIdbRef.current) {
+        // Never overwrite an existing IndexedDB library with an early pre-hydration edit
+        showNotice('Quaderni locali caricati in ritardo: ricarica la pagina per ripristinarli senza sovrascriverli', {
+          level: 'error',
+          persistent: true,
+        });
+        return;
+      }
+      if (restored) {
         historyRef.current.clear();
         seedSelectiveSaveCache(saveCacheRef.current, restored.notebooks);
         setNotebooks(restored.notebooks);
@@ -356,6 +366,7 @@ export default function App() {
         setActivePageId(restored.activePageId);
         setContextAiEnabled(restored.contextAiEnabled);
         setSettleDelayMs(restored.settleDelayMs);
+        setAiPayloads([]);
         setDocGeneration((g) => g + 1);
       }
       idbReadyRef.current = true;
@@ -675,6 +686,13 @@ export default function App() {
           showNotice('Nessuna pagina leggibile nel file PDF', { level: 'error', persistent: true });
           return;
         }
+        if (notebooksRef.current.length >= MAX_NOTEBOOKS) {
+          showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+            level: 'error',
+            persistent: true,
+          });
+          return;
+        }
         markUserEdited();
         historyRef.current.clear();
         const nbId = genSafeId('nb');
@@ -686,32 +704,24 @@ export default function App() {
           backgroundImage: pg.dataUrl,
         }));
         const title = sanitizeNotebookTitle(file.name.replace(/\.pdf$/i, ''), 'PDF annotato');
-        let inserted = false;
-        setNotebooks((prev) => {
-          if (prev.length >= MAX_NOTEBOOKS) return prev;
-          inserted = true;
-          return [
-            ...prev,
-            {
-              id: nbId,
-              title,
-              updatedAt: Date.now(),
-              background: 'paper',
-              mode: 'freehand',
-              strength: 'weak',
-              noteStyle: 'caveat',
-              showOriginalInk: false,
-              pages,
-            },
-          ];
-        });
-        if (!inserted) {
-          showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
-            level: 'error',
-            persistent: true,
-          });
-          return;
-        }
+        setNotebooks((prev) =>
+          prev.length >= MAX_NOTEBOOKS
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: nbId,
+                  title,
+                  updatedAt: Date.now(),
+                  background: 'paper',
+                  mode: 'freehand',
+                  strength: 'weak',
+                  noteStyle: 'caveat',
+                  showOriginalInk: false,
+                  pages,
+                },
+              ],
+        );
         setActiveNotebookId(nbId);
         setActivePageId(pages[0].id);
         setDocGeneration((g) => g + 1);
@@ -763,6 +773,13 @@ export default function App() {
           showNotice('Nessun tratto trovato nel file .xopp', { level: 'error', persistent: true });
           return;
         }
+        if (notebooksRef.current.length >= MAX_NOTEBOOKS) {
+          showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+            level: 'error',
+            persistent: true,
+          });
+          return;
+        }
         markUserEdited();
         historyRef.current.clear();
         const nbId = genSafeId('nb');
@@ -776,32 +793,24 @@ export default function App() {
           file.name.replace(/\.(xopp|xoj|xml)$/i, ''),
           'Importato',
         );
-        let inserted = false;
-        setNotebooks((prev) => {
-          if (prev.length >= MAX_NOTEBOOKS) return prev;
-          inserted = true;
-          return [
-            ...prev,
-            {
-              id: nbId,
-              title: importedTitle,
-              updatedAt: Date.now(),
-              background: doc.background,
-              mode: 'freehand',
-              strength: 'weak',
-              noteStyle: 'caveat',
-              showOriginalInk: false,
-              pages: importedPages,
-            },
-          ];
-        });
-        if (!inserted) {
-          showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
-            level: 'error',
-            persistent: true,
-          });
-          return;
-        }
+        setNotebooks((prev) =>
+          prev.length >= MAX_NOTEBOOKS
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: nbId,
+                  title: importedTitle,
+                  updatedAt: Date.now(),
+                  background: doc.background,
+                  mode: 'freehand',
+                  strength: 'weak',
+                  noteStyle: 'caveat',
+                  showOriginalInk: false,
+                  pages: importedPages,
+                },
+              ],
+        );
         setActiveNotebookId(nbId);
         setActivePageId(importedPages[0].id);
         setAiPayloads([]);

@@ -232,10 +232,11 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
         for (const s of visibleStrokes) {
           if (s.tool !== 'highlighter') continue;
           const alpha = hiddenStrokeIds.has(s.id) ? 0.22 : (s.opacity ?? 0.34);
+          const hlWidth = s.baseWidth >= 8 ? s.baseWidth : s.baseWidth * 4.5;
           drawRibbonOnCanvas(
             ctx,
             s.displayPoints,
-            s.baseWidth,
+            hlWidth,
             s.color,
             zoom,
             panX,

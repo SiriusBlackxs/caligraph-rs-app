@@ -28,9 +28,9 @@ const CLASS_BAND = new Uint8Array(OUT_DIM);
 for (let k = 0; k < OUT_DIM; k++) {
   const ch = NN_CLASSES[k];
   if (ch >= 'A' && ch <= 'Z') CLASS_BAND[k] = 1;
-  else if ('acemnorsuvwxz'.includes(ch)) CLASS_BAND[k] = 2;
-  else if (ch === 'i') CLASS_BAND[k] = 3;
-  else if (ch === 'l') CLASS_BAND[k] = 4;
+  else if ('acemnorsuvwxzàèéòù'.includes(ch)) CLASS_BAND[k] = 2;
+  else if (ch === 'i' || ch === 'ì') CLASS_BAND[k] = 3;
+  else if (ch === 'l' || ch === 'f') CLASS_BAND[k] = 4;
   else if ('gjpqy'.includes(ch)) CLASS_BAND[k] = 5;
 }
 

@@ -9,6 +9,24 @@ export interface NotebookSearchHit {
   snippet: string;
 }
 
+function normalizeWithOffsets(raw: string): { normalized: string; origIndices: number[] } {
+  let normalized = '';
+  const origIndices: number[] = [];
+  let rawIdx = 0;
+  for (const ch of raw) {
+    const stripped = ch
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    for (let i = 0; i < stripped.length; i++) {
+      normalized += stripped[i];
+      origIndices.push(rawIdx);
+    }
+    rawIdx += ch.length;
+  }
+  return { normalized, origIndices };
+}
+
 function normalizeForSearch(raw: string): string {
   return raw
     .normalize('NFD')
@@ -16,14 +34,22 @@ function normalizeForSearch(raw: string): string {
     .toLowerCase();
 }
 
-const normalizedTextCache = new WeakMap<object, { raw: string; normalized: string }>();
+const normalizedTextCache = new WeakMap<
+  object,
+  { raw: string; normalized: string; origIndices: number[] }
+>();
 
-function getNormalizedField(obj: object, raw: string): string {
+function getNormalizedEntry(
+  obj: object,
+  raw: string,
+): { normalized: string; origIndices: number[] } {
   const cached = normalizedTextCache.get(obj);
-  if (cached && cached.raw === raw) return cached.normalized;
-  const normalized = normalizeForSearch(raw);
-  normalizedTextCache.set(obj, { raw, normalized });
-  return normalized;
+  if (cached && cached.raw === raw) {
+    return { normalized: cached.normalized, origIndices: cached.origIndices };
+  }
+  const entry = normalizeWithOffsets(raw);
+  normalizedTextCache.set(obj, { raw, ...entry });
+  return entry;
 }
 
 /**
@@ -43,7 +69,7 @@ export function searchNotebooks(
   for (const nb of notebooks) {
     if (hits.length >= maxResults) break;
 
-    if (getNormalizedField(nb, nb.title).includes(q) && nb.pages.length > 0) {
+    if (getNormalizedEntry(nb, nb.title).normalized.includes(q) && nb.pages.length > 0) {
       hits.push({
         notebookId: nb.id,
         notebookTitle: nb.title,
@@ -58,7 +84,7 @@ export function searchNotebooks(
       if (hits.length >= maxResults) break;
       const pg = nb.pages[pi];
 
-      if (getNormalizedField(pg, pg.title).includes(q)) {
+      if (getNormalizedEntry(pg, pg.title).normalized.includes(q)) {
         hits.push({
           notebookId: nb.id,
           notebookTitle: nb.title,
@@ -71,11 +97,15 @@ export function searchNotebooks(
 
       for (const note of pg.smartNotes) {
         if (hits.length >= maxResults) break;
-        const normalized = getNormalizedField(note, note.text);
+        const { normalized, origIndices } = getNormalizedEntry(note, note.text);
         const idx = normalized.indexOf(q);
         if (idx === -1) continue;
-        const start = Math.max(0, idx - 22);
-        const end = Math.min(note.text.length, idx + q.length + 34);
+        const origStart = origIndices[idx] ?? 0;
+        const matchEndNorm = idx + q.length;
+        const origEnd =
+          matchEndNorm < origIndices.length ? origIndices[matchEndNorm] : note.text.length;
+        const start = Math.max(0, origStart - 22);
+        const end = Math.min(note.text.length, origEnd + 34);
         const prefix = start > 0 ? '…' : '';
         const suffix = end < note.text.length ? '…' : '';
         hits.push({

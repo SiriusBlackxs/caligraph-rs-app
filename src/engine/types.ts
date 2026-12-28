@@ -197,6 +197,7 @@ export type HistoryAction =
       }>;
       spawnedStrokes?: CanvasStroke[];
       removedSmartNote?: SmartNote;
+      prevClusterNote?: SmartNote;
     };
 
 export interface NotebookPage {

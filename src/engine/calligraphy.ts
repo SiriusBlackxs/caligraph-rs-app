@@ -1161,8 +1161,9 @@ export function beautifyClusterWithGlyphs(
   strength: BeautifyStrength = 'weak',
   semanticHints?: readonly StrokeSemanticHint[],
   referenceXHeight?: number,
+  extraWords?: ReadonlySet<string>,
 ): { updates: Array<{ id: number; points: StrokePoint[] }>; recognized: string } {
-  return beautifyClusterInternal(strokes, strength, semanticHints, referenceXHeight, true);
+  return beautifyClusterInternal(strokes, strength, semanticHints, referenceXHeight, true, extraWords);
 }
 
 function beautifyClusterInternal(
@@ -1171,6 +1172,7 @@ function beautifyClusterInternal(
   semanticHints?: readonly StrokeSemanticHint[],
   referenceXHeight?: number,
   collectRecognized = false,
+  extraWords?: ReadonlySet<string>,
 ): { updates: Array<{ id: number; points: StrokePoint[] }>; recognized: string } {
   if (strokes.length === 0) return { updates: [], recognized: '' };
 
@@ -2589,7 +2591,7 @@ function beautifyClusterInternal(
             else if (g === 'h') cands.push({ glyph: 'n', role: 'x_height', score: 0.165 });
             return cands;
           });
-          const decoded = decodeWordFromCandidates(candLists, rawBest);
+          const decoded = decodeWordFromCandidates(candLists, rawBest, extraWords);
           word.forEach((m, pos) => {
             const nextG = decoded[pos];
             if (nextG && hasGlyphTemplate(nextG)) {

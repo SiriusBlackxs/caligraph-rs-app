@@ -299,8 +299,13 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                   </div>
                 </div>
                 {activeLocalState.status === 'ready' && activeLocalState.error && (
-                  <p className="text-[10.5px] leading-snug text-amber-200/85 break-words">
+                  <p className="text-[10.5px] leading-snug text-rose-300/90 break-words">
                     {activeLocalState.error}
+                  </p>
+                )}
+                {activeLocalState.status === 'ready' && activeLocalState.warning && (
+                  <p className="text-[10.5px] leading-snug text-amber-200/85 break-words">
+                    {activeLocalState.warning}
                   </p>
                 )}
                 {activeLocalState.status === 'ready' && activeLocalState.isCached === false && (

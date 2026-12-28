@@ -122,6 +122,49 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
     if (item.autoSpawned !== undefined && typeof item.autoSpawned !== 'boolean') {
       return null;
     }
+    if (item.isShape !== undefined && typeof item.isShape !== 'boolean') {
+      return null;
+    }
+    const validShapeKinds = new Set(['line', 'arrow', 'rect', 'ellipse']);
+    if (item.shapeKind !== undefined && !validShapeKinds.has(item.shapeKind)) {
+      return null;
+    }
+    const validGlyphRoles = new Set([
+      'x_height',
+      'ascender',
+      'descender',
+      'cap',
+      'operator',
+      'accent_dot',
+      'diagram',
+    ]);
+    let cleanHint: CanvasStroke['semanticHint'];
+    if (item.semanticHint !== undefined) {
+      const h = item.semanticHint;
+      if (
+        h &&
+        typeof h === 'object' &&
+        typeof h.id === 'number' &&
+        Number.isFinite(h.id) &&
+        typeof h.role === 'string' &&
+        validGlyphRoles.has(h.role)
+      ) {
+        cleanHint = {
+          id: h.id,
+          role: h.role as NonNullable<CanvasStroke['semanticHint']>['role'],
+          ...(typeof h.glyph === 'string' ? { glyph: h.glyph.slice(0, 16) } : {}),
+          ...(typeof h.oversizedOrMisplaced === 'boolean'
+            ? { oversizedOrMisplaced: h.oversizedOrMisplaced }
+            : {}),
+          ...(typeof h.targetHeightRatio === 'number' &&
+          Number.isFinite(h.targetHeightRatio) &&
+          h.targetHeightRatio > 0 &&
+          h.targetHeightRatio <= 10
+            ? { targetHeightRatio: h.targetHeightRatio }
+            : {}),
+        };
+      }
+    }
     if (
       item.clusterId !== undefined &&
       (typeof item.clusterId !== 'number' || !Number.isFinite(item.clusterId))
@@ -145,8 +188,13 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
       usedSyntheticPressure: Boolean(item.usedSyntheticPressure),
       ...(item.opacity !== undefined ? { opacity: item.opacity } : {}),
       ...(item.lineStyle !== undefined ? { lineStyle: item.lineStyle as StrokeLineStyle } : {}),
+      ...(item.isShape !== undefined ? { isShape: item.isShape } : {}),
+      ...(item.shapeKind !== undefined
+        ? { shapeKind: item.shapeKind as NonNullable<CanvasStroke['shapeKind']> }
+        : {}),
       ...(item.clusterId !== undefined ? { clusterId: item.clusterId } : {}),
       ...(item.autoSpawned !== undefined ? { autoSpawned: item.autoSpawned } : {}),
+      ...(cleanHint ? { semanticHint: cleanHint } : {}),
     };
     out.push(cleanStroke);
   }

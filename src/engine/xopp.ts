@@ -115,10 +115,18 @@ function buildXoppPageXml(
   strokes: readonly CanvasStroke[],
   bg: CanvasBackground,
   smartNotes?: readonly SmartNote[],
+  backgroundImage?: string,
 ): string {
-  const active = strokes.filter((s) => !s.deleted && s.displayPoints.length > 0);
-  const standaloneNotes = (smartNotes ?? []).filter(
-    (n) => n.sourceStrokeIds.length === 0 && n.text.trim().length > 0,
+  const exportedNotes = (smartNotes ?? []).filter((n) => n.text.trim().length > 0);
+  const replacedStrokeIds = new Set<number>();
+  for (const n of exportedNotes) {
+    for (const sid of n.sourceStrokeIds) {
+      replacedStrokeIds.add(sid);
+    }
+  }
+  // Export active strokes, skipping raw source strokes already represented by a SmartNote
+  const active = strokes.filter(
+    (s) => !s.deleted && s.displayPoints.length > 0 && !replacedStrokeIds.has(s.id),
   );
 
   let minX = 0;
@@ -135,7 +143,7 @@ function buildXoppPageXml(
       if (p.y + 32 > maxY) maxY = p.y + 32;
     }
   }
-  for (const n of standaloneNotes) {
+  for (const n of exportedNotes) {
     if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
     if (n.x - 32 < minX) minX = n.x - 32;
     if (n.y - n.fontSize - 16 < minY) minY = n.y - n.fontSize - 16;
@@ -152,6 +160,16 @@ function buildXoppPageXml(
     `<background type="solid" color="${bgColor}" style="${bgStyle}"/>`,
     '<layer>',
   ];
+
+  if (backgroundImage) {
+    const m = /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(backgroundImage);
+    if (m) {
+      const b64 = m[1].replace(/\s+/g, '');
+      lines.push(
+        `<image left="0" top="0" right="${pageW.toFixed(2)}" bottom="${pageH.toFixed(2)}">${b64}</image>`,
+      );
+    }
+  }
 
   for (const s of active) {
     const validPts = s.displayPoints.filter(
@@ -185,7 +203,7 @@ function buildXoppPageXml(
     );
   }
 
-  for (const n of standaloneNotes) {
+  for (const n of exportedNotes) {
     if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
     const rgba = normalizeHexRgba(n.color, 'ff');
     const size = Math.max(10, Math.min(1024, n.fontSize * 0.65));
@@ -204,18 +222,19 @@ export function buildXoppXml(
   strokes: readonly CanvasStroke[],
   bg: CanvasBackground,
   smartNotes?: readonly SmartNote[],
+  backgroundImage?: string,
 ): string {
   return [
     '<?xml version="1.0" standalone="no"?>',
     '<xournal creator="caligraph-rs 0.1.0" fileversion="4">',
     '<title>caligraph-rs note</title>',
-    buildXoppPageXml(strokes, bg, smartNotes),
+    buildXoppPageXml(strokes, bg, smartNotes, backgroundImage),
     '</xournal>',
   ].join('\n') + '\n';
 }
 
 export function buildNotebookXoppXml(
-  pages: ReadonlyArray<Pick<NotebookPage, 'strokes' | 'smartNotes'>>,
+  pages: ReadonlyArray<Pick<NotebookPage, 'strokes' | 'smartNotes' | 'backgroundImage'>>,
   bg: CanvasBackground,
   title = 'caligraph-rs note',
 ): string {
@@ -224,7 +243,7 @@ export function buildNotebookXoppXml(
     '<?xml version="1.0" standalone="no"?>',
     '<xournal creator="caligraph-rs 0.1.0" fileversion="4">',
     `<title>${escapeXml(title || 'caligraph-rs note')}</title>`,
-    ...safePages.map((pg) => buildXoppPageXml(pg.strokes, bg, pg.smartNotes)),
+    ...safePages.map((pg) => buildXoppPageXml(pg.strokes, bg, pg.smartNotes, pg.backgroundImage)),
     '</xournal>',
   ].join('\n') + '\n';
 }
@@ -233,13 +252,14 @@ export function encodeXoppGzip(
   strokes: readonly CanvasStroke[],
   bg: CanvasBackground,
   smartNotes?: readonly SmartNote[],
+  backgroundImage?: string,
 ): Uint8Array {
-  const xml = buildXoppXml(strokes, bg, smartNotes);
+  const xml = buildXoppXml(strokes, bg, smartNotes, backgroundImage);
   return gzipSync(strToU8(xml));
 }
 
 export function encodeNotebookXoppGzip(
-  pages: ReadonlyArray<Pick<NotebookPage, 'strokes' | 'smartNotes'>>,
+  pages: ReadonlyArray<Pick<NotebookPage, 'strokes' | 'smartNotes' | 'backgroundImage'>>,
   bg: CanvasBackground,
   title = 'caligraph-rs note',
 ): Uint8Array {

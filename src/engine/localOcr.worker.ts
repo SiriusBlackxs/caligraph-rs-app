@@ -520,12 +520,14 @@ async function ensureLoaded(
 
   const loadWithDevice = async (device: 'webgpu' | 'wasm'): Promise<LoadedVlmEntry> => {
     const tracker = makeProgressAggregator(engineId, requestId, meta.expectedWeightFiles ?? 6);
+    let timedOut = false;
     const runWithStallGuard = async <T>(work: Promise<T>): Promise<T> => {
       let rejectStall: ((err: Error) => void) | null = null;
       const stallPromise = new Promise<never>((_, reject) => {
         rejectStall = reject;
       });
       tracker.onInitStall(() => {
+        timedOut = true;
         rejectStall?.(
           new Error(
             `L'avvio di ${meta.label} si è bloccato dopo il download (memoria o browser non sufficiente). Prova a ricaricare o usa Browser locale.`,
@@ -554,11 +556,22 @@ async function ensureLoaded(
           : engineId === 'lighton'
             ? await LightOnOcrForConditionalGeneration.from_pretrained(modelId, loaderOpts)
             : await GlmOcrForConditionalGeneration.from_pretrained(modelId, loaderOpts);
+      if (timedOut) {
+        try {
+          if (typeof (model as { dispose?: () => Promise<unknown> }).dispose === 'function') {
+            await (model as { dispose: () => Promise<unknown> }).dispose();
+          }
+        } catch {
+          // Best-effort cleanup of late-resolving model after timeout
+        }
+      }
       return {
         processor,
         model: model as unknown as LoadedVlmEntry['model'],
       };
     })();
+    // Prevent unhandled rejection if loadVlm fails after stall timeout already won Promise.race
+    loadVlm.catch(() => {});
 
     const { processor, model } = await runWithStallGuard(loadVlm);
     return {
@@ -571,11 +584,47 @@ async function ensureLoaded(
     };
   };
 
+  const isWebGpuLoadError = (err: unknown): boolean => {
+    if (isWebGpuDeviceLostError(err)) return true;
+    const lower = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+    // Never mask network, HTTP, CSP, storage quota, or stall timeout errors as GPU fallback
+    if (
+      lower.includes('404') ||
+      lower.includes('403') ||
+      lower.includes('401') ||
+      lower.includes('429') ||
+      lower.includes('failed to fetch') ||
+      lower.includes('network') ||
+      lower.includes('content security policy') ||
+      lower.includes('csp') ||
+      lower.includes('quota') ||
+      lower.includes('storage') ||
+      lower.includes('si è bloccato')
+    ) {
+      return false;
+    }
+    return (
+      lower.includes('webgpu') ||
+      lower.includes('wgpu') ||
+      lower.includes('gpu') ||
+      lower.includes('shader') ||
+      lower.includes('adapter') ||
+      lower.includes('dawn') ||
+      lower.includes('d3d12') ||
+      lower.includes('vulkan') ||
+      lower.includes('fp16') ||
+      lower.includes('f16') ||
+      lower.includes('ortrun') ||
+      lower.includes('onnxruntime') ||
+      lower.includes('could not find an implementation')
+    );
+  };
+
   let entry: LoadedVlmEntry;
   try {
     entry = await loadWithDevice(targetDevice);
   } catch (err) {
-    if (canUseCpuFallback && targetDevice === 'webgpu') {
+    if (canUseCpuFallback && targetDevice === 'webgpu' && isWebGpuLoadError(err)) {
       // Cannot swap asyncify.wasm -> ort-wasm-simd-threaded.wasm in the same worker; signal clean restart
       throw new Error('RESTART_FOR_CPU');
     }

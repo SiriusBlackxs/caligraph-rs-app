@@ -71,6 +71,7 @@ import {
   resolveFallbackNotice,
   type RecognitionEngineId,
 } from '../engine/recognitionEngines';
+import { isKnownLexiconWord } from '../engine/lexicon';
 import {
   deactivateLocalEngine,
   getLocalEngineStates,
@@ -84,7 +85,7 @@ import {
   type LocalEngineStates,
 } from '../engine/localOcrClient';
 import { describeEmptyOcrResult } from '../engine/latexFormat';
-import { recognizeWithWebHandwriting } from '../engine/webHandwriting';
+import { recognizeWithWebHandwritingCandidates } from '../engine/webHandwriting';
 import {
   alignNoteToSameLineNeighbor,
   appendNoteEraseMarks,
@@ -243,7 +244,7 @@ const PEN_WIDTH_OPTIONS = [
 
 const STRENGTH_OPTIONS: Array<{ id: BeautifyStrength; label: string; title: string }> = [
   { id: 'weak', label: 'Debole', title: 'Tuo tratto naturale: leggero riordino e curva fluida' },
-  { id: 'strong', label: 'Forte', title: 'Appunti ordinati: riconoscimento Google Digital Ink in bella scrittura leggibile' },
+  { id: 'strong', label: 'Forte', title: 'Appunti ordinati: riconoscimento locale offline in bella scrittura leggibile' },
 ];
 
 const TOOL_LABELS: Record<CanvasTool, string> = {
@@ -1306,8 +1307,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       );
       const controller = new AbortController();
       clusterAbortControllersRef.current.set(clusterId, controller);
-      const timeoutMs = willUseLocalAtStart ? 90000 : 16000;
-      const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+      const timeoutMs = 16000;
+      const timeoutId = willUseLocalAtStart
+        ? null
+        : window.setTimeout(() => controller.abort(), timeoutMs);
 
       const isStaleRequest = () =>
         !isMountedRef.current ||
@@ -1325,6 +1328,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         );
         if (hasAutoSpawned) {
           setStrokes((prev) => prev.filter((s) => !(s.autoSpawned && s.clusterId === clusterId)));
+          historyRef.current.updateBeautifyClusterPoints(clusterId, new Map(), []);
           markDirty();
         }
 
@@ -1386,6 +1390,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
       const runPipeline = async () => {
         const selectedEngine = recognitionEngineRef.current;
+        const inputKind = activeUsedSyntheticRef.current ? 'mouse' : 'stylus';
         let localFallbackError: string | null = null;
 
         // 0) Selected local offline engine (LightOn 3 / GLM-OCR / Qwen3.5 4B) when ready
@@ -1435,7 +1440,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 );
                 return;
               }
-              localFallbackError = `${metaLabel}: ${describeEmptyOcrResult(localRes.rawText)}`;
+              localFallbackError = localRes.truncatedByLength
+                ? `${metaLabel}: output troppo lungo per il tratto (scartato)`
+                : `${metaLabel}: ${describeEmptyOcrResult(localRes.rawText)}`;
             } catch (localErr) {
               if (isStaleRequest()) return;
               localFallbackError =
@@ -1444,7 +1451,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   : `${metaLabel}: errore lettura`;
             }
             if (localFallbackError && !isStaleRequest()) {
-              setContextStatus(`${localFallbackError} · provo Browser locale…`);
+              setContextStatus(`${localFallbackError} · provo fallback locale…`);
             }
           } else {
             const hint = resolveFallbackNotice(
@@ -1458,20 +1465,28 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }
 
         // 1) Local browser Web Handwriting API when supported (100% offline, zero API calls)
-        const inputKind = activeUsedSyntheticRef.current ? 'mouse' : 'stylus';
-        const webHint = await recognizeWithWebHandwriting(input, inputKind);
+        const webRes = await recognizeWithWebHandwritingCandidates(
+          input,
+          inputKind,
+          400,
+          (w) => isKnownLexiconWord(w, personalLexiconRef.current),
+        );
         if (isStaleRequest()) return;
-        if (webHint) {
-          clusterAlternativesRef.current.delete(clusterId);
+        if (webRes) {
+          if (webRes.alternatives.length > 0) {
+            clusterAlternativesRef.current.set(clusterId, webRes.alternatives);
+          } else {
+            clusterAlternativesRef.current.delete(clusterId);
+          }
           applyResolvedAiResult(
             {
               cluster_id: clusterId,
-              recognized_text: webHint,
-              context_type: detectMathExpression(webHint) ? 'math' : 'word',
+              recognized_text: webRes.text,
+              context_type: webRes.isMath ? 'math' : 'word',
               notes: 'Riconoscimento locale del browser',
               words: [
                 {
-                  text: webHint,
+                  text: webRes.text,
                   stroke_ids: input.map((s) => s.id),
                   is_diagram: false,
                 },
@@ -1479,6 +1494,38 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               stroke_corrections: [],
             },
             'Browser locale',
+          );
+          return;
+        }
+
+        // 2) Built-in offline Int8 MLP + DTW + lexicon recognizer fallback (works on all browsers)
+        const offlineRes = beautifyClusterWithGlyphs(
+          input,
+          strengthRef.current,
+          undefined,
+          refXHeight,
+          personalLexiconRef.current,
+        );
+        if (isStaleRequest()) return;
+        if (offlineRes.recognized.trim()) {
+          const text = offlineRes.recognized.trim();
+          clusterAlternativesRef.current.delete(clusterId);
+          applyResolvedAiResult(
+            {
+              cluster_id: clusterId,
+              recognized_text: text,
+              context_type: detectMathExpression(text) ? 'math' : 'word',
+              notes: 'Riconoscimento offline integrato (MLP+DTW)',
+              words: [
+                {
+                  text,
+                  stroke_ids: input.map((s) => s.id),
+                  is_diagram: false,
+                },
+              ],
+              stroke_corrections: [],
+            },
+            'Offline MLP',
           );
           return;
         }
@@ -1510,7 +1557,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           }
         })
         .finally(() => {
-          window.clearTimeout(timeoutId);
+          if (timeoutId !== null) window.clearTimeout(timeoutId);
           if (clusterAbortControllersRef.current.get(clusterId) === controller) {
             clusterAbortControllersRef.current.delete(clusterId);
           }
@@ -1930,7 +1977,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const clusterNote = smartNotesRef.current.find(
         (n) => n.clusterId === action.clusterId && n.sourceStrokeIds.length > 0,
       );
-      if (clusterNote) {
+      if (action.prevClusterNote) {
+        const prevNote = action.prevClusterNote;
+        if (clusterNote) action.removedSmartNote = clusterNote;
+        setSmartNotes((prev) => {
+          const withoutCurrent = clusterNote ? prev.filter((n) => n.id !== clusterNote.id) : prev;
+          return withoutCurrent.some((n) => n.id === prevNote.id)
+            ? withoutCurrent
+            : [...withoutCurrent, prevNote];
+        });
+      } else if (clusterNote) {
         action.removedSmartNote = clusterNote;
         setSmartNotes((prev) => prev.filter((n) => n.id !== clusterNote.id));
         setSelectedNoteId((cur) => (cur === clusterNote.id ? null : cur));
@@ -2113,9 +2169,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       if (action.removedSmartNote) {
         const restored = action.removedSmartNote;
         action.removedSmartNote = undefined;
-        setSmartNotes((prev) =>
-          prev.some((n) => n.id === restored.id) ? prev : [...prev, restored],
-        );
+        setSmartNotes((prev) => {
+          const filtered = action.prevClusterNote
+            ? prev.filter((n) => n.id !== action.prevClusterNote!.id)
+            : prev;
+          return filtered.some((n) => n.id === restored.id) ? filtered : [...filtered, restored];
+        });
       }
       markDirty();
     }
@@ -2824,12 +2883,25 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
         // Phase 1: When Context AI is active, apply gentle non-destructive geometric smoothing
         // first so whole-word AI recognition replaces raw ink cleanly without wrong DTW flashes.
+        const prevClusterNote =
+          mergeTargetId !== null
+            ? smartNotesRef.current.find(
+                (n) => n.clusterId === mergeTargetId && n.sourceStrokeIds.length > 0,
+              )
+            : undefined;
+        const newStrokeIds = new Set(group.map((g) => g.id));
         let initialRecognized = '';
         let initialBeautified: Array<{ id: number; points: StrokePoint[] }>;
         if (useContextAi) {
           initialBeautified = smoothClusterWithoutReplacement(input, refXHeight);
         } else {
-          const localRes = beautifyClusterWithGlyphs(input, activeStrength, undefined, refXHeight);
+          const localRes = beautifyClusterWithGlyphs(
+            input,
+            activeStrength,
+            undefined,
+            refXHeight,
+            personalLexiconRef.current,
+          );
           initialBeautified = localRes.updates;
           initialRecognized = localRes.recognized;
         }
@@ -2876,15 +2948,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         for (const s of strokesRef.current) {
           const nextPts = beautifiedMap.get(s.id);
           if (!nextPts || s.deleted || s.mode !== 'calligraphy' || s.tool === 'highlighter') continue;
-          changes.push({
-            id: s.id,
-            rawPoints: s.rawPoints,
-            beautifiedPoints: nextPts,
-          });
+          // On merged clusters, only record newly added strokes in undo history so prior strokes stay intact
+          if (mergeTargetId === null || newStrokeIds.has(s.id)) {
+            changes.push({
+              id: s.id,
+              rawPoints: s.rawPoints,
+              beautifiedPoints: nextPts,
+            });
+          }
           updatesById.set(s.id, nextPts);
         }
 
-        if (changes.length > 0) {
+        if (updatesById.size > 0) {
           setStrokes((prev) =>
             prev.map((s) => {
               const nextPts = updatesById.get(s.id);
@@ -2899,12 +2974,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               };
             }),
           );
-          historyRef.current.push({
-            type: 'beautify_cluster',
-            clusterId,
-            changes,
-          });
-          setHistoryTick((t) => t + 1);
+          if (changes.length > 0) {
+            historyRef.current.push({
+              type: 'beautify_cluster',
+              clusterId,
+              changes,
+              ...(prevClusterNote ? { prevClusterNote } : {}),
+            });
+            setHistoryTick((t) => t + 1);
+          }
         }
         markDirty();
 
@@ -5941,7 +6019,22 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                           savePersonalLexicon(updatedLex);
                         }
                         if (strengthRef.current === 'strong') {
+                          const prevNote = smartNotesRef.current.find(
+                            (n) => n.clusterId === cid && n.sourceStrokeIds.length > 0,
+                          );
                           upsertSmartNote(cid, nextText, rawGroup, refXHeight, isMath);
+                          if (prevNote && (prevNote.text !== nextText || prevNote.isMath !== isMath)) {
+                            historyRef.current.push({
+                              type: 'edit_smart_note',
+                              id: prevNote.id,
+                              prevText: prevNote.text,
+                              nextText,
+                              prevIsMath: prevNote.isMath,
+                              nextIsMath: isMath,
+                              ...(prevNote.eraseMarks ? { prevEraseMarks: prevNote.eraseMarks } : {}),
+                            });
+                            setHistoryTick((t) => t + 1);
+                          }
                         }
                         markDirty();
                       };
@@ -5976,8 +6069,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                             <button
                               key={alt}
                               type="button"
-                              onMouseDown={(ev) => {
+                              onPointerDown={(ev) => {
                                 ev.preventDefault();
+                              }}
+                              onClick={() => {
                                 applyManualClusterWord(alt);
                               }}
                               title={`Usa "${alt}"`}

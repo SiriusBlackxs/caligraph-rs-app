@@ -114,8 +114,18 @@ let workerRuntimeMode: 'webgpu' | 'wasm' | null = null;
 let requestCounter = 1;
 const pending = new Map<number, PendingRequest>();
 const pendingRecognizePayloads = new Map<number, { imageDataUrl: string; language: 'it' | 'en' }>();
+const inFlightLoads = new Map<LocalEngineId, Promise<void>>();
 const listeners = new Set<StateListener>();
 let states: LocalEngineStates = createInitialStates();
+
+function rejectPendingRequests(reason: string, excludeRequestId?: number) {
+  for (const [id, req] of pending.entries()) {
+    if (excludeRequestId !== undefined && id === excludeRequestId) continue;
+    pending.delete(id);
+    pendingRecognizePayloads.delete(id);
+    req.reject(new Error(reason));
+  }
+}
 
 function terminateWorkerInstance() {
   const dead = worker;
@@ -152,6 +162,19 @@ function ensureWorker(mode?: 'webgpu' | 'wasm'): Worker {
   if (worker) {
     if (mode && workerRuntimeMode && workerRuntimeMode !== mode) {
       terminateWorkerInstance();
+      rejectPendingRequests('Riavvio del worker locale per cambio modalità runtime.');
+      for (const id of LOCAL_ENGINE_IDS) {
+        const st = states[id].status;
+        if (st === 'ready' || st === 'running' || st === 'loading') {
+          updateEngineState(id, {
+            status: 'cached',
+            progress: 0,
+            device: undefined,
+            statusText: 'Disattivato · RAM libera',
+            error: undefined,
+          });
+        }
+      }
     } else {
       return worker;
     }
@@ -192,6 +215,7 @@ function ensureWorker(mode?: 'webgpu' | 'wasm'): Worker {
         device,
         isCached,
         error: undefined,
+        warning: undefined,
       });
       if (p) {
         pending.delete(reqId);
@@ -261,7 +285,8 @@ function ensureWorker(mode?: 'webgpu' | 'wasm'): Worker {
               progress: 100,
               device: 'wasm',
               statusText: 'Lettura locale (CPU)…',
-              error: note,
+              error: undefined,
+              warning: note,
             });
             freshWorker.postMessage({
               type: 'recognize',
@@ -277,7 +302,8 @@ function ensureWorker(mode?: 'webgpu' | 'wasm'): Worker {
               progress: 100,
               device: 'wasm',
               statusText: formatReadyStatusText('wasm'),
-              error: note,
+              error: undefined,
+              warning: note,
             });
             origPending.resolve({ device: 'wasm' });
           }
@@ -291,35 +317,6 @@ function ensureWorker(mode?: 'webgpu' | 'wasm'): Worker {
         },
       });
       freshWorker.postMessage({ type: 'load', requestId: loadReqId, engineId: 'lighton', preferCpu: true });
-      return;
-    }
-
-    if (data.type === 'device_switched' && engineId) {
-      const device = data.device === 'webgpu' ? 'webgpu' : 'wasm';
-      const isCached = typeof data.isCached === 'boolean' ? data.isCached : undefined;
-      const reason = typeof data.reason === 'string' ? data.reason : '';
-      if (engineId === 'lighton' && device === 'wasm') {
-        writeLightOnPreferCpu(true);
-      }
-      const stillRunning = countPendingRecognize(engineId) > 0;
-      const note =
-        reason === 'gpu_nan'
-          ? 'La GPU del portatile ha dato valori errati (NaN): passaggio automatico a CPU stabile.'
-          : reason === 'device_lost'
-            ? 'La GPU del browser si è interrotta: passaggio automatico a CPU stabile.'
-            : undefined;
-      updateEngineState(engineId, {
-        status: stillRunning ? 'running' : 'ready',
-        progress: 100,
-        device,
-        isCached,
-        statusText: stillRunning
-          ? RECOGNITION_ENGINE_MAP[engineId].isMathOnly
-            ? 'Lettura formula…'
-            : 'Lettura locale…'
-          : formatReadyStatusText(device),
-        error: note,
-      });
       return;
     }
 
@@ -583,12 +580,12 @@ export async function loadLocalEngine(
   if (engineId === 'lighton' && options?.preferCpu !== undefined) {
     writeLightOnPreferCpu(options.preferCpu);
   }
-  if (
-    states[engineId].status === 'ready' ||
-    states[engineId].status === 'running' ||
-    states[engineId].status === 'loading'
-  ) {
+  if (states[engineId].status === 'ready' || states[engineId].status === 'running') {
     return;
+  }
+  const existingLoad = inFlightLoads.get(engineId);
+  if (existingLoad) {
+    return existingLoad;
   }
   const desiredMode: 'webgpu' | 'wasm' =
     engineId === 'lighton' && preferCpu ? 'wasm' : 'webgpu';
@@ -599,8 +596,9 @@ export async function loadLocalEngine(
     progress: 0,
     statusText: desiredMode === 'wasm' ? 'Avvio CPU stabile…' : 'Avvio download…',
     error: undefined,
+    warning: undefined,
   });
-  await new Promise<void>((resolve, reject) => {
+  const loadPromise = new Promise<void>((resolve, reject) => {
     pending.set(requestId, {
       engineId,
       kind: 'load',
@@ -608,7 +606,13 @@ export async function loadLocalEngine(
       reject,
     });
     w.postMessage({ type: 'load', requestId, engineId, preferCpu });
+  }).finally(() => {
+    if (inFlightLoads.get(engineId) === loadPromise) {
+      inFlightLoads.delete(engineId);
+    }
   });
+  inFlightLoads.set(engineId, loadPromise);
+  return loadPromise;
 }
 
 export async function switchLightOnDevice(device: 'webgpu' | 'wasm'): Promise<void> {
@@ -862,7 +866,7 @@ export function renderStrokesForOcr(
   const rawSpanX = Math.max(maxX - minX, 1);
   const rawSpanY = Math.max(maxY - minY, 1);
   // Skip lone tiny dots/specks that trigger figure captioning hallucinations in VLMs
-  if (usable.length === 1 && totalPoints < 5 && rawSpanX < 18 && rawSpanY < 18) {
+  if (usable.length === 1 && totalPoints < 3 && rawSpanX < 10 && rawSpanY < 10) {
     return null;
   }
 
@@ -918,13 +922,21 @@ export function renderStrokesForOcr(
   return dataUrl;
 }
 
+export const LOCAL_RECOGNITION_TIMEOUT_MS = 90_000;
+
 export async function recognizeWithLocalEngine(
   engineId: LocalEngineId,
   imageDataUrl: string,
   language: 'it' | 'en',
   signal?: AbortSignal,
   maxExpectedChars?: number,
-): Promise<{ text: string; rawText: string; elapsedMs: number; isMathModel: boolean }> {
+): Promise<{
+  text: string;
+  rawText: string;
+  elapsedMs: number;
+  isMathModel: boolean;
+  truncatedByLength?: boolean;
+}> {
   if (!isLocalEngineReady(engineId)) {
     throw new Error(`${RECOGNITION_ENGINE_MAP[engineId].label} non è ancora pronto.`);
   }
@@ -972,7 +984,7 @@ export async function recognizeWithLocalEngine(
     };
     const timeoutId = globalThis.setTimeout(() => {
       cancelRequest(new Error(`Timeout riconoscimento locale (${RECOGNITION_ENGINE_MAP[engineId].label}).`));
-    }, 90_000);
+    }, LOCAL_RECOGNITION_TIMEOUT_MS);
     const cleanup = () => {
       globalThis.clearTimeout(timeoutId);
       pendingRecognizePayloads.delete(requestId);
@@ -1004,10 +1016,17 @@ export async function recognizeWithLocalEngine(
   const isMathModel = Boolean(RECOGNITION_ENGINE_MAP[engineId].isMathOnly);
   const rawText = res.text ?? '';
   const cleaned = cleanLocalModelOutput(rawText, isMathModel, maxExpectedChars);
+  const truncatedByLength =
+    !cleaned &&
+    !isMathModel &&
+    typeof maxExpectedChars === 'number' &&
+    maxExpectedChars > 0 &&
+    cleanLocalModelOutput(rawText, isMathModel).length > maxExpectedChars;
   return {
     text: cleaned,
     rawText,
     elapsedMs: res.elapsedMs ?? 0,
     isMathModel,
+    ...(truncatedByLength ? { truncatedByLength: true } : {}),
   };
 }

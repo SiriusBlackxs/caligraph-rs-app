@@ -341,14 +341,30 @@ export function isLikelyNonTextStroke(
  * Detects simple algebraic expressions and equations so Smart Notes render
  * them in crisp italic serif math typography.
  */
+const DATE_SLASH_RE = /^\d{1,4}\/\d{1,2}(?:\/\d{1,4})?$/;
+const UNIT_OR_ABBR_SLASH_RE =
+  /^(?:(?:e|c|n|s|a|p|w)\/(?:o|a|n|r|c)|(?:k?m|cm|mm|kg|g|mg|l|ml|bit|b|kb|mb|gb|km)\/(?:s|h|min|d|l|dl|m2|m²))$/i;
+const NUMERIC_RANGE_RE = /^\d{1,4}\s*-\s*\d{1,4}$/;
+const MATH_FUNC_PAREN_RE =
+  /^(?:(?:sin|cos|tan|cot|sec|csc|log|ln|exp|sqrt|abs|lim|max|min)\([^()]+\)|[a-zA-Z]\([a-zA-Z0-9,\s+-]+\))$/;
+
 export function detectMathExpression(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
   if (/[=∫∑√π≈≠≤≥±]/.test(t)) return true;
-  if (/[a-zA-Z0-9]\s*[+*/^×÷]\s*[a-zA-Z0-9]/.test(t)) return true;
-  if (/(?:\d|\b[a-zA-Z]\b)\s*-\s*(?:\d|\b[a-zA-Z]\b)/.test(t)) return true;
+  if (DATE_SLASH_RE.test(t) || UNIT_OR_ABBR_SLASH_RE.test(t) || NUMERIC_RANGE_RE.test(t)) {
+    return false;
+  }
+  if (/[a-zA-Z0-9]\s*[+*^×÷]\s*[a-zA-Z0-9]/.test(t)) return true;
+  if (/(?:\d|[a-zA-Z])\s*\/\s*(?:\d|[a-zA-Z])/.test(t)) {
+    if (!/\b(?:e\/o|c\/o|n\/a|s\/n|km\/h|m\/s|mg\/dl|gb\/s|mb\/s)\b/i.test(t) && !/\b\d{1,4}\/\d{1,2}(?:\/\d{1,4})?\b/.test(t)) {
+      return true;
+    }
+  }
+  if (/(?:\d|\b[a-zA-Z]\b)\s+-\s+(?:\d|\b[a-zA-Z]\b)/.test(t)) return true;
+  if (/(?:[a-zA-Z]-\d|\d-[a-zA-Z])/.test(t)) return true;
   if (/^[+-]?\d+[a-zA-Z](?:\^\d+)?$/.test(t)) return true;
-  if (/[a-zA-Z]\([a-zA-Z0-9]+\)/.test(t)) return true;
+  if (MATH_FUNC_PAREN_RE.test(t)) return true;
   return false;
 }
 
@@ -374,9 +390,18 @@ export function sanitizePlainText(raw: string): string {
     .trim();
 }
 
+const KNOWN_MIXED_CASE_RE = /^(?:LaTeX|TeX|iOS|macOS|iPadOS|tvOS|watchOS|eBPF|YouTube|LinkedIn|GitHub|WordPress|OpenAI|PostgreSQL|MySQL|GraphQL|JavaScript|TypeScript|FastAPI|PyTorch|TensorFlow)$/;
+const LEADING_SINGLE_PREFIX_CAMEL_RE = /^(?:i|e)[A-Z][a-zA-Z]{2,}$/;
+const MC_MAC_NAME_RE = /^(?:Mc|Mac)[A-Z][a-z]{2,}$/;
+const CLEAN_CAMEL_CASE_RE = /^[A-Z][a-zà-ü]+[A-Z][a-zà-ü]+$/;
+
 export function hasErraticMixedCase(token: string): boolean {
   const letters = token.replace(/[^A-Za-zÀ-Üà-ü]/g, '');
   if (letters.length < 3) return false;
+  if (KNOWN_MIXED_CASE_RE.test(letters)) return false;
+  if (LEADING_SINGLE_PREFIX_CAMEL_RE.test(letters)) return false;
+  if (MC_MAC_NAME_RE.test(letters)) return false;
+  if (CLEAN_CAMEL_CASE_RE.test(letters)) return false;
   if (/[a-zà-ü][A-ZÀ-Ü]/.test(letters)) return true;
   if (/^[A-ZÀ-Ü].*[a-zà-ü].*[A-ZÀ-Ü]/.test(letters)) return true;
   if (/^[A-ZÀ-Ü]{2,}[a-zà-ü]/.test(letters)) return true;
@@ -384,7 +409,7 @@ export function hasErraticMixedCase(token: string): boolean {
 }
 
 const LINE_ARTIFACT_RE = /^[_\-—–/\\|.·,]+$/;
-const NON_ITALIAN_DIACRITIC_RE = /[âêîôûãõäëïöüÿčšžřěůłňťďáíóú]/i;
+const NON_ITALIAN_DIACRITIC_RE = /[âêîôûãõöÿčšžřěůłňťď]/i;
 const SUB_SUP_GLITCH_RE = /[₀-₉⁰-⁹]/;
 const OCR_NOISE_IN_WORD_RE = /[A-Za-zÀ-Üà-ü][|01][A-Za-zÀ-Üà-ü]/;
 

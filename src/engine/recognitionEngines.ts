@@ -33,6 +33,7 @@ export interface LocalEngineState {
   statusText: string;
   device?: 'webgpu' | 'wasm';
   isCached?: boolean;
+  warning?: string;
   error?: string;
 }
 
