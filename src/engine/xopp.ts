@@ -1,5 +1,6 @@
 import { Gunzip, gzipSync, strFromU8, strToU8 } from 'fflate';
 import type {
+  BeautifyStrength,
   CanvasBackground,
   CanvasStroke,
   NotebookPage,
@@ -7,6 +8,11 @@ import type {
   StrokeLineStyle,
   StrokePoint,
 } from './types';
+
+export interface XoppExportOptions {
+  showOriginalInk?: boolean;
+  strength?: BeautifyStrength;
+}
 
 import {
   MAX_POINTS_PER_STROKE,
@@ -116,17 +122,35 @@ function buildXoppPageXml(
   bg: CanvasBackground,
   smartNotes?: readonly SmartNote[],
   backgroundImage?: string,
+  options?: XoppExportOptions,
 ): string {
-  const exportedNotes = (smartNotes ?? []).filter((n) => n.text.trim().length > 0);
+  const hideReplaced =
+    !options?.showOriginalInk && (options?.strength ?? 'strong') === 'strong';
+  const exportedNotes = (smartNotes ?? []).filter(
+    (n) => n.text.trim().length > 0 && (n.sourceStrokeIds.length === 0 || hideReplaced),
+  );
   const replacedStrokeIds = new Set<number>();
-  for (const n of exportedNotes) {
-    for (const sid of n.sourceStrokeIds) {
-      replacedStrokeIds.add(sid);
+  const replacedClusterIds = new Set<number>();
+  if (hideReplaced) {
+    for (const n of exportedNotes) {
+      if (n.sourceStrokeIds.length > 0) {
+        replacedClusterIds.add(n.clusterId);
+        for (const sid of n.sourceStrokeIds) {
+          replacedStrokeIds.add(sid);
+        }
+      }
     }
   }
-  // Export active strokes, skipping raw source strokes already represented by a SmartNote
+  // Export active strokes, skipping raw source / autoSpawned strokes already represented by a SmartNote
   const active = strokes.filter(
-    (s) => !s.deleted && s.displayPoints.length > 0 && !replacedStrokeIds.has(s.id),
+    (s) =>
+      !s.deleted &&
+      s.displayPoints.length > 0 &&
+      !(
+        hideReplaced &&
+        (replacedStrokeIds.has(s.id) ||
+          (s.autoSpawned && s.clusterId !== undefined && replacedClusterIds.has(s.clusterId)))
+      ),
   );
 
   let minX = 0;
@@ -209,8 +233,12 @@ function buildXoppPageXml(
     const size = Math.max(10, Math.min(1024, n.fontSize * 0.65));
     const tx = (n.x - minX).toFixed(2);
     const ty = (n.y - minY).toFixed(2);
+    const angleAttr =
+      Number.isFinite(n.angleRad) && Math.abs(n.angleRad) >= 0.005
+        ? ` angle="${n.angleRad.toFixed(4)}"`
+        : '';
     lines.push(
-      `<text font="Sans" size="${size.toFixed(1)}" x="${tx}" y="${ty}" color="${rgba}">${escapeXml(n.text)}</text>`,
+      `<text font="Sans" size="${size.toFixed(1)}" x="${tx}" y="${ty}" color="${rgba}"${angleAttr}>${escapeXml(n.text)}</text>`,
     );
   }
 
@@ -223,12 +251,13 @@ export function buildXoppXml(
   bg: CanvasBackground,
   smartNotes?: readonly SmartNote[],
   backgroundImage?: string,
+  options?: XoppExportOptions,
 ): string {
   return [
     '<?xml version="1.0" standalone="no"?>',
     '<xournal creator="caligraph-rs 0.1.0" fileversion="4">',
     '<title>caligraph-rs note</title>',
-    buildXoppPageXml(strokes, bg, smartNotes, backgroundImage),
+    buildXoppPageXml(strokes, bg, smartNotes, backgroundImage, options),
     '</xournal>',
   ].join('\n') + '\n';
 }
@@ -237,13 +266,16 @@ export function buildNotebookXoppXml(
   pages: ReadonlyArray<Pick<NotebookPage, 'strokes' | 'smartNotes' | 'backgroundImage'>>,
   bg: CanvasBackground,
   title = 'caligraph-rs note',
+  options?: XoppExportOptions,
 ): string {
   const safePages = pages.length > 0 ? pages : [{ strokes: [], smartNotes: [] }];
   return [
     '<?xml version="1.0" standalone="no"?>',
     '<xournal creator="caligraph-rs 0.1.0" fileversion="4">',
     `<title>${escapeXml(title || 'caligraph-rs note')}</title>`,
-    ...safePages.map((pg) => buildXoppPageXml(pg.strokes, bg, pg.smartNotes, pg.backgroundImage)),
+    ...safePages.map((pg) =>
+      buildXoppPageXml(pg.strokes, bg, pg.smartNotes, pg.backgroundImage, options),
+    ),
     '</xournal>',
   ].join('\n') + '\n';
 }
@@ -253,8 +285,9 @@ export function encodeXoppGzip(
   bg: CanvasBackground,
   smartNotes?: readonly SmartNote[],
   backgroundImage?: string,
+  options?: XoppExportOptions,
 ): Uint8Array {
-  const xml = buildXoppXml(strokes, bg, smartNotes, backgroundImage);
+  const xml = buildXoppXml(strokes, bg, smartNotes, backgroundImage, options);
   return gzipSync(strToU8(xml));
 }
 
@@ -262,8 +295,9 @@ export function encodeNotebookXoppGzip(
   pages: ReadonlyArray<Pick<NotebookPage, 'strokes' | 'smartNotes' | 'backgroundImage'>>,
   bg: CanvasBackground,
   title = 'caligraph-rs note',
+  options?: XoppExportOptions,
 ): Uint8Array {
-  const xml = buildNotebookXoppXml(pages, bg, title);
+  const xml = buildNotebookXoppXml(pages, bg, title, options);
   return gzipSync(strToU8(xml));
 }
 
@@ -331,6 +365,14 @@ function parseXoppColor(raw: string | undefined): string {
 export interface ImportedXoppPage {
   strokes: CanvasStroke[];
   smartNotes: SmartNote[];
+  backgroundImage?: string;
+}
+
+interface ImportedImageBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
 }
 
 interface ImportedXoppDocument {
@@ -340,7 +382,11 @@ interface ImportedXoppDocument {
   pageCount: number;
 }
 
-function centerPageContent(strokes: CanvasStroke[], smartNotes: SmartNote[]): void {
+function centerPageContent(
+  strokes: CanvasStroke[],
+  smartNotes: SmartNote[],
+  imageBounds?: ImportedImageBounds,
+): void {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -358,6 +404,12 @@ function centerPageContent(strokes: CanvasStroke[], smartNotes: SmartNote[]): vo
     if (n.y < minY) minY = n.y;
     if (n.x > maxX) maxX = n.x;
     if (n.y > maxY) maxY = n.y;
+  }
+  if (imageBounds) {
+    if (imageBounds.left < minX) minX = imageBounds.left;
+    if (imageBounds.top < minY) minY = imageBounds.top;
+    if (imageBounds.right > maxX) maxX = imageBounds.right;
+    if (imageBounds.bottom > maxY) maxY = imageBounds.bottom;
   }
   if (!Number.isFinite(minX)) return;
   const cx = 0.5 * (minX + maxX);
@@ -428,6 +480,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
   let totalPoints = 0;
 
   const pages: ImportedXoppPage[] = [];
+  const pageImageBounds = new WeakMap<ImportedXoppPage, ImportedImageBounds>();
   let hasExplicitPages = false;
   let currentPage: ImportedXoppPage | null = null;
   let fallbackPage: ImportedXoppPage = { strokes: [], smartNotes: [] };
@@ -548,6 +601,10 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     const rawSize = Number(attrs.size ?? 20);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     const fontSize = Math.max(16, Math.min(1024, Number.isFinite(rawSize) ? rawSize / 0.65 : 32));
+    const rawAngle = attrs.angle !== undefined ? Number(attrs.angle) : 0;
+    const angleRad = Number.isFinite(rawAngle)
+      ? Math.max(-Math.PI, Math.min(Math.PI, rawAngle))
+      : 0;
     const color = parseXoppColor(attrs.color);
     const id = nextNoteId++;
     target.smartNotes.push({
@@ -558,10 +615,38 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
       y,
       fontSize,
       maxWidth: Math.max(200, text.length * fontSize * 0.58),
-      angleRad: 0,
+      angleRad,
       color,
       sourceStrokeIds: [],
     });
+  };
+
+  const handleImage = (attrs: Record<string, string>, body: string) => {
+    const target = getTargetPage();
+    if (!target || target.backgroundImage) return;
+    const b64 = body.replace(/\s+/g, '');
+    if (!b64 || b64.length > MAX_XOPP_DECOMPRESSED_BYTES) return;
+    if (!/^[A-Za-z0-9+/=]+$/.test(b64)) return;
+    const mime = b64.startsWith('/9j/')
+      ? 'image/jpeg'
+      : b64.startsWith('UklGR')
+        ? 'image/webp'
+        : 'image/png';
+    target.backgroundImage = `data:${mime};base64,${b64}`;
+    const left = Number(attrs.left);
+    const top = Number(attrs.top);
+    const right = Number(attrs.right);
+    const bottom = Number(attrs.bottom);
+    if (
+      Number.isFinite(left) &&
+      Number.isFinite(top) &&
+      Number.isFinite(right) &&
+      Number.isFinite(bottom) &&
+      right > left &&
+      bottom > top
+    ) {
+      pageImageBounds.set(target, { left, top, right, bottom });
+    }
   };
 
   // Single-pass linear scanner: O(n) even on malformed files with unclosed tags
@@ -609,13 +694,21 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     if (tag === 'page') {
       if (isClosing) {
         if (currentPage && pages.length < MAX_XOPP_PAGES) {
-          centerPageContent(currentPage.strokes, currentPage.smartNotes);
+          centerPageContent(
+            currentPage.strokes,
+            currentPage.smartNotes,
+            pageImageBounds.get(currentPage),
+          );
           pages.push(currentPage);
         }
         currentPage = null;
       } else if (!selfClosing) {
         if (currentPage && pages.length < MAX_XOPP_PAGES) {
-          centerPageContent(currentPage.strokes, currentPage.smartNotes);
+          centerPageContent(
+            currentPage.strokes,
+            currentPage.smartNotes,
+            pageImageBounds.get(currentPage),
+          );
           pages.push(currentPage);
         }
         hasExplicitPages = true;
@@ -646,16 +739,32 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
       pos = closeIdx + 7;
       continue;
     }
+
+    if (tag === 'image' && !selfClosing) {
+      const closeIdx = xml.indexOf('</image>', pos);
+      if (closeIdx === -1) continue;
+      handleImage(parseAttrsMap(attrsRaw), xml.slice(pos, closeIdx));
+      pos = closeIdx + 8;
+      continue;
+    }
   }
 
   // Handle unclosed trailing <page> gracefully without losing parsed strokes
   if (currentPage && pages.length < MAX_XOPP_PAGES) {
-    centerPageContent(currentPage.strokes, currentPage.smartNotes);
+    centerPageContent(
+      currentPage.strokes,
+      currentPage.smartNotes,
+      pageImageBounds.get(currentPage),
+    );
     pages.push(currentPage);
   }
 
   if (pages.length === 0) {
-    centerPageContent(fallbackPage.strokes, fallbackPage.smartNotes);
+    centerPageContent(
+      fallbackPage.strokes,
+      fallbackPage.smartNotes,
+      pageImageBounds.get(fallbackPage),
+    );
     pages.push(fallbackPage);
   }
 

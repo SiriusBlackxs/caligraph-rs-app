@@ -144,7 +144,7 @@ function computePageBounds(
 function renderPageToCanvas(
   options: RenderPageOptions,
   bgImg: HTMLImageElement | null = null,
-): HTMLCanvasElement {
+): { canvas: HTMLCanvasElement; effectiveScale: number } {
   const {
     strokes,
     smartNotes,
@@ -169,7 +169,7 @@ function renderPageToCanvas(
   canvas.width = pixelW;
   canvas.height = pixelH;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return canvas;
+  if (!ctx) return { canvas, effectiveScale: safeScale };
 
   ctx.save();
   ctx.scale(safeScale, safeScale);
@@ -310,7 +310,7 @@ function renderPageToCanvas(
   }
 
   ctx.restore();
-  return canvas;
+  return { canvas, effectiveScale: safeScale };
 }
 
 async function ensureFontsReady(noteStyle: NoteFontStyle): Promise<void> {
@@ -329,7 +329,7 @@ export async function exportPageAsPng(
 ): Promise<void> {
   await ensureFontsReady(options.noteStyle);
   const bgImg = await loadHtmlImage(options.backgroundImage);
-  const canvas = renderPageToCanvas({ ...options, scale: 2 }, bgImg);
+  const { canvas } = renderPageToCanvas({ ...options, scale: 2 }, bgImg);
   const blob = await new Promise<Blob | null>((resolve) =>
     canvas.toBlob((b) => resolve(b), 'image/png'),
   );
@@ -366,7 +366,7 @@ export async function exportPagesAsPdf(
   let doc: jsPDF | null = null;
   for (let i = 0; i < pages.length; i++) {
     const bgImg = await loadHtmlImage(pages[i].backgroundImage);
-    const canvas = renderPageToCanvas(
+    const { canvas, effectiveScale } = renderPageToCanvas(
       {
         strokes: pages[i].strokes,
         smartNotes: pages[i].smartNotes,
@@ -385,9 +385,10 @@ export async function exportPagesAsPdf(
     canvas.width = 0;
     canvas.height = 0;
 
+    const invScale = effectiveScale > 0 ? 1 / effectiveScale : 0.5;
     const isLandscape = cw >= ch;
     const orientation = isLandscape ? 'landscape' : 'portrait';
-    const format: [number, number] = [cw * 0.5, ch * 0.5];
+    const format: [number, number] = [cw * invScale, ch * invScale];
 
     if (!doc) {
       doc = new jsPDF({ orientation, unit: 'px', format, hotfixes: ['px_scaling'] });

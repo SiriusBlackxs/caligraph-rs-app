@@ -2,7 +2,10 @@ const PERSONAL_LEXICON_KEY = 'caligraph.personalLexicon.v1';
 const MAX_PERSONAL_WORDS = 500;
 
 export function normalizePersonalWord(raw: string): string | null {
-  const cleaned = raw.trim().replace(/^[.,;:!?()"'«»]+|[.,;:!?()"'«»]+$/g, '');
+  const cleaned = raw
+    .normalize('NFC')
+    .trim()
+    .replace(/^[.,;:!?()"'«»]+|[.,;:!?()"'«»]+$/g, '');
   if (cleaned.length < 2 || cleaned.length > 40) return null;
   if (!/\p{L}/u.test(cleaned)) return null;
   if (/\d/.test(cleaned)) return null;
@@ -80,4 +83,73 @@ export function clearPersonalLexiconStorage(storage?: Pick<Storage, 'removeItem'
   } catch {
     // Ignore storage failures cleanly
   }
+}
+
+function isEditDistanceOne(a: string, b: string): boolean {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1 || a === b) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < la && j < lb) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    edits++;
+    if (edits > 1) return false;
+    if (la > lb) i++;
+    else if (lb > la) j++;
+    else {
+      i++;
+      j++;
+    }
+  }
+  if (i < la || j < lb) edits++;
+  return edits === 1;
+}
+
+function matchTokenCase(original: string, replacement: string): string {
+  if (original === original.toUpperCase() && original !== original.toLowerCase()) {
+    return replacement.toUpperCase();
+  }
+  if (
+    original.length > 0 &&
+    original[0] === original[0].toUpperCase() &&
+    original.slice(1) === original.slice(1).toLowerCase()
+  ) {
+    return replacement[0].toUpperCase() + replacement.slice(1);
+  }
+  return replacement;
+}
+
+/**
+ * Applies conservative edit-distance-1 post-correction from the user's personal
+ * lexicon to non-math VLM outputs so manually corrected names/terms stick.
+ */
+export function applyPersonalLexiconCorrection(
+  text: string,
+  words: ReadonlySet<string>,
+  isAlreadyKnown?: (word: string) => boolean,
+): string {
+  if (!text || words.size === 0) return text;
+  if (/[=√∫∑\\]/.test(text)) return text;
+  return text.replace(/\p{L}{5,}/gu, (token) => {
+    const lower = token.normalize('NFC').toLowerCase();
+    if (words.has(lower) || isAlreadyKnown?.(lower)) return token;
+    let uniqueMatch: string | null = null;
+    for (const candidate of words) {
+      if (candidate.length < 5 || Math.abs(candidate.length - lower.length) > 1) continue;
+      if (candidate[0] !== lower[0]) continue;
+      if (isEditDistanceOne(lower, candidate)) {
+        if (uniqueMatch !== null && uniqueMatch !== candidate) {
+          return token;
+        }
+        uniqueMatch = candidate;
+      }
+    }
+    return uniqueMatch ? matchTokenCase(token, uniqueMatch) : token;
+  });
 }

@@ -329,11 +329,28 @@ export function isLikelyNonTextStroke(
   strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
 ): boolean {
   if (strokes.length !== 1 || strokes[0].points.length < 2) return false;
-  const [x0, y0, x1, y1] = boundingBox(strokes[0].points);
+  const pts = strokes[0].points;
+  const [x0, y0, x1, y1] = boundingBox(pts);
   const w = Math.max(x1 - x0, 1);
   const h = Math.max(y1 - y0, 1);
-  // Very wide flat horizontal divider line (e.g. underline / separator)
-  if (w > 110 && w / h > 5.5) return true;
+  // Very wide flat horizontal divider line (e.g. underline / separator) —
+  // require near-straightness so single-stroke cursive words/equations are kept.
+  if (w > 110 && w / h > 5.5) {
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const chord = Math.hypot(last.x - first.x, last.y - first.y);
+    let pathLen = 0;
+    let maxPerpSq = 0;
+    for (let i = 1; i < pts.length; i++) {
+      pathLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      const dSq = perpendicularDistanceSq(pts[i], first, last);
+      if (dSq > maxPerpSq) maxPerpSq = dSq;
+    }
+    const maxPerp = Math.sqrt(maxPerpSq);
+    if (chord > 0 && pathLen / chord <= 1.18 && maxPerp <= Math.max(8, h * 0.45)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -343,7 +360,9 @@ export function isLikelyNonTextStroke(
  */
 const DATE_SLASH_RE = /^\d{1,4}\/\d{1,2}(?:\/\d{1,4})?$/;
 const UNIT_OR_ABBR_SLASH_RE =
-  /^(?:(?:e|c|n|s|a|p|w)\/(?:o|a|n|r|c)|(?:k?m|cm|mm|kg|g|mg|l|ml|bit|b|kb|mb|gb|km)\/(?:s|h|min|d|l|dl|m2|m²))$/i;
+  /^(?:(?:e|c|n|s|a|p|w)\/(?:o|a|n|r|c)|(?:k?m|cm|mm|kg|g|mg|l|ml|bit|b|kb|mb|gb|km)\/(?:s|h|min|d|l|dl|m2|m²)|(?:si|sì)\/no|no\/(?:si|sì)|on\/off|yes\/no|and\/or|ui\/ux|io\/tu|lui\/lei|uomo\/donna)$/i;
+const COMMON_PROSE_UNIT_RE = /^[+-]?\d+(?:[msglhdkvwt]|[DGKVW]|Hz|cm|mm|km|kg|mg|ml|dB|px|pt|em|rem|ms|ns|GB|MB|KB|TB)$/;
+const MATH_IDENT_SLASH_RE = /^(?:sin|cos|tan|cot|sec|csc|log|ln|exp|sqrt|abs|lim|max|min|dx|dy|dt|dz|df|du|dv)$/i;
 const NUMERIC_RANGE_RE = /^\d{1,4}\s*-\s*\d{1,4}$/;
 const MATH_FUNC_PAREN_RE =
   /^(?:(?:sin|cos|tan|cot|sec|csc|log|ln|exp|sqrt|abs|lim|max|min)\([^()]+\)|[a-zA-Z]\([a-zA-Z0-9,\s+-]+\))$/;
@@ -352,12 +371,28 @@ export function detectMathExpression(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
   if (/[=∫∑√π≈≠≤≥±]/.test(t)) return true;
-  if (DATE_SLASH_RE.test(t) || UNIT_OR_ABBR_SLASH_RE.test(t) || NUMERIC_RANGE_RE.test(t)) {
+  if (
+    DATE_SLASH_RE.test(t) ||
+    UNIT_OR_ABBR_SLASH_RE.test(t) ||
+    NUMERIC_RANGE_RE.test(t) ||
+    COMMON_PROSE_UNIT_RE.test(t)
+  ) {
     return false;
   }
   if (/[a-zA-Z0-9]\s*[+*^×÷]\s*[a-zA-Z0-9]/.test(t)) return true;
   if (/(?:\d|[a-zA-Z])\s*\/\s*(?:\d|[a-zA-Z])/.test(t)) {
-    if (!/\b(?:e\/o|c\/o|n\/a|s\/n|km\/h|m\/s|mg\/dl|gb\/s|mb\/s)\b/i.test(t) && !/\b\d{1,4}\/\d{1,2}(?:\/\d{1,4})?\b/.test(t)) {
+    const slashWordMatch = t.match(/^([\p{L}]{2,})\/([\p{L}]{2,})$/u);
+    if (
+      slashWordMatch &&
+      !MATH_IDENT_SLASH_RE.test(slashWordMatch[1]) &&
+      !MATH_IDENT_SLASH_RE.test(slashWordMatch[2])
+    ) {
+      return false;
+    }
+    if (
+      !/\b(?:e\/o|c\/o|n\/a|s\/n|km\/h|m\/s|mg\/dl|gb\/s|mb\/s|si\/no|sì\/no|on\/off|yes\/no|and\/or|ui\/ux|uomo\/donna|io\/tu|lui\/lei)\b/i.test(t) &&
+      !/\b\d{1,4}\/\d{1,2}(?:\/\d{1,4})?\b/.test(t)
+    ) {
       return true;
     }
   }
@@ -370,14 +405,34 @@ export function detectMathExpression(text: string): boolean {
 
 /**
  * Keeps algebraic variables consistent in lowercase (e.g. "2x+5X" -> "2x+5x",
- * "5X" -> "5x") without altering uppercase physics/geometry constants like "A=B".
+ * "5X" -> "5x") without altering uppercase physics/geometry constants like "A=B"
+ * or distinct case variables across an equation like "cos(x) = X".
  */
 export function normalizeMathExpression(raw: string): string {
   let s = raw.replace(/\s+/g, ' ').trim();
   if (!s) return s;
-  s = s.replace(/(\d)([XYZ])(?![a-zA-Z])/g, (_, d: string, v: string) => d + v.toLowerCase());
+  const keepUpperVars = new Set<string>();
+  if (s.includes('=')) {
+    const sides = s.split('=');
+    for (const lower of ['x', 'y', 'z']) {
+      const upper = lower.toUpperCase();
+      const lowerRe = new RegExp(`(?<![a-zA-Z])${lower}(?![a-zA-Z])`);
+      const upperRe = new RegExp(`(?<![a-zA-Z])${upper}(?![a-zA-Z])`);
+      const hasLowerSide = sides.some((part) => lowerRe.test(part));
+      const hasUpperSide = sides.some((part) => upperRe.test(part));
+      const sameSideBoth = sides.some((part) => lowerRe.test(part) && upperRe.test(part));
+      if (hasLowerSide && hasUpperSide && !sameSideBoth) {
+        keepUpperVars.add(upper);
+      }
+    }
+  }
+  s = s.replace(/(\d)([XYZ])(?![a-zA-Z])/g, (m, d: string, v: string) =>
+    keepUpperVars.has(v) ? m : d + v.toLowerCase(),
+  );
   if (/[xyz]/.test(s)) {
-    s = s.replace(/(?<![a-zA-Z])[XYZ](?![a-zA-Z])/g, (v) => v.toLowerCase());
+    s = s.replace(/(?<![a-zA-Z])[XYZ](?![a-zA-Z])/g, (v) =>
+      keepUpperVars.has(v) ? v : v.toLowerCase(),
+    );
   }
   return s;
 }
@@ -393,25 +448,25 @@ export function sanitizePlainText(raw: string): string {
 const KNOWN_MIXED_CASE_RE = /^(?:LaTeX|TeX|iOS|macOS|iPadOS|tvOS|watchOS|eBPF|YouTube|LinkedIn|GitHub|WordPress|OpenAI|PostgreSQL|MySQL|GraphQL|JavaScript|TypeScript|FastAPI|PyTorch|TensorFlow)$/;
 const LEADING_SINGLE_PREFIX_CAMEL_RE = /^(?:i|e)[A-Z][a-zA-Z]{2,}$/;
 const MC_MAC_NAME_RE = /^(?:Mc|Mac)[A-Z][a-z]{2,}$/;
-const CLEAN_CAMEL_CASE_RE = /^[A-Z][a-zà-ü]+[A-Z][a-zà-ü]+$/;
+const CLEAN_CAMEL_CASE_RE = /^\p{Lu}\p{Ll}+\p{Lu}\p{Ll}+$/u;
 
 export function hasErraticMixedCase(token: string): boolean {
-  const letters = token.replace(/[^A-Za-zÀ-Üà-ü]/g, '');
+  const letters = token.replace(/[^\p{L}]/gu, '');
   if (letters.length < 3) return false;
   if (KNOWN_MIXED_CASE_RE.test(letters)) return false;
   if (LEADING_SINGLE_PREFIX_CAMEL_RE.test(letters)) return false;
   if (MC_MAC_NAME_RE.test(letters)) return false;
   if (CLEAN_CAMEL_CASE_RE.test(letters)) return false;
-  if (/[a-zà-ü][A-ZÀ-Ü]/.test(letters)) return true;
-  if (/^[A-ZÀ-Ü].*[a-zà-ü].*[A-ZÀ-Ü]/.test(letters)) return true;
-  if (/^[A-ZÀ-Ü]{2,}[a-zà-ü]/.test(letters)) return true;
+  if (/\p{Ll}\p{Lu}/u.test(letters)) return true;
+  if (/^\p{Lu}.*\p{Ll}.*\p{Lu}/u.test(letters)) return true;
+  if (/^\p{Lu}{2,}\p{Ll}/u.test(letters)) return true;
   return false;
 }
 
 const LINE_ARTIFACT_RE = /^[_\-—–/\\|.·,]+$/;
 const NON_ITALIAN_DIACRITIC_RE = /[âêîôûãõöÿčšžřěůłňťď]/i;
 const SUB_SUP_GLITCH_RE = /[₀-₉⁰-⁹]/;
-const OCR_NOISE_IN_WORD_RE = /[A-Za-zÀ-Üà-ü][|01][A-Za-zÀ-Üà-ü]/;
+const OCR_NOISE_IN_WORD_RE = /\p{L}[|01]\p{L}/u;
 
 export function hasSuspiciousNonItalianDiacritic(token: string): boolean {
   return NON_ITALIAN_DIACRITIC_RE.test(token);
@@ -462,7 +517,9 @@ export function rankInkCandidates(
     if (preferMathContext && isMath) score -= 2.0;
 
     if (isKnownWord && !isMath && tokens.length > 0) {
-      const alphaTokens = tokens.filter((t) => /^[A-Za-zÀ-Üà-ü'’]+$/.test(t));
+      const alphaTokens = tokens
+        .map((t) => t.replace(/^[^\p{L}'’]+|[^\p{L}'’]+$/gu, ''))
+        .filter((t) => /^[\p{L}'’]+$/u.test(t));
       if (alphaTokens.length > 0) {
         const knownCount = alphaTokens.filter((t) => isKnownWord(t)).length;
         if (knownCount === alphaTokens.length) {

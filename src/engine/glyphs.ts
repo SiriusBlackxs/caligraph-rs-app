@@ -1237,6 +1237,7 @@ const GLYPH_TABLE: Record<string, GlyphDefinition> = {
     role: 'x_height',
     strokes: [
       [P(0.22, -0.84, 0.78), P(0.24, -0.76, 0.78)],
+      [P(0.14, -0.10, 0.80), P(0.16, 0.00, 0.80)],
     ],
     multiStrokes: [
       [P(0.22, -0.84, 0.78), P(0.24, -0.76, 0.78)],
@@ -1246,7 +1247,10 @@ const GLYPH_TABLE: Record<string, GlyphDefinition> = {
   ';': {
     advance: 0.36,
     role: 'x_height',
-    strokes: [[P(0.22, -0.84, 0.78), P(0.24, -0.76, 0.78)]],
+    strokes: [
+      [P(0.22, -0.84, 0.78), P(0.24, -0.76, 0.78)],
+      [P(0.18, -0.12, 0.78), P(0.16, 0.14, 0.66), P(0.06, 0.28, 0.34)],
+    ],
     multiStrokes: [
       [P(0.22, -0.84, 0.78), P(0.24, -0.76, 0.78)],
       [P(0.18, -0.12, 0.78), P(0.16, 0.14, 0.66), P(0.06, 0.28, 0.34)],
@@ -1469,7 +1473,7 @@ const GLYPH_TABLE: Record<string, GlyphDefinition> = {
 };
 
 export function normalizeGlyphChar(raw: string): string | null {
-  const ch = raw.trim();
+  const ch = raw.normalize('NFC').trim();
   if (ch.length !== 1) return null;
   if (Object.prototype.hasOwnProperty.call(GLYPH_TABLE, ch)) return ch;
   const fallbackMap: Record<string, string> = {

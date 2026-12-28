@@ -208,6 +208,13 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
                   if (!strokesRes.ok || !bgRes.ok) {
                     anyReadFailed = true;
                   }
+                  if (strokesRes.ok && strokesRes.value === undefined) {
+                    console.warn(`[storageDb] Chiave tratti mancante per la pagina "${pg.id}".`);
+                    anyReadFailed = true;
+                  }
+                  if (pg.hasBackgroundImage && bgRes.ok && bgRes.value === undefined) {
+                    console.warn(`[storageDb] Immagine di sfondo mancante per la pagina "${pg.id}".`);
+                  }
                   const storedStrokes = strokesRes.value;
                   const storedBg = bgRes.value;
                   return {

@@ -56,6 +56,33 @@ async function startServer() {
     res.json({ status: "ok", mode: "local-only" });
   });
 
+  // Strict allowlist for locally bundled ONNX Runtime Web binaries (works offline via Workbox cache)
+  const ORT_DIST_DIR = path.resolve(__dirname, "node_modules/onnxruntime-web/dist");
+  const ALLOWED_ORT_FILES = new Set([
+    "ort-wasm-simd-threaded.mjs",
+    "ort-wasm-simd-threaded.wasm",
+    "ort-wasm-simd-threaded.asyncify.mjs",
+    "ort-wasm-simd-threaded.asyncify.wasm",
+  ]);
+  app.get("/ort/:file", (req, res) => {
+    const fileName = req.params.file;
+    if (!ALLOWED_ORT_FILES.has(fileName)) {
+      res.status(404).end();
+      return;
+    }
+    const targetPath = path.join(ORT_DIST_DIR, fileName);
+    if (!fs.existsSync(targetPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader(
+      "Content-Type",
+      fileName.endsWith(".wasm") ? "application/wasm" : "text/javascript; charset=utf-8",
+    );
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.sendFile(targetPath);
+  });
+
   app.all("/api/*", (_req, res) => {
     res.status(404).json({ error: "Endpoint API non disponibile: l'app funziona solo in locale." });
   });

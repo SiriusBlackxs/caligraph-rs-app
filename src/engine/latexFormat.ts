@@ -34,6 +34,8 @@ const SUBSCRIPT_MAP: Readonly<Record<string, string>> = {
   '=': '₌',
   '(': '₍',
   ')': '₎',
+  i: 'ᵢ',
+  n: 'ₙ',
 };
 
 const SYMBOL_COMMANDS: ReadonlyArray<[RegExp, string]> = [
@@ -172,11 +174,79 @@ function replaceCommandWithOneGroup(
   return out;
 }
 
+function replaceScriptBraces(
+  src: string,
+  marker: '^' | '_',
+  map: Readonly<Record<string, string>>,
+  fallbackFmt: (inner: string) => string,
+): string {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    if (src[i] === marker && src[i + 1] === '{') {
+      const grp = extractBracedGroup(src, i + 1);
+      if (grp) {
+        const mapped = toScriptChars(grp.content, map);
+        out += mapped ?? fallbackFmt(grp.content.trim());
+        i = grp.end + 1;
+        continue;
+      }
+    }
+    out += src[i++];
+  }
+  return out;
+}
+
+function replaceSqrtWithOptionalRoot(src: string, depth: number): string {
+  let out = src;
+  let searchFrom = 0;
+  let guard = 0;
+  while (guard++ < 16) {
+    const idx = findCommandIndex(out, '\\sqrt', searchFrom);
+    if (idx < 0) break;
+    let cursor = idx + 5;
+    while (cursor < out.length && out[cursor] === ' ') cursor++;
+    let rootOrder: string | null = null;
+    if (out[cursor] === '[') {
+      const closeBracket = out.indexOf(']', cursor + 1);
+      if (closeBracket > cursor) {
+        rootOrder = out.slice(cursor + 1, closeBracket).trim();
+        cursor = closeBracket + 1;
+        while (cursor < out.length && out[cursor] === ' ') cursor++;
+      }
+    }
+    const g1 = extractBracedGroup(out, cursor);
+    if (!g1) {
+      searchFrom = idx + 5;
+      continue;
+    }
+    const rawInner = g1.content.trim();
+    const inner =
+      depth < 4 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(rawInner)
+        ? latexToReadableMath(rawInner, depth + 1)
+        : rawInner;
+    const radicand = inner.length === 1 ? inner : `(${inner})`;
+    let prefix = '√';
+    if (rootOrder === '3') {
+      prefix = '∛';
+    } else if (rootOrder === '4') {
+      prefix = '∜';
+    } else if (rootOrder && rootOrder !== '2') {
+      const sup = toScriptChars(rootOrder, SUPERSCRIPT_MAP);
+      prefix = sup ? `${sup}√` : `[${rootOrder}]√`;
+    }
+    const replacement = `${prefix}${radicand}`;
+    out = out.slice(0, idx) + replacement + out.slice(g1.end + 1);
+    searchFrom = idx + replacement.length;
+  }
+  return out;
+}
+
 /**
  * Converts common LaTeX math returned by GLM-OCR / VLMs into crisp Unicode text
  * that renders naturally in STIX Two Text on the canvas.
  */
-export function latexToReadableMath(raw: string): string {
+export function latexToReadableMath(raw: string, depth = 0): string {
   let s = raw.trim();
   if (!s) return '';
 
@@ -194,47 +264,60 @@ export function latexToReadableMath(raw: string): string {
     s = replaceCommandWithOneGroup(s, wrapper, (inner) => inner);
   }
 
-  // Handle \frac{a}{b}, \dfrac{a}{b}, \tfrac{a}{b}
+  // Handle nested \frac{a}{b}, \dfrac{a}{b}, \tfrac{a}{b}
   for (const fracCmd of ['\\dfrac', '\\tfrac', '\\frac']) {
     s = replaceCommandWithTwoGroups(s, fracCmd, (numRaw, denRaw) => {
-      const num = numRaw.trim();
-      const den = denRaw.trim();
-      const fmtPart = (p: string) => (/[+\-\s]/.test(p) ? `(${p})` : p);
+      const num =
+        depth < 4 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(numRaw)
+          ? latexToReadableMath(numRaw, depth + 1)
+          : numRaw.trim();
+      const den =
+        depth < 4 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(denRaw)
+          ? latexToReadableMath(denRaw, depth + 1)
+          : denRaw.trim();
+      const fmtPart = (p: string) => (/[+\-\s/]/.test(p) ? `(${p})` : p);
       return `${fmtPart(num)}/${fmtPart(den)}`;
     });
   }
 
-  // Handle \sqrt{x}
-  s = replaceCommandWithOneGroup(s, '\\sqrt', (inner) => {
-    const clean = inner.trim();
-    return clean.length === 1 ? `√${clean}` : `√(${clean})`;
-  });
+  // Handle \sqrt{x} and \sqrt[n]{x}
+  s = replaceSqrtWithOptionalRoot(s, depth);
 
   // Replace LaTeX math/Greek commands
   for (const [re, sym] of SYMBOL_COMMANDS) {
     s = s.replace(re, sym);
   }
 
-  // Handle superscripts ^{...} and ^x
-  s = s.replace(/\^\{([^{}]+)\}/g, (_, inner: string) => {
-    const mapped = toScriptChars(inner, SUPERSCRIPT_MAP);
-    return mapped ?? `^(${inner.trim()})`;
-  });
+  // Handle superscripts ^{...} (including nested braces) and ^x
+  s = replaceScriptBraces(s, '^', SUPERSCRIPT_MAP, (inner) => `^(${inner})`);
   s = s.replace(/\^([0-9ni+-])(?![a-zA-Z0-9])/g, (_, ch: string) => SUPERSCRIPT_MAP[ch] ?? `^${ch}`);
 
-  // Handle subscripts _{...} and _x
-  s = s.replace(/_\{([^{}]+)\}/g, (_, inner: string) => {
-    const mapped = toScriptChars(inner, SUBSCRIPT_MAP);
-    return mapped ?? `_${inner.trim()}`;
-  });
-  s = s.replace(/_([0-9+-])(?![a-zA-Z0-9])/g, (_, ch: string) => SUBSCRIPT_MAP[ch] ?? `_${ch}`);
+  // Handle subscripts _{...} (including nested braces) and _x
+  s = replaceScriptBraces(s, '_', SUBSCRIPT_MAP, (inner) => `_${inner}`);
+  s = s.replace(/_([0-9ni+-])(?![a-zA-Z0-9])/g, (_, ch: string) => SUBSCRIPT_MAP[ch] ?? `_${ch}`);
 
   // Clean stray braces and backslashes from leftover formatting commands
   s = s
     .replace(/\\([a-zA-Z]+)/g, '$1')
     .replace(/[{}]/g, '')
     .replace(/\s*([=+·÷±≠≤≥≈])\s*/g, ' $1 ')
-    .replace(/([^\^(\s])\s*-\s*/g, '$1 - ')
+    .replace(/([^\^(\s])\s*-\s*/g, (match, prev: string, offset: number, full: string) => {
+      const next = full[offset + match.length] ?? '';
+      const hasSpaces = /\s/.test(match);
+      // Preserve scientific notation (1e-5) and hyphenated words (well-known)
+      if (!hasSpaces) {
+        const beforePrev = offset > 0 ? full[offset - 1] : '';
+        if (/[eE]/.test(prev) && /\d/.test(beforePrev) && /\d/.test(next)) {
+          return match;
+        }
+        const leftWord = full.slice(Math.max(0, offset - 12), offset + 1).match(/[a-zA-Z]+$/)?.[0] ?? '';
+        const rightWord = full.slice(offset + match.length).match(/^[a-zA-Z]+/)?.[0] ?? '';
+        if (leftWord.length >= 2 && rightWord.length >= 2) {
+          return match;
+        }
+      }
+      return `${prev} - `;
+    })
     .replace(/\s*\/\s*/g, '/')
     .replace(/\s+/g, ' ')
     .trim();
@@ -245,6 +328,7 @@ export function latexToReadableMath(raw: string): string {
   return s;
 }
 
+const SPECIAL_TOKENS_RE = /<\|(?:im_end|im_start|endoftext|end_of_text|end|begin_of_text|vision_pad|vision_end|image_pad)\|>/gi;
 const FIGURE_TAG_BLOCK_RE = /<figure\b[^>]*>[\s\S]*?<\/figure>/gi;
 const FIGCAPTION_BLOCK_RE = /<figcaption\b[^>]*>[\s\S]*?<\/figcaption>/gi;
 const LAYOUT_MARKER_RE = /<\/?(?:figure|figcaption|table|thead|tbody|tr|td|th|div|span|p|br|img)\b[^>]*>/gi;
@@ -254,7 +338,7 @@ const REPEATED_CHAR_LOOP_RE = /([^0-9])\1{6,}/;
 const REPEATED_WORD_LOOP_RE = /\b(\w{2,16})(?:[\s,.;:]+?\1){3,}\b/i;
 const REPEATED_PHRASE_LOOP_RE = /\b(\w+\s+\w+(?:\s+\w+)?)(?:[\s,.;:]+?\1){2,}\b/i;
 const VLM_CAPTION_HALLUCINATION_RE =
-  /(?:\btype\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|^(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\b|^it\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|^description\s*:\s*(?:the|this|a|an)\b|^no\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\.?$|^i(?:\s+am|'m)\s+sorry\b|^i\s+cannot\s+(?:read|transcribe|see|identify)\b|^non\s+c'è\s+testo\b|^impossibile\s+leggere\b)/i;
+  /(?:(?:^|<figure[^>]*>|\n)\s*type\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|^(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\b|^it\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|^description\s*:\s*(?:the|this|a|an)\b|^no\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\.?$|^i(?:\s+am|'m)\s+sorry\b|^i\s+cannot\s+(?:read|transcribe|see|identify)\b|^non\s+c['’]è\s+testo\b|^impossibile\s+leggere\b)/i;
 
 /**
  * Detects obvious VLM figure-caption hallucinations or greedy decoding loops
@@ -299,11 +383,13 @@ export function cleanLocalModelOutput(
   isMathModel = false,
   maxExpectedChars?: number,
 ): string {
-  // Strip <think>...</think> reasoning blocks BEFORE hallucination checks so valid Qwen3.5 answers survive
+  // Strip <think>...</think> reasoning blocks and special stop tokens BEFORE hallucination checks
   const withoutThink = raw
     .normalize('NFC')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<think>[\s\S]*$/gi, '');
+    .replace(/<think>[\s\S]*$/gi, '')
+    .replace(SPECIAL_TOKENS_RE, '')
+    .replace(/<\/s>|<s>/gi, '');
 
   // Reject raw figure-caption hallucinations and decoding loops before layout tag stripping
   if (isSuspiciousOcrOutput(withoutThink)) {
@@ -311,8 +397,6 @@ export function cleanLocalModelOutput(
   }
 
   let s = withoutThink
-    .replace(/<\|(?:im_end|im_start|endoftext|end_of_text|end|begin_of_text|vision_pad|vision_end|image_pad)\|>/gi, '')
-    .replace(/<\/s>|<s>/gi, '')
     .replace(FIGURE_TAG_BLOCK_RE, '')
     .replace(FIGCAPTION_BLOCK_RE, '')
     .replace(MARKDOWN_IMAGE_RE, '')
@@ -357,7 +441,7 @@ export function cleanLocalModelOutput(
     /^\$[\s\S]*\$$/.test(s) ||
     /^\\[\(\[][\s\S]*\\[\)\]]$/.test(s) ||
     /[a-zA-Z0-9]\^(?:\{[^{}]+\}|[0-9ni+-])/.test(s) ||
-    /[a-zA-Z]_(?:\{\d+\}|\d)/.test(s)
+    /[a-zA-Z]_\{\d+\}/.test(s)
   ) {
     const formatted = latexToReadableMath(s);
     if (!formatted || PURE_NOISE_RE.test(formatted) || isSuspiciousOcrOutput(formatted)) {

@@ -41,9 +41,11 @@ declare global {
   }
 }
 
-let cachedRecognizerPromise: Promise<NativeHandwritingRecognizer | null> | null = null;
+const cachedRecognizerPromises = new Map<'it' | 'en', Promise<NativeHandwritingRecognizer | null>>();
 
-async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null> {
+async function getNativeRecognizer(
+  language: 'it' | 'en' = 'it',
+): Promise<NativeHandwritingRecognizer | null> {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return null;
   const nav = navigator as Navigator & NativeNavigatorHandwriting;
   if (
@@ -52,10 +54,14 @@ async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null
   ) {
     return null;
   }
-  if (!cachedRecognizerPromise) {
+  let cached = cachedRecognizerPromises.get(language);
+  if (!cached) {
     const attempt = (async () => {
       try {
-        const candidates = [['it', 'en'], ['it'], ['en']];
+        const candidates =
+          language === 'en'
+            ? [['en', 'it'], ['en'], ['it']]
+            : [['it', 'en'], ['it'], ['en']];
         for (const languages of candidates) {
           if (typeof nav.queryHandwritingRecognizerSupport === 'function') {
             const support = await nav.queryHandwritingRecognizerSupport({ languages });
@@ -69,14 +75,15 @@ async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null
         return null;
       }
     })();
-    cachedRecognizerPromise = attempt.then((rec) => {
-      if (!rec && cachedRecognizerPromise) {
-        cachedRecognizerPromise = null;
+    cached = attempt.then((rec) => {
+      if (!rec && cachedRecognizerPromises.get(language) === cached) {
+        cachedRecognizerPromises.delete(language);
       }
       return rec;
     });
+    cachedRecognizerPromises.set(language, cached);
   }
-  return cachedRecognizerPromise;
+  return cached;
 }
 
 /**
@@ -113,11 +120,12 @@ export async function recognizeWithWebHandwritingCandidates(
   inputType: 'mouse' | 'stylus' | 'touch' = 'stylus',
   timeoutMs = 400,
   isKnownWord?: (word: string) => boolean,
+  language: 'it' | 'en' = 'it',
 ): Promise<WebHandwritingResult | null> {
   if (strokes.length === 0) return null;
   let initTimer: ReturnType<typeof setTimeout> | undefined;
   const recognizer = await Promise.race([
-    getNativeRecognizer(),
+    getNativeRecognizer(language),
     new Promise<null>((resolve) => {
       initTimer = setTimeout(() => resolve(null), timeoutMs);
     }),
@@ -203,7 +211,14 @@ export async function recognizeWithWebHandwriting(
   strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
   inputType: 'mouse' | 'stylus' | 'touch' = 'stylus',
   timeoutMs = 400,
+  language: 'it' | 'en' = 'it',
 ): Promise<string | null> {
-  const res = await recognizeWithWebHandwritingCandidates(strokes, inputType, timeoutMs);
+  const res = await recognizeWithWebHandwritingCandidates(
+    strokes,
+    inputType,
+    timeoutMs,
+    undefined,
+    language,
+  );
   return res?.text ?? null;
 }

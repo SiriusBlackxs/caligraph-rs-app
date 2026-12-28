@@ -55,6 +55,7 @@ import { StylusOneEuroFilter } from '../engine/filters';
 import { collectOrphanedHiddenClusterStrokeIds, HistoryStack } from '../engine/history';
 import { appendLassoPoint, polygonContainsStroke, type Point2D } from '../engine/lasso';
 import {
+  applyPersonalLexiconCorrection,
   clearPersonalLexiconStorage,
   learnPersonalPhrase,
   loadPersonalLexicon,
@@ -1284,6 +1285,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       input: Array<{ id: number; points: StrokePoint[] }>,
       targetStrength: BeautifyStrength,
       refXHeight?: number,
+      isMergeUpdate = false,
     ) => {
       if (input.length === 0) return;
       const existingCtrl = clusterAbortControllersRef.current.get(clusterId);
@@ -1291,6 +1293,24 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         existingCtrl.abort();
         clusterAbortControllersRef.current.delete(clusterId);
       }
+      // Snapshot input device type from the cluster's actual strokes instead of reading mutable ref later
+      const inputIdSet = new Set(input.map((s) => s.id));
+      let mouseCount = 0;
+      let stylusCount = 0;
+      for (const s of strokesRef.current) {
+        if (inputIdSet.has(s.id)) {
+          if (s.usedSyntheticPressure) mouseCount++;
+          else stylusCount++;
+        }
+      }
+      const capturedInputKind: 'mouse' | 'stylus' =
+        mouseCount > 0 || stylusCount > 0
+          ? mouseCount >= stylusCount
+            ? 'mouse'
+            : 'stylus'
+          : activeUsedSyntheticRef.current
+            ? 'mouse'
+            : 'stylus';
       const requestEpoch = sessionEpochRef.current;
       const requestSeq = (clusterRequestSeqRef.current.get(clusterId) ?? 0) + 1;
       clusterRequestSeqRef.current.set(clusterId, requestSeq);
@@ -1390,13 +1410,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
       const runPipeline = async () => {
         const selectedEngine = recognitionEngineRef.current;
-        const inputKind = activeUsedSyntheticRef.current ? 'mouse' : 'stylus';
+        const inputKind = capturedInputKind;
         let localFallbackError: string | null = null;
+        let fallbackOriginLabel: string | null = null;
 
         // 0) Selected local offline engine (LightOn 3 / GLM-OCR / Qwen3.5 4B) when ready
         if (selectedEngine !== 'auto') {
+          const metaLabel = RECOGNITION_ENGINE_MAP[selectedEngine].label;
           if (isLocalEngineReady(selectedEngine)) {
-            const metaLabel = RECOGNITION_ENGINE_MAP[selectedEngine].label;
             const imageUrl = renderStrokesForOcr(input);
             if (!imageUrl) {
               // Non-text stroke (divider or tiny speck): keep ink cleanly without sending to VLM
@@ -1421,15 +1442,22 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 const isMath =
                   localRes.isMathModel ||
                   (localRes.text.length <= 120 && detectMathExpression(localRes.text));
+                const correctedText = isMath
+                  ? localRes.text
+                  : applyPersonalLexiconCorrection(
+                      localRes.text,
+                      personalLexiconRef.current,
+                      (w) => isKnownLexiconWord(w),
+                    );
                 applyResolvedAiResult(
                   {
                     cluster_id: clusterId,
-                    recognized_text: localRes.text,
+                    recognized_text: correctedText,
                     context_type: isMath ? 'math' : 'word',
                     notes: `${metaLabel} offline (${Math.round(localRes.elapsedMs)} ms)`,
                     words: [
                       {
-                        text: localRes.text,
+                        text: correctedText,
                         stroke_ids: input.map((s) => s.id),
                         is_diagram: false,
                       },
@@ -1443,17 +1471,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               localFallbackError = localRes.truncatedByLength
                 ? `${metaLabel}: output troppo lungo per il tratto (scartato)`
                 : `${metaLabel}: ${describeEmptyOcrResult(localRes.rawText)}`;
+              fallbackOriginLabel = metaLabel;
             } catch (localErr) {
               if (isStaleRequest()) return;
               localFallbackError =
                 localErr instanceof Error && localErr.message
                   ? `${metaLabel}: ${localErr.message}`
                   : `${metaLabel}: errore lettura`;
+              fallbackOriginLabel = metaLabel;
             }
             if (localFallbackError && !isStaleRequest()) {
               setContextStatus(`${localFallbackError} · provo fallback locale…`);
             }
           } else {
+            fallbackOriginLabel = metaLabel;
             const hint = resolveFallbackNotice(
               selectedEngine,
               localEngineStatesRef.current[selectedEngine],
@@ -1464,12 +1495,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           }
         }
 
+        const withFallbackLabel = (base: string) =>
+          fallbackOriginLabel ? `${base} (fallback da ${fallbackOriginLabel})` : base;
+
         // 1) Local browser Web Handwriting API when supported (100% offline, zero API calls)
         const webRes = await recognizeWithWebHandwritingCandidates(
           input,
           inputKind,
           400,
           (w) => isKnownLexiconWord(w, personalLexiconRef.current),
+          recognitionLangRef.current,
         );
         if (isStaleRequest()) return;
         if (webRes) {
@@ -1478,22 +1513,29 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           } else {
             clusterAlternativesRef.current.delete(clusterId);
           }
+          const webText = webRes.isMath
+            ? webRes.text
+            : applyPersonalLexiconCorrection(
+                webRes.text,
+                personalLexiconRef.current,
+                (w) => isKnownLexiconWord(w),
+              );
           applyResolvedAiResult(
             {
               cluster_id: clusterId,
-              recognized_text: webRes.text,
+              recognized_text: webText,
               context_type: webRes.isMath ? 'math' : 'word',
               notes: 'Riconoscimento locale del browser',
               words: [
                 {
-                  text: webRes.text,
+                  text: webText,
                   stroke_ids: input.map((s) => s.id),
                   is_diagram: false,
                 },
               ],
               stroke_corrections: [],
             },
-            'Browser locale',
+            withFallbackLabel('Browser locale'),
           );
           return;
         }
@@ -1501,7 +1543,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         // 2) Built-in offline Int8 MLP + DTW + lexicon recognizer fallback (works on all browsers)
         const offlineRes = beautifyClusterWithGlyphs(
           input,
-          strengthRef.current,
+          targetStrength,
           undefined,
           refXHeight,
           personalLexiconRef.current,
@@ -1510,6 +1552,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         if (offlineRes.recognized.trim()) {
           const text = offlineRes.recognized.trim();
           clusterAlternativesRef.current.delete(clusterId);
+          if (targetStrength !== 'strong' && offlineRes.updates.length > 0) {
+            const ptsMap = new Map(offlineRes.updates.map((u) => [u.id, u.points]));
+            setStrokes((prev) =>
+              prev.map((s) => {
+                const nextPts = ptsMap.get(s.id);
+                if (!nextPts || s.deleted || s.autoSpawned) return s;
+                return { ...s, displayPoints: nextPts, isBeautified: true };
+              }),
+            );
+            historyRef.current.updateBeautifyClusterPoints(clusterId, ptsMap, []);
+            markDirty();
+          }
           applyResolvedAiResult(
             {
               cluster_id: clusterId,
@@ -1525,7 +1579,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               ],
               stroke_corrections: [],
             },
-            'Offline MLP',
+            withFallbackLabel('Offline MLP'),
           );
           return;
         }
@@ -1551,8 +1605,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
           if (latestAiRequestClusterIdRef.current === clusterId) {
             setEditableCluster(null);
+            const hasPrevNote =
+              isMergeUpdate && smartNotesRef.current.some((n) => n.clusterId === clusterId);
             setContextStatus(
-              isAbort ? 'Riconoscimento lento — tratto mantenuto' : `${msg} — tratto mantenuto`,
+              hasPrevNote
+                ? `${msg} — nota precedente non aggiornata`
+                : isAbort
+                  ? 'Riconoscimento lento — tratto mantenuto'
+                  : `${msg} — tratto mantenuto`,
             );
           }
         })
@@ -2988,7 +3048,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
         // Phase 2: Recognize strictly locally (downloaded WebGPU model or native browser API)
         if (useContextAi && activeStrength === 'strong' && changes.length > 0) {
-          requestClusterAiCorrection(clusterId, input, activeStrength, refXHeight);
+          requestClusterAiCorrection(
+            clusterId,
+            input,
+            activeStrength,
+            refXHeight,
+            mergeTargetId !== null,
+          );
         }
       }
       if (pendingClustersRef.current.size > 0) {

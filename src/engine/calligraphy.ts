@@ -2006,19 +2006,24 @@ function beautifyClusterInternal(
           if (accentAboveA || accentAboveB) {
             const baseIdx = accentAboveA ? i : j;
             const accIdx = accentAboveA ? j : i;
-            const baseGuess = classifyStrokeOffline(
+            const baseCands = classifyStrokeCandidates(
               deskewedStrokes[baseIdx].points,
               xHeight,
               baselineY,
+            ).slice(0, 3);
+            const vowelCand = baseCands.find(
+              (c, idx) =>
+                'aeiou'.includes(c.glyph) &&
+                (idx === 0 || c.score <= baseCands[0].score + 0.08),
             );
             const accPts = deskewedStrokes[accIdx].points;
-            if (baseGuess && 'aeiou'.includes(baseGuess.glyph)) {
+            if (vowelCand) {
               let accented: string | null = null;
-              if (baseGuess.glyph === 'a') accented = 'à';
-              else if (baseGuess.glyph === 'o') accented = 'ò';
-              else if (baseGuess.glyph === 'u') accented = 'ù';
-              else if (baseGuess.glyph === 'i') accented = 'ì';
-              else if (baseGuess.glyph === 'e') {
+              if (vowelCand.glyph === 'a') accented = 'à';
+              else if (vowelCand.glyph === 'o') accented = 'ò';
+              else if (vowelCand.glyph === 'u') accented = 'ù';
+              else if (vowelCand.glyph === 'i') accented = 'ì';
+              else if (vowelCand.glyph === 'e') {
                 const adx = accPts[accPts.length - 1].x - accPts[0].x;
                 const ady = accPts[accPts.length - 1].y - accPts[0].y;
                 // Grave goes down-right (`\`, adx*ady > 0); acute goes down-left or up-right (`/`, adx*ady < 0)
@@ -2528,7 +2533,7 @@ function beautifyClusterInternal(
                 minX: slot.splitSpec.minX,
                 maxX: slot.splitSpec.maxX,
                 h: by1 - by0,
-                isLetter: /^[a-zA-Zàèéìòù]$/.test(slot.glyph),
+                isLetter: /^[a-zA-ZàáèéìíòóùúÀÁÈÉÌÍÒÓÙÚ]$/.test(slot.glyph),
               };
             }
             let minX = Infinity;
@@ -2547,7 +2552,7 @@ function beautifyClusterInternal(
               minX,
               maxX,
               h: maxY - minY,
-              isLetter: /^[a-zA-Zàèéìòù]$/.test(slot.glyph),
+              isLetter: /^[a-zA-ZàáèéìíòóùúÀÁÈÉÌÍÒÓÙÚ]$/.test(slot.glyph),
             };
           })
           .sort((a, b) => a.minX - b.minX);
@@ -2639,7 +2644,7 @@ function beautifyClusterInternal(
           } else {
             const anyLaterLower = letterSlots
               .slice(1)
-              .some((m) => /[a-zàèéìòù]/.test(extSlots[m.slotIdx].glyph));
+              .some((m) => /[a-zàáèéìíòóùú]/.test(extSlots[m.slotIdx].glyph));
 
             for (let li = 0; li < letterSlots.length; li++) {
               const m = letterSlots[li];
@@ -3294,7 +3299,7 @@ export function synthesizeClusterWordsFromAi(
 
     let wordText = span.text.trim();
     // Mixed-case plausibility guard against VLM glitches like "POMee", "soIe", "cAsa", "CoMe", "aI"
-    if (/^[A-Za-zÀ-ÿ]{2,}$/.test(wordText) && /[A-Z]/.test(wordText) && /[a-z]/.test(wordText)) {
+    if (/^\p{L}{2,}$/u.test(wordText) && /\p{Lu}/u.test(wordText) && /\p{Ll}/u.test(wordText)) {
       const upperIndices: number[] = [];
       for (let ci = 0; ci < wordText.length; ci++) {
         if (/[A-Z]/.test(wordText[ci])) upperIndices.push(ci);

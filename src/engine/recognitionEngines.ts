@@ -199,7 +199,7 @@ export function isModelDtypeCachedComplete(
     }
   }
 
-  if (matched.size < expectedFiles) return false;
+  if (matched.size < Math.min(expectedFiles, REQUIRED_ONNX_COMPONENTS.length * 2)) return false;
   for (const component of REQUIRED_ONNX_COMPONENTS) {
     const graphSuffix = `/${component}_${dtype}.onnx`;
     const dataToken = `/${component}_${dtype}.onnx_data`;

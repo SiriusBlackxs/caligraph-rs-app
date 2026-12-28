@@ -260,7 +260,7 @@ export function buildSmartNoteFromCluster(
 
   // Normalize vertical span by letter-zone structure so x-height-only words ("casa")
   // and tall words ("TRATTO", "giallo") produce consistent visual sizing.
-  const hasAscOrCap = /[bdfhkltA-ZÀ-Ü0-9?!]/.test(cleaned);
+  const hasAscOrCap = /[bdfhklt\p{Lu}0-9?!]/u.test(cleaned);
   const hasDesc = /[fgjpqy]/.test(cleaned);
   const zoneFactor = isMath
     ? 1.55

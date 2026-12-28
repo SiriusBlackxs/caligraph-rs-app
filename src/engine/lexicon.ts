@@ -295,7 +295,7 @@ const RAW_WORDS =
   'voglio voi volano volare volante volere volgere volo volontà volpe volta volte ' +
   'voltare volto volume votare voto vuoto ' +
   'zaino zampa zanzara zappa zattera zebra zero zia zio zitto zoccolo zolfo zolla zona zone zucchero zuppa ' +
-  'perche cioe gia piu puo cosi finche poiche citta caffe ' +
+  'è può cioè perchè perche cioe gia piu puo cosi finche poiche citta caffe ' +
   'about above across after again against almost alone along already also always among another answer ' +
   'any around away back balance because become been before began begin behind being below between ' +
   'beyond black blue board body book both box bring build built business call came care carry case ' +
@@ -349,7 +349,7 @@ const LEXICON_WORDS: ReadonlySet<string> = new Set(
   RAW_WORDS.trim().split(/\s+/).filter(Boolean),
 );
 
-const ITALIAN_ELISION_PREFIX_RE = /^(?:l|d|c|s|m|t|v|n|gl|un|dell|all|nell|sull|dall|quell|quest|bell|buon|sant)['’]/i;
+const ITALIAN_ELISION_PREFIX_RE = /^(?:l|d|c|s|m|t|v|n|gl|un|dell|all|nell|sull|dall|quell|quest|bell|buon|sant|qual|po|tutt|nessun|ciascun|dov|com|anch|quant|ch|nient)['’]/i;
 
 function hasWordInDictionaries(word: string, extraWords?: ReadonlySet<string>): boolean {
   if (LEXICON_WORDS.has(word)) return true;
@@ -363,9 +363,10 @@ function hasWordInDictionaries(word: string, extraWords?: ReadonlySet<string>): 
  */
 export function isKnownLexiconWord(rawWord: string, extraWords?: ReadonlySet<string>): boolean {
   const cleaned = rawWord
+    .normalize('NFC')
     .trim()
     .toLowerCase()
-    .replace(/^[^a-zàèéìòù]+|[^a-zàèéìòù]+$/g, '');
+    .replace(/^[^a-zàáèéìíòóùú]+|[^a-zàáèéìíòóùú]+$/g, '');
   if (!cleaned) return false;
   if (hasWordInDictionaries(cleaned, extraWords)) return true;
   const stripped = cleaned.replace(ITALIAN_ELISION_PREFIX_RE, '');
@@ -424,7 +425,18 @@ function isLowerLetter(ch: string): boolean {
   if (ch.length !== 1) return false;
   const code = ch.charCodeAt(0);
   if (code >= 97 && code <= 122) return true;
-  return ch === 'à' || ch === 'è' || ch === 'é' || ch === 'ì' || ch === 'ò' || ch === 'ù';
+  return (
+    ch === 'à' ||
+    ch === 'á' ||
+    ch === 'è' ||
+    ch === 'é' ||
+    ch === 'ì' ||
+    ch === 'í' ||
+    ch === 'ò' ||
+    ch === 'ó' ||
+    ch === 'ù' ||
+    ch === 'ú'
+  );
 }
 
 function isUpperLetter(ch: string): boolean {

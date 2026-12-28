@@ -24,14 +24,20 @@ import {
   detectMathExpression,
   findPreviousLineContext,
   hasErraticMixedCase,
+  isLikelyNonTextStroke,
+  normalizeMathExpression,
+  rankInkCandidates,
   rdpSimplifyPoints,
 } from './digitalInk';
 import { computeOcrCanvasLayout } from './localOcrClient';
 import { sanitizeWebHint } from './webHandwriting';
 import { decodeWordFromCandidates, isKnownLexiconWord } from './lexicon';
+import { applyPersonalLexiconCorrection } from './personalLexicon';
 import { sanitizeStrokeArray } from './librarySchema';
 import { searchNotebooks } from './search';
-import type { Notebook, StrokePoint } from './types';
+import { HistoryStack } from './history';
+import { buildXoppXml, encodeXoppGzip, importXoppGzip } from './xopp';
+import type { CanvasStroke, Notebook, SmartNote, StrokePoint } from './types';
 
 function pt(x: number, y: number, t_s = 0): StrokePoint {
   return { x, y, pressure: 0.5, t_s };
@@ -410,4 +416,175 @@ test('audit fixes: personal lexicon + elisions, librarySchema shape/semanticHint
   const hits = searchNotebooks([nb], 'città');
   assert.equal(hits.length, 1);
   assert.ok(hits[0].snippet.includes('citta\u0300 bellissima'));
+});
+
+test('audit round 2: OCR layout non-negative offsets, cursive non-divider, math/LaTeX edge cases, personalLexicon fuzzy correction', () => {
+  // Ultra-wide & ultra-tall clusters never clip with negative offsets
+  for (const [w, h] of [
+    [4000, 80],
+    [120, 1200],
+    [6000, 200],
+    [900, 900],
+  ]) {
+    const layout = computeOcrCanvasLayout(w, h, 1008, 392);
+    assert.ok(layout.offsetX >= 0, `offsetX negative for ${w}x${h}: ${layout.offsetX}`);
+    assert.ok(layout.offsetY >= 0, `offsetY negative for ${w}x${h}: ${layout.offsetY}`);
+    assert.ok(layout.outW <= 1008);
+    assert.ok(layout.outH <= 392);
+    assert.ok(layout.offsetX + w * layout.scale <= layout.outW + 0.01);
+    assert.ok(layout.offsetY + h * layout.scale <= layout.outH + 0.01);
+  }
+
+  // Straight horizontal line is divider; wavy single-stroke cursive word is kept
+  const flatLine = [{ points: [pt(0, 50), pt(120, 51), pt(240, 50)] }];
+  assert.equal(isLikelyNonTextStroke(flatLine), true);
+  const cursiveWord = [
+    {
+      points: Array.from({ length: 30 }, (_, i) =>
+        pt(i * 8, 50 + Math.sin(i * 1.1) * 14, i * 0.01),
+      ),
+    },
+  ];
+  assert.equal(isLikelyNonTextStroke(cursiveWord), false);
+
+  // × and ÷ are not treated as letters in mixed-case check
+  assert.equal(hasErraticMixedCase('a×b'), false);
+  assert.equal(hasErraticMixedCase('x÷y'), false);
+
+  // Prose slashes and units rejected as math; real math stays math
+  assert.equal(detectMathExpression('uomo/donna'), false);
+  assert.equal(detectMathExpression('si/no'), false);
+  assert.equal(detectMathExpression('on/off'), false);
+  assert.equal(detectMathExpression('2m'), false);
+  assert.equal(detectMathExpression('5s'), false);
+  assert.equal(detectMathExpression('10g'), false);
+  assert.equal(detectMathExpression('4K'), false);
+  assert.equal(detectMathExpression('5G'), false);
+  assert.equal(detectMathExpression('12V'), false);
+  assert.equal(detectMathExpression('100W'), false);
+  assert.equal(detectMathExpression('5x'), true);
+  assert.equal(detectMathExpression('2x^2'), true);
+
+  // Mixed-case distinct variables across '=' preserved
+  assert.equal(normalizeMathExpression('cos(x) = X'), 'cos(x) = X');
+  assert.equal(normalizeMathExpression('2x+5X'), '2x+5x');
+
+  // Punctuated known words still receive lexicon boost
+  const ranked = rankInkCandidates(
+    ['xzqwk,', 'ciao,'],
+    [{ points: [pt(0, 0), pt(40, 20)] }],
+    (w) => isKnownLexiconWord(w),
+  );
+  assert.equal(ranked?.text, 'ciao,');
+
+  // LaTeX nested fractions, nth roots, nested braces, subscripts i/n, hyphenated words, scientific notation, file_1
+  assert.equal(latexToReadableMath('well-known'), 'well-known');
+  assert.equal(latexToReadableMath('1e-5'), '1e-5');
+  assert.equal(latexToReadableMath('\\frac{\\frac{1}{2}}{3}'), '(1/2)/3');
+  assert.equal(latexToReadableMath('\\sqrt[3]{x}'), '∛x');
+  assert.equal(latexToReadableMath('\\sqrt[5]{y+1}'), '⁵√(y + 1)');
+  assert.equal(latexToReadableMath('a_{i} + b_{n}'), 'aᵢ + bₙ');
+  assert.equal(cleanLocalModelOutput('file_1', false), 'file_1');
+  assert.equal(cleanLocalModelOutput('non c’è testo', false), '');
+  assert.equal(cleanLocalModelOutput('<s>Ciao<|im_end|>', false), 'Ciao');
+
+  // Italian core words, extended elisions, NFD normalization, personal lexicon fuzzy correction
+  assert.equal(isKnownLexiconWord('è'), true);
+  assert.equal(isKnownLexiconWord('può'), true);
+  assert.equal(isKnownLexiconWord('cioè'), true);
+  assert.equal(isKnownLexiconWord('perchè'), true);
+  assert.equal(isKnownLexiconWord("qual'cosa"), true);
+  assert.equal(isKnownLexiconWord("tutt'altro"), true);
+  assert.equal(isKnownLexiconWord('citta\u0300'), true);
+  const personal = new Set(['caligrafo']);
+  assert.equal(applyPersonalLexiconCorrection('Caligrafe oggi', personal), 'Caligrafo oggi');
+  assert.equal(applyPersonalLexiconCorrection('f(x) = Caligrafe', personal), 'f(x) = Caligrafe');
+});
+
+test('audit round 2: XOPP export options, angleRad and <image> round-trip, and HistoryStack multi-entry update', async () => {
+  const srcStroke: CanvasStroke = {
+    id: 10,
+    clusterId: 7,
+    mode: 'calligraphy',
+    tool: 'pen',
+    color: '#111111',
+    baseWidth: 2,
+    rawPoints: [pt(10, 10), pt(50, 20)],
+    displayPoints: [pt(10, 10), pt(50, 20)],
+    isBeautified: true,
+    deleted: false,
+    usedSyntheticPressure: false,
+  };
+  const autoStroke: CanvasStroke = {
+    ...srcStroke,
+    id: 11,
+    autoSpawned: true,
+    isBeautified: true,
+  };
+  const note: SmartNote = {
+    id: 1,
+    clusterId: 7,
+    text: 'Salve',
+    x: 20,
+    y: 30,
+    fontSize: 32,
+    maxWidth: 160,
+    angleRad: 0.12,
+    color: '#111111',
+    sourceStrokeIds: [10],
+  };
+
+  // In weak / showOriginalInk mode, keep ink strokes and suppress replaced SmartNote
+  const weakXml = buildXoppXml([srcStroke, autoStroke], 'paper', [note], undefined, {
+    strength: 'weak',
+    showOriginalInk: false,
+  });
+  assert.ok(weakXml.includes('<stroke '));
+  assert.ok(!weakXml.includes('>Salve</text>'));
+
+  // In strong mode without showOriginalInk, hide source + autoSpawned strokes and export SmartNote with angle
+  const strongXml = buildXoppXml([srcStroke, autoStroke], 'paper', [note], undefined, {
+    strength: 'strong',
+    showOriginalInk: false,
+  });
+  assert.ok(!strongXml.includes('<stroke '));
+  assert.ok(strongXml.includes('angle="0.1200"'));
+  assert.ok(strongXml.includes('>Salve</text>'));
+
+  // Round-trip angleRad + PNG <image> background
+  const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const gz = encodeXoppGzip([srcStroke], 'paper', [note], `data:image/png;base64,${tinyPngB64}`, {
+    strength: 'strong',
+    showOriginalInk: false,
+  });
+  const imported = importXoppGzip(gz);
+  assert.equal(imported.pages.length, 1);
+  assert.equal(imported.pages[0].smartNotes[0]?.angleRad, 0.12);
+  assert.ok(imported.pages[0].backgroundImage?.startsWith('data:image/png;base64,'));
+
+  // HistoryStack updates ALL matching beautify_cluster entries
+  const stack = new HistoryStack();
+  stack.push({
+    type: 'beautify_cluster',
+    clusterId: 5,
+    changes: [{ id: 1, rawPoints: [pt(0, 0)], beautifiedPoints: [pt(1, 1)] }],
+  });
+  stack.push({
+    type: 'beautify_cluster',
+    clusterId: 5,
+    changes: [{ id: 2, rawPoints: [pt(5, 5)], beautifiedPoints: [pt(6, 6)] }],
+  });
+  const updated = new Map<number, StrokePoint[]>([
+    [1, [pt(10, 10)]],
+    [2, [pt(20, 20)]],
+  ]);
+  stack.updateBeautifyClusterPoints(5, updated);
+  const a2 = stack.popUndo();
+  const a1 = stack.popUndo();
+  assert.equal(a2?.type, 'beautify_cluster');
+  assert.equal(a1?.type, 'beautify_cluster');
+  if (a2?.type === 'beautify_cluster' && a1?.type === 'beautify_cluster') {
+    assert.deepEqual(a2.changes[0].beautifiedPoints, [pt(20, 20)]);
+    assert.deepEqual(a1.changes[0].beautifiedPoints, [pt(10, 10)]);
+  }
 });

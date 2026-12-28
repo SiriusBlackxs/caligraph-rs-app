@@ -100,7 +100,13 @@ function configureWasmRuntime(mode: 'webgpu' | 'wasm') {
   } | undefined;
   const ortVer = onnxEnv?.versions?.web;
   if (!ortVer || !onnxEnv?.wasm) return;
-  const prefix = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ortVer}/dist/`;
+  const origin =
+    typeof self !== 'undefined' && self.location?.origin && self.location.origin !== 'null'
+      ? self.location.origin
+      : '';
+  const prefix = origin
+    ? `${origin}/ort/`
+    : `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ortVer}/dist/`;
   const suffix = mode === 'wasm' ? '' : '.asyncify';
   onnxEnv.wasm.wasmPaths = {
     mjs: `${prefix}ort-wasm-simd-threaded${suffix}.mjs`,

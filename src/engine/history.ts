@@ -51,7 +51,6 @@ export class HistoryStack {
         if (spawnedStrokes !== undefined) {
           action.spawnedStrokes = spawnedStrokes;
         }
-        return;
       }
     }
   }

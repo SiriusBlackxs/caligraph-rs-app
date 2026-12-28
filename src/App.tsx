@@ -788,6 +788,7 @@ export default function App() {
           title: `Pagina ${idx + 1}`,
           strokes: pg.strokes,
           smartNotes: pg.smartNotes,
+          ...(pg.backgroundImage ? { backgroundImage: pg.backgroundImage } : {}),
         }));
         const importedTitle = sanitizeNotebookTitle(
           file.name.replace(/\.(xopp|xoj|xml)$/i, ''),
@@ -837,6 +838,10 @@ export default function App() {
         activeNotebook.pages,
         activeNotebook.background,
         activeNotebook.title,
+        {
+          showOriginalInk: activeNotebook.showOriginalInk,
+          strength: activeNotebook.strength,
+        },
       );
       const blob = new Blob([new Uint8Array(gz)], { type: 'application/gzip' });
       const url = URL.createObjectURL(blob);
@@ -850,7 +855,14 @@ export default function App() {
     } catch {
       showNotice('Errore durante esportazione .xopp', { level: 'error', persistent: true });
     }
-  }, [activeNotebook.background, activeNotebook.pages, activeNotebook.title, showNotice]);
+  }, [
+    activeNotebook.background,
+    activeNotebook.pages,
+    activeNotebook.showOriginalInk,
+    activeNotebook.strength,
+    activeNotebook.title,
+    showNotice,
+  ]);
 
   const handleExportBackup = useCallback(() => {
     try {

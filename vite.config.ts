@@ -62,9 +62,23 @@ export default defineConfig(() => {
             '**/assets/RustSourcesView*.js',
             '**/assets/ort-wasm*.wasm',
           ],
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ort\//],
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           runtimeCaching: [
+            {
+              urlPattern: /\/ort\/ort-wasm-simd-threaded(?:\.asyncify)?\.(?:mjs|wasm)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'ort-wasm-runtime-cache',
+                expiration: {
+                  maxEntries: 6,
+                  maxAgeSeconds: 60 * 60 * 24 * 90,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /\/assets\/(?:pdf\.worker\.min|localOcr\.worker|exportMedia|html2canvas|RustSourcesView).*\.(?:js|mjs)$/i,
               handler: 'CacheFirst',

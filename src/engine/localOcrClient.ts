@@ -111,6 +111,7 @@ function cloneStates(src: LocalEngineStates): LocalEngineStates {
 
 let worker: Worker | null = null;
 let workerRuntimeMode: 'webgpu' | 'wasm' | null = null;
+let sessionLightOnPreferCpu: boolean | null = null;
 let requestCounter = 1;
 const pending = new Map<number, PendingRequest>();
 const pendingRecognizePayloads = new Map<number, { imageDataUrl: string; language: 'it' | 'en' }>();
@@ -206,7 +207,7 @@ function ensureWorker(mode?: 'webgpu' | 'wasm'): Worker {
       workerRuntimeMode = device;
       const isCached = typeof data.isCached === 'boolean' ? data.isCached : undefined;
       if (engineId === 'lighton') {
-        writeLightOnPreferCpu(device === 'wasm');
+        sessionLightOnPreferCpu = device === 'wasm';
       }
       updateEngineState(engineId, {
         status: 'ready',
@@ -228,7 +229,8 @@ function ensureWorker(mode?: 'webgpu' | 'wasm'): Worker {
       const reason = typeof data.reason === 'string' ? data.reason : 'load_failed';
       const origPending = pending.get(reqId);
       const origPayload = pendingRecognizePayloads.get(reqId);
-      writeLightOnPreferCpu(true);
+      // Session-only CPU fallback so transient WebGPU glitches don't permanently lock future sessions
+      sessionLightOnPreferCpu = true;
       terminateWorkerInstance();
 
       // Reject any other unrelated pending requests from the terminated worker
@@ -306,6 +308,16 @@ function ensureWorker(mode?: 'webgpu' | 'wasm'): Worker {
               warning: note,
             });
             origPending.resolve({ device: 'wasm' });
+          } else {
+            // Original request was cancelled while restarting; leave engine ready on CPU
+            updateEngineState('lighton', {
+              status: 'ready',
+              progress: 100,
+              device: 'wasm',
+              statusText: formatReadyStatusText('wasm'),
+              error: undefined,
+              warning: note,
+            });
           }
         },
         reject: (err) => {
@@ -575,9 +587,10 @@ export async function loadLocalEngine(
   }
   const preferCpu =
     engineId === 'lighton'
-      ? (options?.preferCpu ?? readLightOnPreferCpu())
+      ? (options?.preferCpu ?? sessionLightOnPreferCpu ?? readLightOnPreferCpu())
       : false;
   if (engineId === 'lighton' && options?.preferCpu !== undefined) {
+    sessionLightOnPreferCpu = options.preferCpu;
     writeLightOnPreferCpu(options.preferCpu);
   }
   if (states[engineId].status === 'ready' || states[engineId].status === 'running') {
@@ -617,6 +630,7 @@ export async function loadLocalEngine(
 
 export async function switchLightOnDevice(device: 'webgpu' | 'wasm'): Promise<void> {
   const preferCpu = device === 'wasm';
+  sessionLightOnPreferCpu = preferCpu;
   writeLightOnPreferCpu(preferCpu);
   const current = states.lighton.status;
   if (current === 'running' || current === 'loading') {
@@ -806,25 +820,32 @@ export function computeOcrCanvasLayout(
   const targetGlyphH = aspect >= 1.35 ? 124 : 168;
   const estScale = Math.max(0.32, Math.min(2.6, targetGlyphH / spanY));
   const estPadOut = Math.max(30, Math.min(56, Math.round(Math.min(spanX, spanY) * estScale * 0.30)));
+  const maxAllowedW = Math.max(140, Math.floor(maxWidth / 28) * 28);
+  const maxAllowedH = Math.max(112, Math.floor(maxHeight / 28) * 28);
 
-  const capScaleW = (maxWidth - estPadOut * 2) / spanX;
-  const capScaleH = (maxHeight - estPadOut * 2) / spanY;
-  const scale = Math.max(0.28, Math.min(2.6, targetGlyphH / spanY, capScaleW, capScaleH));
+  const capScaleW = Math.max(0.01, (maxAllowedW - estPadOut * 2) / spanX);
+  const capScaleH = Math.max(0.01, (maxAllowedH - estPadOut * 2) / spanY);
+  const fitCap = Math.min(capScaleW, capScaleH);
+  const desiredScale = Math.max(0.28, Math.min(2.6, targetGlyphH / spanY));
+  const scale = Math.min(desiredScale, fitCap);
 
   const renderedGlyphW = spanX * scale;
   const renderedGlyphH = spanY * scale;
-  const padOut = Math.max(
+  const preferredPad = Math.max(
     30,
     Math.min(56, Math.round(Math.min(renderedGlyphW, renderedGlyphH) * 0.30)),
   );
+  const maxPadW = Math.max(0, Math.floor((maxAllowedW - safeSpanX * scale) * 0.5));
+  const maxPadH = Math.max(0, Math.floor((maxAllowedH - safeSpanY * scale) * 0.5));
+  const padOut = Math.min(preferredPad, maxPadW, maxPadH);
 
   // Align strictly to Pixtral's 28px merged patch grid (zero aspect-ratio stretching).
   const align28 = (v: number, minV: number, maxV: number) =>
     Math.max(minV, Math.min(maxV, Math.ceil(v / 28) * 28));
-  const outW = align28(renderedGlyphW + padOut * 2, 140, Math.floor(maxWidth / 28) * 28);
-  const outH = align28(renderedGlyphH + padOut * 2, 112, Math.floor(maxHeight / 28) * 28);
-  const offsetX = (outW - safeSpanX * scale) * 0.5;
-  const offsetY = (outH - safeSpanY * scale) * 0.5;
+  const outW = align28(safeSpanX * scale + padOut * 2, 140, maxAllowedW);
+  const outH = align28(safeSpanY * scale + padOut * 2, 112, maxAllowedH);
+  const offsetX = Math.max(0, (outW - safeSpanX * scale) * 0.5);
+  const offsetY = Math.max(0, (outH - safeSpanY * scale) * 0.5);
 
   // Empirically tuned pen thickness (~3.1% of rendered glyph height) for LightOnOCR-3:
   // thicker strokes (5-7px) close tight gaps like I+A into H/CHAD, while ~3% keeps every letter distinct.
