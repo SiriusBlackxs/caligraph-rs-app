@@ -33,7 +33,7 @@ import type {
 import {
   createSelectiveSaveCache,
   invalidateSelectiveSaveCache,
-  loadLibraryFromIdb,
+  loadLibraryFromIdbDetailed,
   saveLibrarySelectiveToIdb,
   seedSelectiveSaveCache,
 } from './engine/storageDb';
@@ -337,9 +337,17 @@ export default function App() {
   // Hydrate once from IndexedDB (auto-migrating from localStorage if empty)
   useEffect(() => {
     let cancelled = false;
-    loadLibraryFromIdb().then((rawIdb) => {
+    loadLibraryFromIdbDetailed().then((res) => {
       if (cancelled) return;
-      const restored = rawIdb ? parseSavedLibraryPayload(rawIdb) : null;
+      if (res.status === 'error') {
+        // Do not mark IDB ready on read error so autosaves cannot wipe an existing library
+        showNotice('Impossibile leggere i quaderni locali: riapri la pagina o esporta un backup', {
+          level: 'error',
+          persistent: true,
+        });
+        return;
+      }
+      const restored = res.data ? parseSavedLibraryPayload(res.data) : null;
       if (restored && !userEditedBeforeIdbRef.current) {
         historyRef.current.clear();
         seedSelectiveSaveCache(saveCacheRef.current, restored.notebooks);
@@ -355,7 +363,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [showNotice]);
 
   const saveSchedulerRef = useRef<ReturnType<typeof createSaveScheduler<SavedLibraryV2>> | null>(
     null,
@@ -604,7 +612,7 @@ export default function App() {
     historyRef.current.clear();
     setNotebooks((prev) =>
       prev.map((nb) =>
-        nb.id === activeNotebook.id
+        nb.id === activeNotebook.id && nb.pages.length < MAX_PAGES_PER_NOTEBOOK
           ? {
               ...nb,
               updatedAt: Date.now(),
@@ -624,6 +632,7 @@ export default function App() {
   const handleDeletePage = useCallback(
     (pageId: string) => {
       if (activeNotebook.pages.length <= 1) return;
+      markUserEdited();
       const nextPages = activeNotebook.pages.filter((p) => p.id !== pageId);
       setNotebooks((prev) =>
         prev.map((nb) =>
@@ -638,7 +647,7 @@ export default function App() {
         setDocGeneration((g) => g + 1);
       }
     },
-    [activeNotebook.id, activeNotebook.pages, activePage.id, activePageIndex],
+    [activeNotebook.id, activeNotebook.pages, activePage.id, activePageIndex, markUserEdited],
   );
 
   const handleImportPdfFile = useCallback(
@@ -677,20 +686,32 @@ export default function App() {
           backgroundImage: pg.dataUrl,
         }));
         const title = sanitizeNotebookTitle(file.name.replace(/\.pdf$/i, ''), 'PDF annotato');
-        setNotebooks((prev) => [
-          ...prev,
-          {
-            id: nbId,
-            title,
-            updatedAt: Date.now(),
-            background: 'paper',
-            mode: 'freehand',
-            strength: 'weak',
-            noteStyle: 'caveat',
-            showOriginalInk: false,
-            pages,
-          },
-        ]);
+        let inserted = false;
+        setNotebooks((prev) => {
+          if (prev.length >= MAX_NOTEBOOKS) return prev;
+          inserted = true;
+          return [
+            ...prev,
+            {
+              id: nbId,
+              title,
+              updatedAt: Date.now(),
+              background: 'paper',
+              mode: 'freehand',
+              strength: 'weak',
+              noteStyle: 'caveat',
+              showOriginalInk: false,
+              pages,
+            },
+          ];
+        });
+        if (!inserted) {
+          showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+            level: 'error',
+            persistent: true,
+          });
+          return;
+        }
         setActiveNotebookId(nbId);
         setActivePageId(pages[0].id);
         setDocGeneration((g) => g + 1);
@@ -755,20 +776,32 @@ export default function App() {
           file.name.replace(/\.(xopp|xoj|xml)$/i, ''),
           'Importato',
         );
-        setNotebooks((prev) => [
-          ...prev,
-          {
-            id: nbId,
-            title: importedTitle,
-            updatedAt: Date.now(),
-            background: doc.background,
-            mode: 'freehand',
-            strength: 'weak',
-            noteStyle: 'caveat',
-            showOriginalInk: false,
-            pages: importedPages,
-          },
-        ]);
+        let inserted = false;
+        setNotebooks((prev) => {
+          if (prev.length >= MAX_NOTEBOOKS) return prev;
+          inserted = true;
+          return [
+            ...prev,
+            {
+              id: nbId,
+              title: importedTitle,
+              updatedAt: Date.now(),
+              background: doc.background,
+              mode: 'freehand',
+              strength: 'weak',
+              noteStyle: 'caveat',
+              showOriginalInk: false,
+              pages: importedPages,
+            },
+          ];
+        });
+        if (!inserted) {
+          showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+            level: 'error',
+            persistent: true,
+          });
+          return;
+        }
         setActiveNotebookId(nbId);
         setActivePageId(importedPages[0].id);
         setAiPayloads([]);
@@ -811,29 +844,33 @@ export default function App() {
   }, [activeNotebook.background, activeNotebook.pages, activeNotebook.title, showNotice]);
 
   const handleExportBackup = useCallback(() => {
-    const snapshot: SavedLibraryV2 = {
-      activeNotebookId: activeNotebook.id,
-      activePageId: activePage.id,
-      contextAiEnabled,
-      settleDelayMs,
-      notebooks: notebooks.map((nb) => ({
-        ...nb,
-        pages: nb.pages.map((pg) => ({
-          ...pg,
-          strokes: pg.strokes.filter((s) => !s.deleted),
+    try {
+      const snapshot: SavedLibraryV2 = {
+        activeNotebookId: activeNotebook.id,
+        activePageId: activePage.id,
+        contextAiEnabled,
+        settleDelayMs,
+        notebooks: notebooks.map((nb) => ({
+          ...nb,
+          pages: nb.pages.map((pg) => ({
+            ...pg,
+            strokes: pg.strokes.filter((s) => !s.deleted),
+          })),
         })),
-      })),
-    };
-    const blob = new Blob([JSON.stringify(snapshot)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `caligraph-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showNotice(`Backup esportato (${notebooks.length} quaderni)`);
+      };
+      const blob = new Blob([JSON.stringify(snapshot)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `caligraph-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showNotice(`Backup esportato (${notebooks.length} quaderni)`);
+    } catch {
+      showNotice('Errore durante creazione del backup JSON', { level: 'error', persistent: true });
+    }
   }, [activeNotebook.id, activePage.id, contextAiEnabled, notebooks, settleDelayMs, showNotice]);
 
   const handleImportBackup = useCallback(

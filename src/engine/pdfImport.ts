@@ -42,7 +42,7 @@ export async function renderPdfFileToImages(
       const page = await pdf.getPage(pageNum);
       const baseViewport = page.getViewport({ scale: 1 });
       const longest = Math.max(baseViewport.width, baseViewport.height, 1);
-      const scale = Math.min(2.0, Math.max(0.75, maxEdgePx / longest));
+      const scale = Math.min(2.0, Math.max(0.05, maxEdgePx / longest));
       const viewport = page.getViewport({ scale });
 
       const canvas = document.createElement('canvas');

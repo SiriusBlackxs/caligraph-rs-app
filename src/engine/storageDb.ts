@@ -128,14 +128,17 @@ function openLibraryDb(): Promise<IDBDatabase | null> {
   return dbPromise;
 }
 
-function idbGet<T>(store: IDBObjectStore, key: IDBValidKey): Promise<T | undefined> {
+function idbGetDetailed<T>(
+  store: IDBObjectStore,
+  key: IDBValidKey,
+): Promise<{ ok: boolean; value: T | undefined }> {
   return new Promise((resolve) => {
     try {
       const req = store.get(key);
-      req.onsuccess = () => resolve(req.result as T | undefined);
-      req.onerror = () => resolve(undefined);
+      req.onsuccess = () => resolve({ ok: true, value: req.result as T | undefined });
+      req.onerror = () => resolve({ ok: false, value: undefined });
     } catch {
-      resolve(undefined);
+      resolve({ ok: false, value: undefined });
     }
   });
 }
@@ -166,15 +169,28 @@ function buildMetaV3(payload: PersistedLibraryShape): PersistedMetaV3 {
   };
 }
 
-export async function loadLibraryFromIdb<T = unknown>(): Promise<T | null> {
+export interface IdbLoadResult<T> {
+  status: 'ok' | 'empty' | 'error';
+  data: T | null;
+}
+
+export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoadResult<T>> {
+  if (typeof indexedDB === 'undefined') {
+    return { status: 'empty', data: null };
+  }
   const db = await openLibraryDb();
-  if (!db) return null;
+  if (!db) return { status: 'error', data: null };
   try {
     const tx = db.transaction(STORE_NAME, 'readonly');
     const store = tx.objectStore(STORE_NAME);
-    const meta = await idbGet<PersistedMetaV3>(store, META_KEY_V3);
+    const metaRes = await idbGetDetailed<PersistedMetaV3>(store, META_KEY_V3);
+    if (!metaRes.ok) {
+      return { status: 'error', data: null };
+    }
+    const meta = metaRes.value;
 
     if (meta && meta.version === 3 && Array.isArray(meta.notebooks)) {
+      let anyReadFailed = false;
       const hydratedNotebooks: Notebook[] = await Promise.all(
         meta.notebooks
           .filter((nb): nb is PersistedMetaNotebookV3 => Boolean(nb) && Array.isArray(nb.pages))
@@ -183,12 +199,17 @@ export async function loadLibraryFromIdb<T = unknown>(): Promise<T | null> {
               nb.pages
                 .filter((pg): pg is PersistedMetaPageV3 => Boolean(pg) && typeof pg.id === 'string')
                 .map(async (pg) => {
-                  const [storedStrokes, storedBg] = await Promise.all([
-                    idbGet<CanvasStroke[]>(store, PAGE_STROKES_PREFIX + pg.id),
+                  const [strokesRes, bgRes] = await Promise.all([
+                    idbGetDetailed<CanvasStroke[]>(store, PAGE_STROKES_PREFIX + pg.id),
                     pg.hasBackgroundImage
-                      ? idbGet<string>(store, PAGE_BG_PREFIX + pg.id)
-                      : Promise.resolve(undefined),
+                      ? idbGetDetailed<string>(store, PAGE_BG_PREFIX + pg.id)
+                      : Promise.resolve({ ok: true, value: undefined }),
                   ]);
+                  if (!strokesRes.ok || !bgRes.ok) {
+                    anyReadFailed = true;
+                  }
+                  const storedStrokes = strokesRes.value;
+                  const storedBg = bgRes.value;
                   return {
                     id: pg.id,
                     title: pg.title,
@@ -213,21 +234,38 @@ export async function loadLibraryFromIdb<T = unknown>(): Promise<T | null> {
             };
           }),
       );
+      if (anyReadFailed) {
+        return { status: 'error', data: null };
+      }
       return {
-        activeNotebookId: meta.activeNotebookId,
-        activePageId: meta.activePageId,
-        contextAiEnabled: meta.contextAiEnabled,
-        settleDelayMs: meta.settleDelayMs,
-        notebooks: hydratedNotebooks,
-      } as T;
+        status: 'ok',
+        data: {
+          activeNotebookId: meta.activeNotebookId,
+          activePageId: meta.activePageId,
+          contextAiEnabled: meta.contextAiEnabled,
+          settleDelayMs: meta.settleDelayMs,
+          notebooks: hydratedNotebooks,
+        } as T,
+      };
     }
 
     // Seamless fallback for existing v2 single-key IndexedDB libraries
-    const legacy = await idbGet<T>(store, LEGACY_LIBRARY_KEY);
-    return legacy ?? null;
+    const legacyRes = await idbGetDetailed<T>(store, LEGACY_LIBRARY_KEY);
+    if (!legacyRes.ok) {
+      return { status: 'error', data: null };
+    }
+    if (legacyRes.value) {
+      return { status: 'ok', data: legacyRes.value };
+    }
+    return { status: 'empty', data: null };
   } catch {
-    return null;
+    return { status: 'error', data: null };
   }
+}
+
+export async function loadLibraryFromIdb<T = unknown>(): Promise<T | null> {
+  const res = await loadLibraryFromIdbDetailed<T>();
+  return res.data;
 }
 
 export async function saveLibrarySelectiveToIdb(
@@ -288,6 +326,8 @@ export async function saveLibrarySelectiveToIdb(
         store.delete(PAGE_STROKES_PREFIX + deadId);
         store.delete(PAGE_BG_PREFIX + deadId);
       }
+      // Remove legacy v2 monolithic entry once V3 metadata is written so quota isn't doubled
+      store.delete(LEGACY_LIBRARY_KEY);
 
       tx.oncomplete = () => {
         cache.pageIds = nextPageIds;

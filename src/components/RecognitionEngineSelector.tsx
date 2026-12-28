@@ -16,6 +16,7 @@ import {
 import {
   RECOGNITION_ENGINES,
   RECOGNITION_ENGINE_MAP,
+  isWebGpuSupported,
   type LocalEngineState,
   type RecognitionEngineId,
 } from '../engine/recognitionEngines';
@@ -28,6 +29,7 @@ interface RecognitionEngineSelectorProps {
   onLoadEngine: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
   onDeactivateEngine: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
   onUnloadEngine: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
+  onSwitchLightOnDevice?: (device: 'webgpu' | 'wasm') => void;
   contextAiEnabled: boolean;
   onToggleContextAi: () => void;
 }
@@ -46,6 +48,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
   onLoadEngine,
   onDeactivateEngine,
   onUnloadEngine,
+  onSwitchLightOnDevice,
   contextAiEnabled,
   onToggleContextAi,
 }) => {
@@ -229,6 +232,11 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                     Elimina
                   </button>
                 </div>
+                {activeLocalState.error && (
+                  <p className="text-[10.5px] leading-snug text-amber-200/85 break-words">
+                    {activeLocalState.error}
+                  </p>
+                )}
                 <button
                   type="button"
                   onClick={() => onLoadEngine(activeLocalId)}
@@ -264,7 +272,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                         ? 'Errore ultima lettura'
                         : activeLocalState.device === 'webgpu'
                           ? 'Pronto · WebGPU'
-                          : 'Pronto offline'}
+                          : 'Pronto · CPU (stabile)'}
                   </span>
                   <div className="flex items-center gap-2 shrink-0">
                     <button
@@ -295,6 +303,42 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                     {activeLocalState.error}
                   </p>
                 )}
+                {activeLocalState.status === 'ready' && activeLocalState.isCached === false && (
+                  <p className="text-[10.5px] leading-snug text-amber-200/85 break-words">
+                    Attivo solo in RAM (cache browser non salvata o spazio insufficiente): ricaricando la pagina o dopo un reset GPU dovrai riscaricarlo.
+                  </p>
+                )}
+                {activeLocalId === 'lighton' &&
+                  onSwitchLightOnDevice &&
+                  activeLocalState.status === 'ready' && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-neutral-400">
+                      <span>
+                        Modalità:{' '}
+                        <span className="text-neutral-200 font-medium">
+                          {activeLocalState.device === 'wasm' ? 'CPU stabile' : 'GPU WebGPU'}
+                        </span>
+                      </span>
+                      {activeLocalState.device === 'wasm' ? (
+                        isWebGpuSupported() && (
+                          <button
+                            type="button"
+                            onClick={() => onSwitchLightOnDevice('webgpu')}
+                            className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
+                          >
+                            Prova GPU
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onSwitchLightOnDevice('wasm')}
+                          className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
+                        >
+                          Passa a CPU
+                        </button>
+                      )}
+                    </div>
+                  )}
               </div>
             )}
 

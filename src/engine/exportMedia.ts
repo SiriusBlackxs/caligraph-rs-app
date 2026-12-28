@@ -29,8 +29,18 @@ function loadHtmlImage(src?: string): Promise<HTMLImageElement | null> {
   }
   return new Promise((resolve) => {
     const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
+    let settled = false;
+    const finish = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      img.onload = null;
+      img.onerror = null;
+      resolve(result);
+    };
+    const timeout = window.setTimeout(() => finish(null), 10_000);
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
     img.src = src;
   });
 }

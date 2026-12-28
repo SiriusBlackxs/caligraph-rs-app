@@ -710,7 +710,7 @@ export function findMergeableRecentCluster(
   let bestDist = Infinity;
 
   for (const n of notes) {
-    if (n.sourceStrokeIds.length === 0) continue;
+    if (n.sourceStrokeIds.length === 0 || n.text.length > 48) continue;
     const settledAt = recentClusterTimes.get(n.clusterId);
     if (settledAt === undefined || nowMs - settledAt > maxAgeMs) continue;
     if (Math.abs(n.y - clusterCenterY) > verticalTol) continue;
@@ -721,6 +721,65 @@ export function findMergeableRecentCluster(
     if (horizontalGap <= maxHorizontalGap && horizontalGap < bestDist) {
       bestDist = horizontalGap;
       bestClusterId = n.clusterId;
+    }
+  }
+
+  return bestClusterId;
+}
+
+/**
+ * Finds a recently settled calligraphy cluster from raw strokes even before its
+ * SmartNote has been finalized (e.g., while a local WebGPU VLM is still running),
+ * so a brief pause mid-word ("C" ... "IAO") merges into one full recognition call.
+ */
+export function findMergeableRecentStrokeCluster(
+  strokes: ReadonlyArray<{
+    clusterId?: number;
+    points: readonly StrokePoint[];
+  }>,
+  bounds: readonly [number, number, number, number],
+  nowMs: number,
+  recentClusterTimes: ReadonlyMap<number, number>,
+  maxAgeMs = 3500,
+): number | null {
+  const [minX, minY, maxX, maxY] = bounds;
+  const clusterCenterY = (minY + maxY) * 0.5;
+  const clusterHeight = Math.max(maxY - minY, 24);
+
+  const clusterBoxes = new Map<number, [number, number, number, number]>();
+  for (const s of strokes) {
+    const cid = s.clusterId;
+    if (cid === undefined || s.points.length === 0) continue;
+    const settledAt = recentClusterTimes.get(cid);
+    if (settledAt === undefined || nowMs - settledAt > maxAgeMs) continue;
+    const [bx0, by0, bx1, by1] = boundingBox(s.points);
+    if (!Number.isFinite(bx0)) continue;
+    const existing = clusterBoxes.get(cid);
+    if (existing) {
+      existing[0] = Math.min(existing[0], bx0);
+      existing[1] = Math.min(existing[1], by0);
+      existing[2] = Math.max(existing[2], bx1);
+      existing[3] = Math.max(existing[3], by1);
+    } else {
+      clusterBoxes.set(cid, [bx0, by0, bx1, by1]);
+    }
+  }
+
+  let bestClusterId: number | null = null;
+  let bestDist = Infinity;
+
+  for (const [cid, cb] of clusterBoxes.entries()) {
+    const refH = Math.max(clusterHeight, cb[3] - cb[1], 24);
+    const verticalTol = Math.max(refH * 0.78, 36);
+    const maxHorizontalGap = Math.max(refH * 0.75, 42);
+    const cbCenterY = (cb[1] + cb[3]) * 0.5;
+    if (Math.abs(cbCenterY - clusterCenterY) > verticalTol) continue;
+
+    const horizontalGap =
+      minX > cb[2] ? minX - cb[2] : cb[0] > maxX ? cb[0] - maxX : 0;
+    if (horizontalGap <= maxHorizontalGap && horizontalGap < bestDist) {
+      bestDist = horizontalGap;
+      bestClusterId = cid;
     }
   }
 

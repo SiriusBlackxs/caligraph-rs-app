@@ -1,15 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanLocalModelOutput, latexToReadableMath } from './latexFormat';
+import {
+  cleanLocalModelOutput,
+  describeEmptyOcrResult,
+  isNaNLogitCorruption,
+  isSuspiciousOcrOutput,
+  latexToReadableMath,
+} from './latexFormat';
 import {
   RECOGNITION_ENGINES,
+  findCachedDtypeForEngine,
   getEngineDtype,
   getQwenPrompt,
+  hasAnyCachedWeightForDtype,
   isLocalRecognitionEngine,
+  isModelDtypeCachedComplete,
+  isValidLocalEngineId,
   parseRecognitionEngineId,
   resolveFallbackNotice,
+  urlMatchesModelId,
 } from './recognitionEngines';
 import { findPreviousLineContext, rdpSimplifyPoints } from './digitalInk';
+import { computeOcrCanvasLayout } from './localOcrClient';
 import type { StrokePoint } from './types';
 
 function pt(x: number, y: number, t_s = 0): StrokePoint {
@@ -26,12 +38,50 @@ test('latexToReadableMath formats fractions, powers, roots, and Greek operators 
 
 test('cleanLocalModelOutput strips wrappers and converts LaTeX from math models', () => {
   assert.equal(cleanLocalModelOutput('  "Ciao mondo"  ', false), 'Ciao mondo');
+  assert.equal(cleanLocalModelOutput("'a' 'b'", false), "'a' 'b'");
+  assert.equal(cleanLocalModelOutput('"a" "b"', false), '"a" "b"');
+  assert.equal(cleanLocalModelOutput('"', false), '');
   assert.equal(cleanLocalModelOutput('Trascrizione: perché è bello', false), 'perché è bello');
   assert.equal(cleanLocalModelOutput('$$3x^{2} + 5x = 8x$$', true), '3x² + 5x = 8x');
   assert.equal(cleanLocalModelOutput('```latex\n\\frac{1}{2}\n```', true), '1/2');
   assert.equal(cleanLocalModelOutput('<think>\n\n</think>\n\nCiao perché è così', false), 'Ciao perché è così');
   assert.equal(cleanLocalModelOutput('Ciao mondo<think>ragionamento interrotto', false), 'Ciao mondo');
   assert.equal(cleanLocalModelOutput('<|im_start|>3x+2<|im_end|></s>', false), '3x+2');
+});
+
+test('cleanLocalModelOutput rejects LightOnOCR-3 figure captions, repetition loops, and noise', () => {
+  const hallucination =
+    '<figure> Type: Other The image shows a hand gesture, likely a hand gesture or a stylized hand. It appears to be a simple 3D';
+  assert.equal(isSuspiciousOcrOutput(hallucination), true);
+  assert.equal(cleanLocalModelOutput(hallucination, false), '');
+  assert.equal(cleanLocalModelOutput('<figure><figure><figure>', false), '');
+  assert.equal(cleanLocalModelOutput('||||||||||||||||||||', false), '');
+  assert.equal(cleanLocalModelOutput('""""""""""""""', false), '');
+  assert.equal(cleanLocalModelOutput('word word word word word', false), '');
+  assert.equal(cleanLocalModelOutput('the image shows a drawing of a cat', false), '');
+  assert.equal(cleanLocalModelOutput('No readable text detected', false), '');
+  assert.equal(cleanLocalModelOutput('--- ... ///', false), '');
+  assert.equal(cleanLocalModelOutput('Questa è una frase troppo lunga per un solo tratto', false, 24), '');
+  // Legitimate short handwritten words/phrases and math remain untouched
+  assert.equal(cleanLocalModelOutput('CIAO', false, 48), 'CIAO');
+  assert.equal(cleanLocalModelOutput('ciao ciao', false, 48), 'ciao ciao');
+  assert.equal(cleanLocalModelOutput('all-in', false, 48), 'all-in');
+  assert.equal(cleanLocalModelOutput('mamma', false, 48), 'mamma');
+  assert.equal(cleanLocalModelOutput('10000000', false, 48), '10000000');
+  assert.equal(cleanLocalModelOutput('100000000000', false, 48), '100000000000');
+  assert.equal(cleanLocalModelOutput('\\frac{a}{b} = c', true, 48), 'a/b = c');
+  assert.equal(describeEmptyOcrResult(''), 'output vuoto dal modello');
+  assert.equal(describeEmptyOcrResult('<|im_end|>'), 'output vuoto dal modello');
+  assert.equal(describeEmptyOcrResult('<figure> Type: Other'), 'letto come figura');
+  assert.equal(describeEmptyOcrResult('|||||||'), 'scartato "|||||||"');
+  assert.equal(isNaNLogitCorruption('T%D!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!'), true);
+  assert.equal(isNaNLogitCorruption('!!!!!!!!'), true);
+  assert.equal(isNaNLogitCorruption('Ciao!!!'), false);
+  assert.equal(isNaNLogitCorruption('n! = 120'), false);
+  assert.equal(
+    describeEmptyOcrResult('T%D!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!'),
+    'errore numerico GPU (NaN)',
+  );
 });
 
 test('recognitionEngines exposes valid free engine metadata and safe fallbacks', () => {
@@ -63,6 +113,7 @@ test('recognitionEngines exposes valid free engine metadata and safe fallbacks',
   assert.equal(getEngineDtype('lighton', true), 'q4');
   assert.equal(getEngineDtype('glm', true), 'fp16');
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lighton')?.expectedWeightFiles, 6);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lighton')?.requiresWebGpu, false);
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'glm')?.expectedWeightFiles, 6);
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'qwen')?.expectedWeightFiles, 7);
   assert.match(getQwenPrompt('it'), /italiani/i);
@@ -113,4 +164,110 @@ test('findPreviousLineContext skips math formulas and garbled OCR words to avoid
   ];
   const ctx = findPreviousLineContext(notes, 99, [480, 72, 600, 110]);
   assert.equal(ctx, 'Oggi impariamo');
+});
+
+test('model ID matching and cache completeness reject prefix collisions, partial downloads, and mixed dtypes', () => {
+  assert.equal(isValidLocalEngineId('lighton'), true);
+  assert.equal(isValidLocalEngineId('glm'), true);
+  assert.equal(isValidLocalEngineId('qwen'), true);
+  assert.equal(isValidLocalEngineId('auto'), false);
+  assert.equal(isValidLocalEngineId('toString'), false);
+
+  assert.equal(
+    urlMatchesModelId(
+      'https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/main/onnx/vision_encoder_q4f16.onnx',
+      'onnx-community/Qwen3.5-4B-ONNX-OPT',
+    ),
+    true,
+  );
+  // Must not collide with sibling repo sharing a prefix
+  assert.equal(
+    urlMatchesModelId(
+      'https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/main/onnx/vision_encoder_q4f16.onnx',
+      'onnx-community/Qwen3.5-4B-ONNX',
+    ),
+    false,
+  );
+  // Handles percent-encoded path separators safely
+  assert.equal(
+    urlMatchesModelId(
+      'https://huggingface.co/tpendragon%2FLightOnOCR-3-1B-ONNX/resolve/main/onnx/vision_encoder_q4.onnx',
+      'tpendragon/LightOnOCR-3-1B-ONNX',
+    ),
+    true,
+  );
+
+  const lightonBase = 'https://huggingface.co/tpendragon/LightOnOCR-3-1B-ONNX/resolve/main/onnx/';
+  const lightonFull = [
+    `${lightonBase}vision_encoder_q4.onnx`,
+    `${lightonBase}vision_encoder_q4.onnx_data`,
+    `${lightonBase}embed_tokens_q4.onnx`,
+    `${lightonBase}embed_tokens_q4.onnx_data`,
+    `${lightonBase}decoder_model_merged_q4.onnx`,
+    `${lightonBase}decoder_model_merged_q4.onnx_data`,
+  ];
+  assert.equal(findCachedDtypeForEngine(lightonFull, 'lighton'), 'q4');
+  // Partial download (missing huge decoder data chunk) must NOT be identified as cached
+  assert.equal(findCachedDtypeForEngine(lightonFull.slice(0, 5), 'lighton'), null);
+  assert.equal(isModelDtypeCachedComplete([lightonFull[0]], 'lighton', 'q4'), false);
+
+  const glmBase = 'https://huggingface.co/onnx-community/GLM-OCR-ONNX/resolve/main/onnx/';
+  const glmFp16 = [
+    `${glmBase}vision_encoder_fp16.onnx`,
+    `${glmBase}vision_encoder_fp16.onnx_data`,
+    `${glmBase}embed_tokens_fp16.onnx`,
+    `${glmBase}embed_tokens_fp16.onnx_data`,
+    `${glmBase}decoder_model_merged_fp16.onnx`,
+    `${glmBase}decoder_model_merged_fp16.onnx_data`,
+  ];
+  assert.equal(findCachedDtypeForEngine(glmFp16, 'glm'), 'fp16');
+  const glmQ4 = glmFp16.map((u) => u.replace('_fp16.', '_q4.'));
+  assert.equal(findCachedDtypeForEngine(glmQ4, 'glm'), null);
+
+  const qwenBase = 'https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/main/onnx/';
+  const qwenQ4f16 = [
+    `${qwenBase}vision_encoder_q4f16.onnx`,
+    `${qwenBase}vision_encoder_q4f16.onnx_data`,
+    `${qwenBase}embed_tokens_q4f16.onnx`,
+    `${qwenBase}embed_tokens_q4f16.onnx_data`,
+    `${qwenBase}decoder_model_merged_q4f16.onnx`,
+    `${qwenBase}decoder_model_merged_q4f16.onnx_data`,
+    `${qwenBase}decoder_model_merged_q4f16.onnx_data_1`,
+  ];
+  assert.equal(findCachedDtypeForEngine(qwenQ4f16, 'qwen'), 'q4f16');
+  assert.equal(findCachedDtypeForEngine(qwenQ4f16, 'qwen', 'q4'), null);
+  const qwenQ4 = qwenQ4f16.map((u) => u.replace('_q4f16.', '_q4.'));
+  assert.equal(findCachedDtypeForEngine(qwenQ4, 'qwen'), 'q4');
+  assert.equal(findCachedDtypeForEngine(qwenQ4, 'qwen', 'q4f16'), null);
+  // Mixed q4 + q4f16 leftovers must NOT pass completeness
+  const qwenMixed = [...qwenQ4f16.slice(0, 4), ...qwenQ4.slice(4)];
+  assert.equal(findCachedDtypeForEngine(qwenMixed, 'qwen'), null);
+
+  // Partial cache detection matches only the specified dtype
+  assert.equal(hasAnyCachedWeightForDtype([lightonFull[0]], 'lighton', 'q4'), true);
+  assert.equal(hasAnyCachedWeightForDtype([lightonFull[0]], 'lighton', 'fp16'), false);
+  assert.equal(hasAnyCachedWeightForDtype([qwenQ4f16[0]], 'qwen', 'q4f16'), true);
+  assert.equal(hasAnyCachedWeightForDtype([qwenQ4f16[0]], 'qwen', 'q4'), false);
+});
+
+test('computeOcrCanvasLayout aligns to 28px patches and keeps strokes crisp without merging close letters', () => {
+  // Large zoomed-out "CIAO" drawn at ~34% zoom (550x240 world units)
+  const zoomedOut = computeOcrCanvasLayout(550, 240);
+  assert.equal(zoomedOut.outW % 28, 0);
+  assert.equal(zoomedOut.outH % 28, 0);
+  assert.ok(zoomedOut.outH <= 252, `Expected compact OCR height, got ${zoomedOut.outH}`);
+  assert.ok(zoomedOut.strokeWidth >= 3.2 && zoomedOut.strokeWidth <= 4.0, `Expected crisp non-merging ink, got ${zoomedOut.strokeWidth}`);
+
+  // Normal 100%-zoom word
+  const normal = computeOcrCanvasLayout(160, 48);
+  assert.equal(normal.outW % 28, 0);
+  assert.equal(normal.outH % 28, 0);
+  assert.ok(normal.strokeWidth >= 3.2 && normal.strokeWidth <= 4.0);
+
+  // Wide cursive line stays capped within maxWidth with readable fine stroke thickness
+  const wide = computeOcrCanvasLayout(1400, 70);
+  assert.equal(wide.outW % 28, 0);
+  assert.equal(wide.outH % 28, 0);
+  assert.ok(wide.outW <= 1008);
+  assert.ok(wide.strokeWidth >= 2.2 && wide.strokeWidth <= 3.0);
 });

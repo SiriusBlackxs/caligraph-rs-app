@@ -56,7 +56,7 @@ function boxesNearWord(
   if (nearStandard) return true;
 
   const maxH = Math.max(a[3] - a[1], b[3] - b[1], 24);
-  const maxXGap = Math.min(Math.max(maxH * 1.35, 86), 140);
+  const maxXGap = Math.min(Math.max(maxH * 1.15, 86), 280);
   const xGap = Math.max(b[0] - a[2], a[0] - b[2], 0);
   if (xGap > maxXGap) return false;
   const yOverlap = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);

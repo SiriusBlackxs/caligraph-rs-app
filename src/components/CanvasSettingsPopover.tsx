@@ -72,6 +72,7 @@ interface CanvasSettingsPopoverProps {
   onLoadLocalEngine: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
   onDeactivateLocalEngine: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
   onUnloadLocalEngine: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
+  onSwitchLightOnDevice?: (device: 'webgpu' | 'wasm') => void;
   personalLexiconCount: number;
   onClearPersonalLexicon: () => void;
   contextAiEnabled: boolean;
@@ -188,6 +189,7 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
   onLoadLocalEngine,
   onDeactivateLocalEngine,
   onUnloadLocalEngine,
+  onSwitchLightOnDevice,
   personalLexiconCount,
   onClearPersonalLexicon,
   contextAiEnabled,
@@ -678,6 +680,7 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
                 onLoadEngine={onLoadLocalEngine}
                 onDeactivateEngine={onDeactivateLocalEngine}
                 onUnloadEngine={onUnloadLocalEngine}
+                onSwitchLightOnDevice={onSwitchLightOnDevice}
                 contextAiEnabled={contextAiEnabled}
                 onToggleContextAi={() => setContextAiEnabled(!contextAiEnabled)}
               />

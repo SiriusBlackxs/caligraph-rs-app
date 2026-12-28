@@ -75,7 +75,7 @@ async function getNativeRecognizer(): Promise<NativeHandwritingRecognizer | null
 
 /**
  * Filters out obviously corrupted or erratic mixed-case browser handwriting
- * hints (e.g. "TizoTA", "tRotA", "POMee") so they cannot bias Gemini Vision.
+ * hints (e.g. "TizoTA", "tRotA", "POMee").
  */
 export function sanitizeWebHint(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -98,10 +98,14 @@ export async function recognizeWithWebHandwriting(
   timeoutMs = 400,
 ): Promise<string | null> {
   if (strokes.length === 0) return null;
+  let initTimer: ReturnType<typeof setTimeout> | undefined;
   const recognizer = await Promise.race([
     getNativeRecognizer(),
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    new Promise<null>((resolve) => {
+      initTimer = setTimeout(() => resolve(null), timeoutMs);
+    }),
   ]);
+  if (initTimer !== undefined) clearTimeout(initTimer);
   const StrokeCtor = typeof window !== 'undefined' ? window.HandwritingStroke : undefined;
   if (!recognizer || !StrokeCtor) return null;
 
@@ -126,10 +130,14 @@ export async function recognizeWithWebHandwriting(
       }
       drawing.addStroke(hwStroke);
     }
+    let predTimer: ReturnType<typeof setTimeout> | undefined;
     const preds = await Promise.race([
       drawing.getPrediction(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      new Promise<null>((resolve) => {
+        predTimer = setTimeout(() => resolve(null), timeoutMs);
+      }),
     ]);
+    if (predTimer !== undefined) clearTimeout(predTimer);
     const top = preds?.[0]?.text?.trim();
     return sanitizeWebHint(top);
   } catch {

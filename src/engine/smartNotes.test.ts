@@ -10,6 +10,7 @@ import {
   estimateSmartNoteBounds,
   estimateStrokeTiltRad,
   findMergeableRecentCluster,
+  findMergeableRecentStrokeCluster,
   getRotatedSmartNoteWorldBounds,
   getSmartNoteCenter,
   getSmartNoteRotateHandle,
@@ -836,6 +837,25 @@ test('alignNoteToSameLineNeighbor, findMergeableRecentCluster, and reconcileNear
       times,
       'caveat',
     ),
+    null,
+  );
+
+  // In-flight raw stroke cluster merge catches "C" + "IAO" even before SmartNote exists
+  const inflightStrokes = [
+    { clusterId: 42, points: [pt(100, 100, 0), pt(180, 340, 0.2)] },
+  ];
+  const inflightTimes = new Map<number, number>([[42, 10000]]);
+  assert.equal(
+    findMergeableRecentStrokeCluster(inflightStrokes, [235, 110, 520, 330], 11600, inflightTimes, 3500),
+    42,
+  );
+  // Stale or far-away clusters must not merge
+  assert.equal(
+    findMergeableRecentStrokeCluster(inflightStrokes, [235, 110, 520, 330], 15000, inflightTimes, 3500),
+    null,
+  );
+  assert.equal(
+    findMergeableRecentStrokeCluster(inflightStrokes, [700, 110, 950, 330], 11600, inflightTimes, 3500),
     null,
   );
 

@@ -79,9 +79,11 @@ import {
   recognizeWithLocalEngine,
   renderStrokesForOcr,
   subscribeLocalEngineStates,
+  switchLightOnDevice,
   unloadLocalEngine,
   type LocalEngineStates,
 } from '../engine/localOcrClient';
+import { describeEmptyOcrResult } from '../engine/latexFormat';
 import { recognizeWithWebHandwriting } from '../engine/webHandwriting';
 import {
   alignNoteToSameLineNeighbor,
@@ -92,6 +94,7 @@ import {
   drawSmartNoteOnCanvas,
   estimateSmartNoteBounds,
   findMergeableRecentCluster,
+  findMergeableRecentStrokeCluster,
   getRotatedSmartNoteWorldBounds,
   getSmartNoteCenter,
   getSmartNoteRotateHandle,
@@ -1027,13 +1030,46 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   const handleDeactivateLocalEngine = useCallback(
     (engine: Exclude<RecognitionEngineId, 'auto'>) => {
+      if (engine === recognitionEngineRef.current) {
+        for (const ctrl of clusterAbortControllersRef.current.values()) {
+          ctrl.abort();
+        }
+        clusterAbortControllersRef.current.clear();
+        setEditableCluster(null);
+        setEditingWord(false);
+        setContextStatus(null);
+      }
       void deactivateLocalEngine(engine);
     },
     [],
   );
 
   const handleUnloadLocalEngine = useCallback((engine: Exclude<RecognitionEngineId, 'auto'>) => {
+    if (engine === recognitionEngineRef.current) {
+      for (const ctrl of clusterAbortControllersRef.current.values()) {
+        ctrl.abort();
+      }
+      clusterAbortControllersRef.current.clear();
+      setEditableCluster(null);
+      setEditingWord(false);
+      setContextStatus(null);
+    }
     void unloadLocalEngine(engine);
+  }, []);
+
+  const handleSwitchLightOnDevice = useCallback((device: 'webgpu' | 'wasm') => {
+    if (recognitionEngineRef.current === 'lighton') {
+      for (const ctrl of clusterAbortControllersRef.current.values()) {
+        ctrl.abort();
+      }
+      clusterAbortControllersRef.current.clear();
+      setEditableCluster(null);
+      setEditingWord(false);
+      setContextStatus(null);
+    }
+    void switchLightOnDevice(device).catch(() => {
+      // Error state is already published through localEngineStates
+    });
   }, []);
 
   const handleClearPersonalLexicon = useCallback(() => {
@@ -1090,6 +1126,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         off.height = h;
         const ctx = off.getContext('2d');
         if (ctx) {
+          // Fill white behind transparent PNG/WebP before encoding as JPEG so transparency doesn't turn black
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
           ctx.drawImage(source, 0, 0, w, h);
           setBackgroundImage(off.toDataURL('image/jpeg', 0.78));
         }
@@ -1100,11 +1139,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
       // Prefer createImageBitmap with resize check when supported to avoid decoding huge rasters directly
       if (typeof createImageBitmap === 'function') {
+        let settled = false;
         const timeout = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
           setContextStatus('Tempo scaduto nel caricamento dell’immagine');
         }, 12_000);
         void createImageBitmap(file)
           .then((bitmap) => {
+            if (settled) {
+              bitmap.close();
+              return;
+            }
+            settled = true;
             window.clearTimeout(timeout);
             try {
               drawToDataUrl(bitmap, bitmap.width, bitmap.height);
@@ -1113,6 +1160,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             }
           })
           .catch(() => {
+            if (settled) return;
+            settled = true;
             window.clearTimeout(timeout);
             setContextStatus('Impossibile aprire l’immagine selezionata');
           });
@@ -1155,9 +1204,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   );
 
   useEffect(() => {
+    bgImageElRef.current = null;
+    markDirty();
     if (!backgroundImage) {
-      bgImageElRef.current = null;
-      markDirty();
       return;
     }
     const img = new Image();
@@ -1165,9 +1214,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       bgImageElRef.current = img;
       markDirty();
     };
+    img.onerror = () => {
+      bgImageElRef.current = null;
+      markDirty();
+    };
     img.src = backgroundImage;
     return () => {
       img.onload = null;
+      img.onerror = null;
     };
   }, [backgroundImage, markDirty]);
 
@@ -1243,6 +1297,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const selectedAtStart = recognitionEngineRef.current;
       const willUseLocalAtStart =
         selectedAtStart !== 'auto' && isLocalEngineReady(selectedAtStart);
+      setEditableCluster(null);
+      setEditingWord(false);
       setContextStatus(
         willUseLocalAtStart
           ? `Lettura con ${RECOGNITION_ENGINE_MAP[selectedAtStart].label}…`
@@ -1337,45 +1393,55 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           if (isLocalEngineReady(selectedEngine)) {
             const metaLabel = RECOGNITION_ENGINE_MAP[selectedEngine].label;
             const imageUrl = renderStrokesForOcr(input);
-            if (imageUrl) {
-              try {
-                const localRes = await recognizeWithLocalEngine(
-                  selectedEngine,
-                  imageUrl,
-                  recognitionLangRef.current,
-                  controller.signal,
-                );
-                if (isStaleRequest()) return;
-                if (localRes.text) {
-                  clusterAlternativesRef.current.delete(clusterId);
-                  const isMath = localRes.isMathModel || detectMathExpression(localRes.text);
-                  applyResolvedAiResult(
-                    {
-                      cluster_id: clusterId,
-                      recognized_text: localRes.text,
-                      context_type: isMath ? 'math' : 'word',
-                      notes: `${metaLabel} offline (${Math.round(localRes.elapsedMs)} ms)`,
-                      words: [
-                        {
-                          text: localRes.text,
-                          stroke_ids: input.map((s) => s.id),
-                          is_diagram: false,
-                        },
-                      ],
-                      stroke_corrections: [],
-                    },
-                    metaLabel,
-                  );
-                  return;
-                }
-                localFallbackError = `${metaLabel}: nessun testo letto`;
-              } catch (localErr) {
-                if (isStaleRequest()) return;
-                localFallbackError =
-                  localErr instanceof Error && localErr.message
-                    ? `${metaLabel}: ${localErr.message}`
-                    : `${metaLabel}: errore lettura`;
+            if (!imageUrl) {
+              // Non-text stroke (divider or tiny speck): keep ink cleanly without sending to VLM
+              if (latestAiRequestClusterIdRef.current === clusterId && !isStaleRequest()) {
+                setEditableCluster(null);
+                setContextStatus(null);
               }
+              return;
+            }
+            const maxExpectedChars = Math.min(260, Math.max(96, input.length * 20));
+            try {
+              const localRes = await recognizeWithLocalEngine(
+                selectedEngine,
+                imageUrl,
+                recognitionLangRef.current,
+                controller.signal,
+                maxExpectedChars,
+              );
+              if (isStaleRequest()) return;
+              if (localRes.text) {
+                clusterAlternativesRef.current.delete(clusterId);
+                const isMath =
+                  localRes.isMathModel ||
+                  (localRes.text.length <= 120 && detectMathExpression(localRes.text));
+                applyResolvedAiResult(
+                  {
+                    cluster_id: clusterId,
+                    recognized_text: localRes.text,
+                    context_type: isMath ? 'math' : 'word',
+                    notes: `${metaLabel} offline (${Math.round(localRes.elapsedMs)} ms)`,
+                    words: [
+                      {
+                        text: localRes.text,
+                        stroke_ids: input.map((s) => s.id),
+                        is_diagram: false,
+                      },
+                    ],
+                    stroke_corrections: [],
+                  },
+                  metaLabel,
+                );
+                return;
+              }
+              localFallbackError = `${metaLabel}: ${describeEmptyOcrResult(localRes.rawText)}`;
+            } catch (localErr) {
+              if (isStaleRequest()) return;
+              localFallbackError =
+                localErr instanceof Error && localErr.message
+                  ? `${metaLabel}: ${localErr.message}`
+                  : `${metaLabel}: errore lettura`;
             }
             if (localFallbackError && !isStaleRequest()) {
               setContextStatus(`${localFallbackError} · provo Browser locale…`);
@@ -1439,11 +1505,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           if (latestAiRequestClusterIdRef.current === clusterId) {
             setEditableCluster(null);
             setContextStatus(
-              isAbort
-                ? 'Riconoscimento lento — tratto mantenuto'
-                : willUseLocalAtStart
-                  ? `${msg} — tratto mantenuto`
-                  : `${msg} — tratto mantenuto`,
+              isAbort ? 'Riconoscimento lento — tratto mantenuto' : `${msg} — tratto mantenuto`,
             );
           }
         })
@@ -1526,7 +1588,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               );
             }
           } else if (contextAiRef.current && cid > 0) {
-            // Request Google Digital Ink recognition for any uncached cluster when switching to Forte
+            // Request local recognition for any uncached cluster when switching to Forte
             requestClusterAiCorrection(cid, group.strokes, nextStrength, clusterRefXHeight);
           }
         }
@@ -2551,7 +2613,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (hiddenRef.current) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
+      ) {
+        return;
+      }
       if (e.code === 'Space') {
         setIsSpaceDown(true);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
@@ -2588,7 +2658,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       } else if (e.key === 'Escape' && (selectedIdsRef.current.length > 0 || selectedNoteIdRef.current !== null)) {
         setSelectedIds([]);
         setSelectedNoteId(null);
-      } else if (!e.metaKey && !e.ctrlKey) {
+      } else if (!e.metaKey && !e.ctrlKey && !e.altKey) {
         const k = e.key.toLowerCase();
         if (k === 'm') setMode(modeRef.current === 'calligraphy' ? 'freehand' : 'calligraphy');
         else if (k === 'p') setTool('pen');
@@ -2702,6 +2772,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 now,
                 recentClusterTimeRef.current,
                 noteStyleRef.current,
+                3500,
+              ) ??
+              findMergeableRecentStrokeCluster(
+                strokesRef.current
+                  .filter(
+                    (s) =>
+                      !s.deleted &&
+                      !s.autoSpawned &&
+                      s.clusterId !== undefined &&
+                      s.mode === 'calligraphy' &&
+                      s.tool !== 'highlighter',
+                  )
+                  .map((s) => ({ clusterId: s.clusterId, points: s.rawPoints })),
+                rawGroupBounds,
+                now,
+                recentClusterTimeRef.current,
+                3500,
               )
             : null;
         const clusterId = mergeTargetId ?? nextClusterIdRef.current++;
@@ -5374,6 +5461,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 onLoadLocalEngine={handleLoadLocalEngine}
                 onDeactivateLocalEngine={handleDeactivateLocalEngine}
                 onUnloadLocalEngine={handleUnloadLocalEngine}
+                onSwitchLightOnDevice={handleSwitchLightOnDevice}
                 personalLexiconCount={personalLexicon.size}
                 onClearPersonalLexicon={handleClearPersonalLexicon}
                 contextAiEnabled={contextAiEnabled}

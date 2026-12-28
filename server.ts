@@ -14,14 +14,16 @@ const IS_PROD = process.env.NODE_ENV === "production";
 // Dev mode keeps 'unsafe-inline' only for Vite's React Refresh preamble.
 const CSP_DIRECTIVES = [
   "default-src 'self'",
+  // Production script-src omits 'unsafe-inline'.
+  // blob: and 'unsafe-eval' are required by onnxruntime-web (Blob URL WASM factory + Emscripten embind).
   IS_PROD
-    ? "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/"
-    : "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/",
+    ? "script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval' https://cdn.jsdelivr.net/npm/"
+    : "script-src 'self' 'unsafe-inline' blob: 'wasm-unsafe-eval' 'unsafe-eval' https://cdn.jsdelivr.net/npm/",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob:",
-  // Hugging Face Hub redirects ONNX weights across regional CDNs (e.g. us.aws.cdn.hf.co, eu.aws.cdn.hf.co, *.xethub.hf.co)
-  "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://cdn.jsdelivr.net/npm/",
+  // data:/blob: required by RawImage.fromURL(dataUrl); *.hf.co / *.huggingface.co cover HF Hub regional CDN redirects.
+  "connect-src 'self' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://cdn.jsdelivr.net/npm/",
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",

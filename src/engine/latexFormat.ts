@@ -217,24 +217,87 @@ export function latexToReadableMath(raw: string): string {
   return s;
 }
 
+const FIGURE_TAG_BLOCK_RE = /<figure\b[^>]*>[\s\S]*?<\/figure>/gi;
+const FIGCAPTION_BLOCK_RE = /<figcaption\b[^>]*>[\s\S]*?<\/figcaption>/gi;
+const LAYOUT_MARKER_RE = /<\/?(?:figure|figcaption|table|thead|tbody|tr|td|th|div|span|p|br|img)\b[^>]*>/gi;
+const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\([^)]*\)/g;
+const PURE_NOISE_RE = /^[\s|_—–/\\.,:;'"`~^*#<>()[\]{}-]+$/;
+const REPEATED_CHAR_LOOP_RE = /([^0-9])\1{6,}/;
+const REPEATED_WORD_LOOP_RE = /\b(\w{2,16})(?:[\s,.;:]+?\1){3,}\b/i;
+const REPEATED_PHRASE_LOOP_RE = /\b(\w+\s+\w+(?:\s+\w+)?)(?:[\s,.;:]+?\1){2,}\b/i;
+const VLM_CAPTION_HALLUCINATION_RE =
+  /(?:\btype\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|\b(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\b|\bit\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|\bhand\s+gesture\b|\bdescription\s*:\s*(?:the|this|a|an)\b|\bno\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\b|\bi(?:\s+am|'m)\s+sorry\b|\bi\s+cannot\s+(?:read|transcribe|see|identify)\b|\bnon\s+c'è\s+testo\b|\bimpossibile\s+leggere\b)/i;
+
 /**
- * Strips quotes, prefixes, or markdown wrappers occasionally emitted by local VLMs.
+ * Detects obvious VLM figure-caption hallucinations or greedy decoding loops
+ * (such as LightOnOCR-3 describing a sparse handwritten stroke as a drawing).
  */
-export function cleanLocalModelOutput(raw: string, isMathModel = false): string {
+export function isSuspiciousOcrOutput(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return true;
+  if (/<figure\b/i.test(s) && /type\s*:/i.test(s)) return true;
+  if (VLM_CAPTION_HALLUCINATION_RE.test(s)) return true;
+  if (REPEATED_CHAR_LOOP_RE.test(s)) return true;
+  if (REPEATED_WORD_LOOP_RE.test(s)) return true;
+  if (REPEATED_PHRASE_LOOP_RE.test(s)) return true;
+  // Detect excessive repetition of XML/angle-bracket tokens like "<figure><figure>..."
+  const figureTagCount = (s.match(/<\/?figure\b/gi) ?? []).length;
+  if (figureTagCount >= 2) return true;
+  // Detect high frequency of identical non-digit non-whitespace chars in longer strings (e.g. "|||||")
+  const compact = s.replace(/\s+/g, '');
+  if (compact.length >= 12) {
+    const counts = new Map<string, number>();
+    let maxChar = '';
+    let maxCount = 0;
+    for (const ch of compact) {
+      const next = (counts.get(ch) ?? 0) + 1;
+      counts.set(ch, next);
+      if (next > maxCount) {
+        maxCount = next;
+        maxChar = ch;
+      }
+    }
+    if (!/[0-9]/.test(maxChar) && maxCount / compact.length >= 0.72) return true;
+  }
+  return false;
+}
+
+/**
+ * Strips quotes, prefixes, or markdown wrappers occasionally emitted by local VLMs,
+ * and rejects figure-caption hallucinations or repetition loops.
+ */
+export function cleanLocalModelOutput(
+  raw: string,
+  isMathModel = false,
+  maxExpectedChars?: number,
+): string {
+  // Reject raw figure-caption hallucinations and decoding loops before tag stripping
+  if (isSuspiciousOcrOutput(raw)) {
+    return '';
+  }
+
   let s = raw
     .normalize('NFC')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/<think>[\s\S]*$/gi, '')
-    .replace(/<\|(?:im_end|im_start|endoftext|end_of_text|end|begin_of_text)\|>/gi, '')
+    .replace(/<\|(?:im_end|im_start|endoftext|end_of_text|end|begin_of_text|vision_pad|vision_end|image_pad)\|>/gi, '')
     .replace(/<\/s>|<s>/gi, '')
+    .replace(FIGURE_TAG_BLOCK_RE, '')
+    .replace(FIGCAPTION_BLOCK_RE, '')
+    .replace(MARKDOWN_IMAGE_RE, '')
+    .replace(LAYOUT_MARKER_RE, ' ')
     .replace(/```[a-z]*\s*/gi, '')
     .replace(/```/g, '')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
-  // Strip outer quotes if the model wrapped the whole output
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+  // Strip outer quotes only when wrapping the whole output cleanly
+  if (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"') && !s.slice(1, -1).includes('"')) ||
+      (s.startsWith("'") && s.endsWith("'") && !s.slice(1, -1).includes("'")))
+  ) {
     s = s.slice(1, -1).trim();
   }
 
@@ -243,9 +306,78 @@ export function cleanLocalModelOutput(raw: string, isMathModel = false): string 
     .replace(/^(?:testo(?:\s+riconosciuto)?|trascrizione|output|result)\s*:\s*/i, '')
     .trim();
 
-  if (isMathModel || /\\(?:frac|sqrt|times|div|pm|leq|geq|neq|pi|alpha|beta|sum|int)\b/.test(s) || /^\$[\s\S]*\$$/.test(s)) {
-    return latexToReadableMath(s);
+  if (!s || PURE_NOISE_RE.test(s) || isSuspiciousOcrOutput(s)) {
+    return '';
+  }
+
+  // Reject implausibly verbose essays for a small handwritten stroke cluster
+  if (
+    !isMathModel &&
+    typeof maxExpectedChars === 'number' &&
+    maxExpectedChars > 0 &&
+    s.length > maxExpectedChars
+  ) {
+    return '';
+  }
+
+  if (
+    isMathModel ||
+    /\\(?:frac|sqrt|times|div|pm|leq|geq|neq|pi|alpha|beta|sum|int)\b/.test(s) ||
+    /^\$[\s\S]*\$$/.test(s)
+  ) {
+    const formatted = latexToReadableMath(s);
+    if (!formatted || PURE_NOISE_RE.test(formatted) || isSuspiciousOcrOutput(formatted)) {
+      return '';
+    }
+    return formatted;
   }
 
   return s;
+}
+
+/**
+ * Detects WebGPU NaN-logit collapse in Qwen3/LightOnOCR-3 greedy decoding,
+ * where argmax over NaN logits repeatedly selects token ID 0 ("!"), e.g.
+ * "T%D!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!…".
+ */
+export function isNaNLogitCorruption(raw: string): boolean {
+  const s = raw
+    .replace(/<\|(?:im_end|im_start|endoftext|end_of_text|end|begin_of_text|vision_pad|vision_end|image_pad)\|>/gi, '')
+    .replace(/\s+/g, '');
+  if (!s) return false;
+  if (/!{8,}/.test(s)) return true;
+  if (s.length >= 14) {
+    let bangs = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '!') bangs++;
+    }
+    if (bangs / s.length >= 0.65) return true;
+  }
+  return false;
+}
+
+/**
+ * Produces a short, safe Italian diagnostic label explaining why a raw local
+ * VLM output was rejected or empty (without exposing huge text blobs).
+ */
+export function describeEmptyOcrResult(raw: string): string {
+  const cleanedRaw = raw
+    .normalize('NFC')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<\|(?:im_end|im_start|endoftext|end_of_text|end|begin_of_text|vision_pad|vision_end|image_pad)\|>/gi, '')
+    .replace(/<\/s>|<s>/gi, '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanedRaw) {
+    return 'output vuoto dal modello';
+  }
+  if (isNaNLogitCorruption(cleanedRaw)) {
+    return 'errore numerico GPU (NaN)';
+  }
+  if (/<figure\b/i.test(cleanedRaw)) {
+    return 'letto come figura';
+  }
+  const snippet = cleanedRaw.length > 36 ? `${cleanedRaw.slice(0, 36)}…` : cleanedRaw;
+  return `scartato "${snippet}"`;
 }

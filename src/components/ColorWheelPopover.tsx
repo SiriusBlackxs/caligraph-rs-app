@@ -163,7 +163,9 @@ export function ColorWheelPopover({
     setHue(next.h);
     setSat(next.s);
     setLight(next.l);
-    setHexDraft(activeColor.toLowerCase());
+    setHexDraft((cur) =>
+      normalizeHex(cur) === activeColor.toLowerCase() ? cur : activeColor.toLowerCase(),
+    );
   }, [activeColor]);
 
   // Draw crisp HSL color wheel at current lightness

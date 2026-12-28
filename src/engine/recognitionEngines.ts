@@ -32,10 +32,12 @@ export interface LocalEngineState {
   progress: number;
   statusText: string;
   device?: 'webgpu' | 'wasm';
+  isCached?: boolean;
   error?: string;
 }
 
 export const RECOGNITION_ENGINE_STORAGE_KEY = 'caligraph.recognitionEngine.v1';
+export const LIGHTON_PREFER_CPU_STORAGE_KEY = 'caligraph.lightonPreferCpu.v1';
 
 export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
   {
@@ -49,13 +51,13 @@ export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
     id: 'lighton',
     label: 'LightOn 3',
     meta: '~720 MB · OCR',
-    description: 'LightOnOCR-3 1B (nov 2026) in Q4 su WebGPU: OCR leggero e veloce basato su Qwen3.5.',
-    caveat: 'Richiede WebGPU. Eccellente su stampatello, appunti puliti e formule; più debole sul corsivo stretto.',
+    description: 'LightOnOCR-3 1B (nov 2026) in Q4: OCR leggero e veloce (Pixtral + Qwen3).',
+    caveat: 'Usa WebGPU se stabile; se la GPU sbaglia o si resetta passa automaticamente alla modalità CPU (stabile) senza riscaricare nulla.',
     isLocal: true,
-    requiresWebGpu: true,
+    requiresWebGpu: false,
     modelId: 'tpendragon/LightOnOCR-3-1B-ONNX',
     sizeLabel: '~720 MB',
-    maxNewTokens: 160,
+    maxNewTokens: 80,
     expectedWeightFiles: 6,
   },
   {
@@ -108,8 +110,153 @@ export function parseRecognitionEngineId(raw: unknown): RecognitionEngineId {
   return 'auto';
 }
 
+const LOCAL_ENGINE_ID_SET = new Set<string>(LOCAL_ENGINE_IDS);
+
+export function isValidLocalEngineId(val: unknown): val is LocalEngineId {
+  return typeof val === 'string' && LOCAL_ENGINE_ID_SET.has(val);
+}
+
 export function isLocalRecognitionEngine(id: RecognitionEngineId): boolean {
   return RECOGNITION_ENGINE_MAP[id].isLocal;
+}
+
+const REQUIRED_ONNX_COMPONENTS = [
+  'vision_encoder',
+  'embed_tokens',
+  'decoder_model_merged',
+] as const;
+
+export function urlMatchesModelId(url: string, modelId: string): boolean {
+  if (!modelId) return false;
+  try {
+    const rawPathname = new URL(url).pathname;
+    let decoded = rawPathname;
+    try {
+      decoded = decodeURIComponent(rawPathname);
+    } catch {
+      decoded = rawPathname;
+    }
+    return decoded.includes(`/${modelId}/`) || decoded.endsWith(`/${modelId}`);
+  } catch {
+    return false;
+  }
+}
+
+export function getAllowedEngineDtypes(
+  engineId: LocalEngineId,
+): readonly ('fp16' | 'q4' | 'q4f16')[] {
+  if (engineId === 'lighton') return ['q4'];
+  if (engineId === 'glm') return ['fp16'];
+  return ['q4f16', 'q4'];
+}
+
+function isWeightUrlForDtype(
+  pathname: string,
+  component: string,
+  dtype: 'fp16' | 'q4' | 'q4f16',
+): boolean {
+  const lower = pathname.toLowerCase();
+  const base = `${component}_${dtype}.onnx`;
+  return lower.endsWith(`/${base}`) || lower.includes(`/${base}_data`);
+}
+
+/**
+ * Checks whether all ONNX graph + external weight chunks for a specific dtype
+ * are actually present in Cache API URLs (rejects tiny partial downloads and
+ * mixed-dtype leftovers).
+ */
+export function isModelDtypeCachedComplete(
+  urls: readonly string[],
+  engineId: LocalEngineId,
+  dtype: 'fp16' | 'q4' | 'q4f16',
+): boolean {
+  const meta = RECOGNITION_ENGINE_MAP[engineId];
+  const modelId = meta.modelId;
+  if (!modelId) return false;
+  const expectedFiles = meta.expectedWeightFiles ?? 6;
+  const matched = new Set<string>();
+
+  for (const url of urls) {
+    if (!urlMatchesModelId(url, modelId)) continue;
+    let decodedPath: string;
+    try {
+      const raw = new URL(url).pathname;
+      try {
+        decodedPath = decodeURIComponent(raw);
+      } catch {
+        decodedPath = raw;
+      }
+    } catch {
+      continue;
+    }
+    const lower = decodedPath.toLowerCase();
+    for (const component of REQUIRED_ONNX_COMPONENTS) {
+      if (isWeightUrlForDtype(lower, component, dtype)) {
+        matched.add(lower);
+        break;
+      }
+    }
+  }
+
+  if (matched.size < expectedFiles) return false;
+  for (const component of REQUIRED_ONNX_COMPONENTS) {
+    const graphSuffix = `/${component}_${dtype}.onnx`;
+    const dataToken = `/${component}_${dtype}.onnx_data`;
+    let hasGraph = false;
+    let hasData = false;
+    for (const p of matched) {
+      if (p.endsWith(graphSuffix)) hasGraph = true;
+      if (p.includes(dataToken)) hasData = true;
+    }
+    if (!hasGraph || !hasData) return false;
+  }
+  return true;
+}
+
+export function findCachedDtypeForEngine(
+  urls: readonly string[],
+  engineId: LocalEngineId,
+  preferredDtype?: 'fp16' | 'q4' | 'q4f16',
+): 'fp16' | 'q4' | 'q4f16' | null {
+  const candidates = preferredDtype
+    ? [preferredDtype]
+    : getAllowedEngineDtypes(engineId);
+  for (const dtype of candidates) {
+    if (isModelDtypeCachedComplete(urls, engineId, dtype)) {
+      return dtype;
+    }
+  }
+  return null;
+}
+
+export function hasAnyCachedWeightForDtype(
+  urls: readonly string[],
+  engineId: LocalEngineId,
+  dtype: 'fp16' | 'q4' | 'q4f16',
+): boolean {
+  const modelId = RECOGNITION_ENGINE_MAP[engineId].modelId;
+  if (!modelId) return false;
+  for (const url of urls) {
+    if (!urlMatchesModelId(url, modelId)) continue;
+    let decodedPath: string;
+    try {
+      const raw = new URL(url).pathname;
+      try {
+        decodedPath = decodeURIComponent(raw);
+      } catch {
+        decodedPath = raw;
+      }
+    } catch {
+      continue;
+    }
+    const lower = decodedPath.toLowerCase();
+    for (const component of REQUIRED_ONNX_COMPONENTS) {
+      if (isWeightUrlForDtype(lower, component, dtype)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function createInitialLocalEngineState(): LocalEngineState {
