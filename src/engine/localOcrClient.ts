@@ -413,6 +413,22 @@ function ensureWorker(mode: 'webgpu' | 'wasm'): Worker {
     }
 
     if (data.type === 'restart_for_cpu' && engineId === 'lighton') {
+      if (mode === 'wasm') {
+        const msg = 'Impossibile avviare LightOn 3 in modalità CPU stabile su questo browser.';
+        updateEngineState('lighton', {
+          status: 'error',
+          progress: 0,
+          device: undefined,
+          statusText: 'Errore avvio CPU',
+          error: msg,
+        });
+        if (p) {
+          pending.delete(reqId);
+          pendingRecognizePayloads.delete(reqId);
+          p.reject(new Error(msg));
+        }
+        return;
+      }
       const reason = typeof data.reason === 'string' ? data.reason : 'load_failed';
       const origPending = pending.get(reqId);
       const origPayload = pendingRecognizePayloads.get(reqId);
@@ -819,7 +835,19 @@ export async function loadLocalEngine(
       resolve: () => resolve(),
       reject,
     });
-    w.postMessage({ type: 'load', requestId, engineId, preferCpu });
+    try {
+      w.postMessage({ type: 'load', requestId, engineId, preferCpu });
+    } catch (err) {
+      pending.delete(requestId);
+      const message = err instanceof Error ? err.message : 'Errore di comunicazione con il worker locale.';
+      updateEngineState(engineId, {
+        status: 'error',
+        progress: 0,
+        statusText: 'Errore avvio',
+        error: message,
+      });
+      reject(err instanceof Error ? err : new Error(message));
+    }
   }).finally(() => {
     if (inFlightLoads.get(engineId) === loadPromise) {
       inFlightLoads.delete(engineId);
@@ -918,6 +946,7 @@ export async function unloadLocalEngine(engineId: LocalEngineId): Promise<void> 
     if (p.engineId === engineId) {
       pending.delete(id);
       pendingRecognizePayloads.delete(id);
+      clearRecognizeMeta(p.engineId, id);
       p.reject(new Error('Caricamento annullato.'));
     }
   }
@@ -928,6 +957,7 @@ export async function unloadLocalEngine(engineId: LocalEngineId): Promise<void> 
       if (p.workerMode !== mode) continue;
       pending.delete(id);
       pendingRecognizePayloads.delete(id);
+      clearRecognizeMeta(p.engineId, id);
       p.reject(new Error('Caricamento annullato.'));
     }
     terminateWorkerInstance(mode);
@@ -952,6 +982,7 @@ export async function unloadLocalEngine(engineId: LocalEngineId): Promise<void> 
   }
   const activeWorker = workers[mode];
   if (!activeWorker) {
+    clearRecognizeMeta(engineId);
     delete engineWorkerMode[engineId];
     // Still attempt best-effort cache cleanup from the main thread when worker is stopped
     const modelId = RECOGNITION_ENGINE_MAP[engineId].modelId;
@@ -1285,13 +1316,18 @@ export async function recognizeWithLocalEngine(
       },
     });
     signal?.addEventListener('abort', onAbort, { once: true });
-    w.postMessage({
-      type: 'recognize',
-      requestId,
-      engineId,
-      imageDataUrl,
-      language,
-    });
+    try {
+      w.postMessage({
+        type: 'recognize',
+        requestId,
+        engineId,
+        imageDataUrl,
+        language,
+      });
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error('Errore invio richiesta al worker locale.');
+      cancelRequest(error, false);
+    }
   });
 
   const rawText = res.text ?? '';

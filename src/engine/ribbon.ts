@@ -95,7 +95,12 @@ export function buildRibbonContour(
       deduped.push(p);
     }
   }
-  if (deduped.length === 0 && points.length > 0 && Number.isFinite(points[0].x)) {
+  if (
+    deduped.length === 0 &&
+    points.length > 0 &&
+    Number.isFinite(points[0].x) &&
+    Number.isFinite(points[0].y)
+  ) {
     deduped.push(points[0]);
   }
   return computeRibbonOffsets(deduped, baseWidth, zoom);
@@ -128,6 +133,9 @@ export function drawRibbonOnCanvas(
     const pad = Math.max(baseWidth * zoom, 8) + 8;
     if (
       !Number.isFinite(minSx) ||
+      !Number.isFinite(minSy) ||
+      !Number.isFinite(maxSx) ||
+      !Number.isFinite(maxSy) ||
       maxSx < -pad ||
       minSx > viewW + pad ||
       maxSy < -pad ||
@@ -144,15 +152,16 @@ export function drawRibbonOnCanvas(
     if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
     const sx = centerX + p.x * zoom + panX;
     const sy = centerY + p.y * zoom + panY;
+    const pressure = Number.isFinite(p.pressure) ? p.pressure : 0.5;
     const prev = screenPts[screenPts.length - 1];
     if (!prev) {
-      screenPts.push({ x: sx, y: sy, pressure: p.pressure, t_s: p.t_s });
+      screenPts.push({ x: sx, y: sy, pressure, t_s: p.t_s });
       continue;
     }
     const dx = sx - prev.x;
     const dy = sy - prev.y;
     if (dx * dx + dy * dy >= minDistSq) {
-      screenPts.push({ x: sx, y: sy, pressure: p.pressure, t_s: p.t_s });
+      screenPts.push({ x: sx, y: sy, pressure, t_s: p.t_s });
     }
   }
   if (screenPts.length === 0) return 0;

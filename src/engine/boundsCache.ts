@@ -43,8 +43,10 @@ export function isUniformPressureStroke(
   if (points.length === 0) return true;
   let minP = points[0].pressure;
   let maxP = points[0].pressure;
+  if (!Number.isFinite(minP)) return false;
   for (let i = 1; i < points.length; i++) {
     const pr = points[i].pressure;
+    if (!Number.isFinite(pr)) return false;
     if (pr < minP) minP = pr;
     if (pr > maxP) maxP = pr;
     if (maxP - minP >= tolerance) return false;

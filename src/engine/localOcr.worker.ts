@@ -4,13 +4,16 @@ import {
   GlmOcrForConditionalGeneration,
   InterruptableStoppingCriteria,
   LightOnOcrForConditionalGeneration,
+  LogitsProcessor,
   Qwen3_5ForConditionalGeneration,
   RawImage,
   env,
+  type Tensor,
 } from '@huggingface/transformers';
 import { isNaNLogitCorruption } from './latexFormat';
 import {
   RECOGNITION_ENGINE_MAP,
+  applyGeneratedOnlyLoopGuard,
   buildOrtWasmPaths,
   collectValidCachedModelUrls,
   createTokenStreamCounter,
@@ -18,11 +21,13 @@ import {
   formatOrtDiagnosticSnippet,
   formatRecognizePhaseLabel,
   getEngineDtype,
-  getEngineEosTokenIds,
   getQwenPrompt,
   isValidLocalEngineId,
+  mergeEosTokenIds,
+  normalizeImageProcessorConfig,
   urlMatchesModelId,
   type LocalEngineId,
+  type LoopGuardOptions,
   type RecognizePhase,
   type TokenLoopInfo,
 } from './recognitionEngines';
@@ -78,7 +83,36 @@ interface LoadedVlmEntry {
   model: {
     generate: (args: Record<string, unknown>) => Promise<unknown>;
     dispose?: () => Promise<unknown>;
+    generation_config?: { eos_token_id?: unknown };
+    config?: { eos_token_id?: unknown; text_config?: { eos_token_id?: unknown } };
   };
+}
+
+class GeneratedOnlyLoopGuardProcessor extends LogitsProcessor {
+  private readonly options: LoopGuardOptions;
+  private readonly onNan: () => void;
+  private nanReported = false;
+
+  constructor(options: LoopGuardOptions, onNan: () => void) {
+    super();
+    this.options = options;
+    this.onNan = onNan;
+  }
+
+  _call(inputIds: bigint[][], logits: Tensor): Tensor {
+    const indexed = logits as unknown as { [idx: number]: { data?: Float32Array } };
+    for (let i = 0; i < inputIds.length; i++) {
+      const slice = indexed[i];
+      const data = slice?.data;
+      if (!data) continue;
+      const res = applyGeneratedOnlyLoopGuard(inputIds[i], data, this.options);
+      if (res.nanDetected && !this.nanReported) {
+        this.nanReported = true;
+        this.onNan();
+      }
+    }
+    return logits;
+  }
 }
 
 // Always load remote ONNX weights from Hugging Face Hub
@@ -594,6 +628,11 @@ async function ensureLoaded(
       const processor = await AutoProcessor.from_pretrained(modelId, {
         progress_callback: tracker.callback as never,
       });
+      // Fix missing do_normalize / bicubic resample in preprocessor_config.json for cached & fresh loads
+      normalizeImageProcessorConfig(
+        (processor as { image_processor?: Record<string, unknown> }).image_processor,
+        engineId,
+      );
       const loaderOpts = {
         device,
         dtype,
@@ -731,7 +770,12 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : '';
-        if (msg.engineId === 'lighton' && (errMsg === 'RESTART_FOR_CPU' || errMsg === 'WASM_MODE_MISMATCH')) {
+        if (
+          msg.engineId === 'lighton' &&
+          !msg.preferCpu &&
+          configuredWasmMode !== 'wasm' &&
+          (errMsg === 'RESTART_FOR_CPU' || errMsg === 'WASM_MODE_MISMATCH')
+        ) {
           post({
             type: 'restart_for_cpu',
             requestId: msg.requestId,
@@ -799,12 +843,18 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
 
       const runInference = async (
         entry: LoadedVlmEntry,
-      ): Promise<{ text: string; cancelled: boolean; loopInfo?: TokenLoopInfo }> => {
+      ): Promise<{
+        text: string;
+        cancelled: boolean;
+        loopInfo?: TokenLoopInfo;
+        nanDetected?: boolean;
+      }> => {
         const isMathOnly = Boolean(RECOGNITION_ENGINE_MAP[entry.engineId].isMathOnly);
         let inputs: Record<string, unknown> | null = null;
         let generated: unknown = null;
         let trimmed: unknown = null;
         let loopInfo: TokenLoopInfo | undefined;
+        let nanDetected = false;
         try {
           const maxNewTokens = RECOGNITION_ENGINE_MAP[entry.engineId].maxNewTokens ?? 96;
           currentPhase = 'image';
@@ -865,6 +915,30 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
           activeRecognizeRequestId = msg.requestId;
           activeRecognizeEngineId = entry.engineId;
           activeStoppingCriteria = stoppingCriteria;
+          const promptLength =
+            (inputs as { input_ids?: { dims?: number[] } }).input_ids?.dims?.[1] ?? 0;
+          const eosIds = mergeEosTokenIds(
+            entry.engineId,
+            entry.model.generation_config?.eos_token_id,
+            entry.model.config?.eos_token_id,
+            entry.model.config?.text_config?.eos_token_id,
+            (entry.processor as { tokenizer?: { eos_token_id?: unknown } })?.tokenizer?.eos_token_id,
+          );
+          const loopGuard = new GeneratedOnlyLoopGuardProcessor(
+            {
+              promptLength,
+              eosTokenIds: new Set(eosIds),
+              repeatPenalty: 1.08,
+              minCountForPenalty: 2,
+              // Math expressions can legitimately repeat short operator patterns, so use a wider n-gram window
+              noRepeatNgramSize: isMathOnly ? 5 : 4,
+              windowSize: 64,
+            },
+            () => {
+              nanDetected = true;
+              stoppingCriteria.interrupt();
+            },
+          );
           let lastTokenEmit = 0;
           const streamer = createTokenStreamCounter(
             (tokenCount) => {
@@ -884,19 +958,22 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
             ...inputs,
             max_new_tokens: maxNewTokens,
             do_sample: false,
+            logits_processor: [loopGuard],
             stopping_criteria: [stoppingCriteria],
             streamer,
-            // Explicit EOS IDs prevent runaway decoding if generation_config metadata is missing;
-            // do not set repetition_penalty (penalizes <|im_end|> and double letters in Transformers.js).
-            eos_token_id: [...getEngineEosTokenIds(entry.engineId)],
+            // Union of verified EOS IDs and model/tokenizer metadata so valid stop tokens are never dropped
+            eos_token_id: eosIds,
           };
           generated = await entry.model.generate(generateArgs);
           if (cancelledRequestIds.delete(msg.requestId)) {
             return { text: '', cancelled: true };
           }
+          if (nanDetected) {
+            return { text: '', cancelled: false, nanDetected: true };
+          }
           currentPhase = 'decode';
           emitRecognizeProgress(entry.engineId, 'decode', generatedTokens, isMathOnly);
-          const inputLen = (inputs as { input_ids?: { dims?: number[] } }).input_ids?.dims?.[1] ?? 0;
+          const inputLen = promptLength;
           const genLen = (generated as { dims?: number[] } | null)?.dims?.[1];
           if (typeof genLen === 'number' && inputLen > 0 && genLen <= inputLen) {
             return { text: '', cancelled: false };
@@ -951,6 +1028,27 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
             text: '',
             elapsedMs: Date.now() - t0,
             cancelled: true,
+          });
+          return;
+        }
+
+        // Handle early NaN logit collapse caught on the very first decode step
+        if (result.nanDetected) {
+          if (entry.engineId === 'lighton' && entry.device === 'webgpu') {
+            await disposeLoadedEntry('lighton');
+            post({
+              type: 'restart_for_cpu',
+              requestId: msg.requestId,
+              engineId: 'lighton',
+              reason: 'gpu_nan',
+            });
+            return;
+          }
+          post({
+            type: 'error',
+            requestId: msg.requestId,
+            engineId: msg.engineId,
+            error: `Valori numerici non validi (NaN) su ${entry.device === 'webgpu' ? 'WebGPU' : 'CPU'}: riprova o usa un altro modello.`,
           });
           return;
         }
@@ -1058,6 +1156,23 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
             requestId: msg.requestId,
             engineId: 'lighton',
             reason: 'load_failed',
+          });
+          return;
+        }
+        // transformers.js generate() has no try/finally around its decode loop, so a mid-generation
+        // ORT/WebGPU failure can leak gpu-buffer KV-cache tensors until the tab crashes. Release the
+        // worker cleanly while keeping weights cached so the next reload starts fresh.
+        const failedPhase = currentPhase as RecognizePhase;
+        if (failedPhase === 'generate' && entry?.device === 'webgpu' && isWebGpuRuntimeError(err)) {
+          const dtype = entry.dtype;
+          loadedModels.delete(msg.engineId);
+          const isCached = await isModelCached(msg.engineId, dtype);
+          post({
+            type: 'device_lost',
+            requestId: msg.requestId,
+            engineId: msg.engineId,
+            isCached,
+            error: formatFriendlyError(err, msg.engineId, entry.device, phaseLabel),
           });
           return;
         }

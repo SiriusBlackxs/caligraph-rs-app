@@ -132,6 +132,7 @@ import {
   MAX_BG_IMAGE_PIXELS,
   MAX_BG_IMAGE_SIDE,
   MAX_PDF_UPLOAD_BYTES,
+  isSafeBgDataUrl,
 } from '../engine/limits';
 import {
   cloneSmartNoteWithOffset,
@@ -507,6 +508,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   });
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const closeColorPicker = useCallback(() => setColorPickerOpen(false), []);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const [pointerProfile, setPointerProfile] = useState<PointerProfileMode>(() => {
     try {
       const saved = window.localStorage.getItem('caligraph.pointerProfile');
@@ -931,7 +934,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const personalLexiconRef = useRef<Set<string>>(personalLexicon);
   personalLexiconRef.current = personalLexicon;
   const bgImageElRef = useRef<HTMLImageElement | null>(null);
+  const docGenerationRef = useRef<number>(docGeneration);
+  docGenerationRef.current = docGeneration;
   const editingNoteCancelledRef = useRef<boolean>(false);
+  const editingNoteCommittedRef = useRef<boolean>(false);
+  const editWordCommittedRef = useRef<boolean>(false);
   const selectMarqueeRef = useRef<{
     x0: number;
     y0: number;
@@ -1117,10 +1124,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         setContextStatus(isPdf ? 'PDF troppo grande (limite 30 MB)' : 'Immagine troppo grande (limite 15 MB)');
         return;
       }
+      const startDocGen = docGenerationRef.current;
+      const isStale = () => docGenerationRef.current !== startDocGen || !isMountedRef.current;
       if (isPdf) {
         void import('../engine/pdfImport')
           .then(({ renderPdfFileToImages }) => renderPdfFileToImages(file, { maxPages: 1 }))
           .then((pages) => {
+            if (isStale()) return;
             if (pages[0]) {
               setBackgroundImage(pages[0].dataUrl);
             } else {
@@ -1128,6 +1138,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             }
           })
           .catch(() => {
+            if (isStale()) return;
             setContextStatus('Impossibile leggere il PDF selezionato');
           });
         return;
@@ -1138,6 +1149,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       }
 
       const drawToDataUrl = (source: CanvasImageSource, srcW: number, srcH: number): boolean => {
+        if (isStale()) return false;
         if (
           srcW <= 0 ||
           srcH <= 0 ||
@@ -1156,7 +1168,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         off.width = w;
         off.height = h;
         const ctx = off.getContext('2d');
-        if (ctx) {
+        if (ctx && !isStale()) {
           // Fill white behind transparent PNG/WebP before encoding as JPEG so transparency doesn't turn black
           ctx.fillStyle = '#ffffff';
           ctx.fillRect(0, 0, w, h);
@@ -1237,7 +1249,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   useEffect(() => {
     bgImageElRef.current = null;
     markDirty();
-    if (!backgroundImage) {
+    if (!backgroundImage || !isSafeBgDataUrl(backgroundImage)) {
       return;
     }
     const img = new Image();
@@ -1806,6 +1818,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       activeGuidesRef.current = null;
       setSelectedIds([]);
       setSelectedNoteId(null);
+      editingNoteCancelledRef.current = false;
+      editingNoteCommittedRef.current = false;
+      editWordCommittedRef.current = false;
       setEditingNoteId(null);
       setNewTextPos(null);
       setHistoryTick((t) => t + 1);
@@ -2840,6 +2855,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const onBlur = () => {
       setIsSpaceDown(false);
       if (
+        isErasingRef.current ||
         rotateNoteRef.current ||
         rotateSelectionRef.current ||
         resizeSelectionRef.current ||
@@ -2853,6 +2869,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       isPanningRef.current = false;
       isDrawingRef.current = false;
       isErasingRef.current = false;
+      activePointsRef.current = [];
+      activeRawPointsRef.current = [];
       hlShiftStartRef.current = false;
       shapeDragRef.current = null;
       selectMarqueeRef.current = null;
@@ -3846,6 +3864,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         rafId = 0;
       }
       observer.disconnect();
+      if (staticCacheCanvasRef.current) {
+        staticCacheCanvasRef.current.width = 0;
+        staticCacheCanvasRef.current.height = 0;
+        staticCacheCanvasRef.current = null;
+      }
     };
   }, []);
 
@@ -4032,6 +4055,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         hlShiftStartRef.current = false;
         shapeDragRef.current = null;
         selectMarqueeRef.current = null;
+        moveSelectionRef.current = null;
+        resizeSelectionRef.current = null;
+        rotateSelectionRef.current = null;
+        rotateNoteRef.current = null;
+        dragNoteRef.current = null;
+        activeGuidesRef.current = null;
         activePointsRef.current = [];
         activeRawPointsRef.current = [];
         activePointerIdRef.current = null;
@@ -4820,7 +4849,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           for (const id of expandedIds) {
             pendingClustersRef.current.delete(id);
           }
-          setStrokes((prev) => prev.map((s) => (extraSet.has(s.id) ? { ...s, deleted: true } : s)));
+          const updated = strokesRef.current.map((s) =>
+            extraSet.has(s.id) ? { ...s, deleted: true } : s,
+          );
+          strokesRef.current = updated;
+          setStrokes(updated);
           markDirty();
         }
         historyRef.current.push({ type: 'delete_strokes', ids: expandedIds });
@@ -5524,7 +5557,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 onHighlighterWidthChange={handleHighlighterWidthChange}
                 onHighlighterOpacityChange={handleHighlighterOpacityChange}
                 onPenLineStyleChange={handlePenLineStyleChange}
-                onClose={() => setColorPickerOpen(false)}
+                onClose={closeColorPicker}
               />
             )}
           </div>
@@ -5735,7 +5768,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 snapGuidesEnabled={snapGuidesEnabled}
                 onSnapGuidesChange={handleSnapGuidesChange}
                 onMarkDirty={markDirty}
-                onClose={() => setSettingsOpen(false)}
+                onClose={closeSettings}
               />
             )}
           </div>
@@ -5856,6 +5889,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               if (!rect) return;
               const sx = rect.width * 0.5 + hitNote.x * zoomRef.current + panRef.current.x;
               const sy = rect.height * 0.5 + hitNote.y * zoomRef.current + panRef.current.y;
+              editingNoteCancelledRef.current = false;
+              editingNoteCommittedRef.current = false;
               setEditingNoteId(hitNote.id);
               setEditingNoteDraft(hitNote.text);
               setEditingNotePos({
@@ -6003,6 +6038,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 editingNoteCancelledRef.current = false;
                 return;
               }
+              if (editingNoteCommittedRef.current) {
+                return;
+              }
+              editingNoteCommittedRef.current = true;
               const cleaned = editingNoteDraft.replace(/\s+/g, ' ').trim();
               const targetId = editingNoteId;
               const existing = smartNotesRef.current.find((n) => n.id === targetId);
@@ -6057,6 +6096,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   value={editingNoteDraft}
                   onFocus={(ev) => {
                     editingNoteCancelledRef.current = false;
+                    editingNoteCommittedRef.current = false;
                     ev.currentTarget.select();
                   }}
                   onChange={(ev) => setEditingNoteDraft(ev.target.value)}
@@ -6113,6 +6153,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               if (!rect) return;
               const sx = rect.width * 0.5 + note.x * zoomRef.current + panRef.current.x;
               const sy = rect.height * 0.5 + note.y * zoomRef.current + panRef.current.y;
+              editingNoteCancelledRef.current = false;
+              editingNoteCommittedRef.current = false;
               setEditingNoteId(note.id);
               setEditingNoteDraft(note.text);
               setEditingNotePos({
@@ -6195,6 +6237,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     <span className="hidden sm:inline" aria-hidden="true">·</span>
                     {editingWord && editableCluster ? (() => {
                       const applyManualClusterWord = (rawNext: string) => {
+                        if (editWordCommittedRef.current) return;
+                        editWordCommittedRef.current = true;
                         const nextText = rawNext.trim();
                         const cid = editableCluster.clusterId;
                         setEditingWord(false);
@@ -6315,6 +6359,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                         type="button"
                         title="Clicca per correggere la parola riconosciuta"
                         onClick={() => {
+                          editWordCommittedRef.current = false;
                           setEditDraft(editableCluster.text);
                           setEditingWord(true);
                         }}

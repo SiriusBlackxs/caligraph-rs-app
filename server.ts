@@ -10,20 +10,36 @@ const PORT = Number(process.env.PORT ?? 3000);
 
 const IS_PROD = process.env.NODE_ENV === "production";
 
+// Pin the optional onnxruntime-web CDN fallback to the exact installed package version and /dist/ path.
+const ORT_CDN_FALLBACK = (() => {
+  try {
+    const pkgPath = path.resolve(__dirname, "node_modules/onnxruntime-web/package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: unknown };
+    if (typeof pkg.version === "string" && /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(pkg.version)) {
+      return `https://cdn.jsdelivr.net/npm/onnxruntime-web@${pkg.version}/dist/`;
+    }
+  } catch {
+    // Omit CDN fallback if package metadata is unavailable.
+  }
+  return "";
+})();
+const ORT_CDN_SRC = ORT_CDN_FALLBACK ? ` ${ORT_CDN_FALLBACK}` : "";
+
 // JSON-LD in index.html is non-executable data, so production script-src omits 'unsafe-inline'.
 // Dev mode keeps 'unsafe-inline' only for Vite's React Refresh preamble.
 const CSP_DIRECTIVES = [
   "default-src 'self'",
   // Production script-src omits 'unsafe-inline'.
   // blob: and 'unsafe-eval' are required by onnxruntime-web (Blob URL WASM factory + Emscripten embind).
+  // ORT_CDN_SRC permits only the exact onnxruntime-web /dist/ fallback when self.location.origin is unavailable.
   IS_PROD
-    ? "script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval'"
-    : "script-src 'self' 'unsafe-inline' blob: 'wasm-unsafe-eval' 'unsafe-eval'",
+    ? `script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval'${ORT_CDN_SRC}`
+    : `script-src 'self' 'unsafe-inline' blob: 'wasm-unsafe-eval' 'unsafe-eval'${ORT_CDN_SRC}`,
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob:",
   // data:/blob: required by RawImage.fromURL(dataUrl); *.hf.co / *.huggingface.co cover HF Hub regional CDN redirects.
-  "connect-src 'self' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co",
+  `connect-src 'self' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co${ORT_CDN_SRC}`,
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
@@ -74,8 +90,9 @@ async function startServer() {
       res.status(404).end();
       return;
     }
-    const targetPath = path.join(ORT_DIST_DIR, fileName);
-    if (!fs.existsSync(targetPath)) {
+    const resolvedOrtDir = path.resolve(ORT_DIST_DIR);
+    const targetPath = path.resolve(resolvedOrtDir, fileName);
+    if (!targetPath.startsWith(resolvedOrtDir + path.sep) || !fs.existsSync(targetPath)) {
       res.status(404).end();
       return;
     }
@@ -145,8 +162,8 @@ async function startServer() {
       const safeOrigin = escapeHtmlAttr(origin);
       const canonicalTag = `    <link rel="canonical" href="${safeOrigin}/" />\n    <meta property="og:url" content="${safeOrigin}/" />`;
       return rawIndexHtml
-        .replace(/content="\/og-image\.jpg"/g, `content="${safeOrigin}/og-image.jpg"`)
-        .replace("</head>", `${canonicalTag}\n  </head>`);
+        .replace(/content="\/og-image\.jpg"/g, () => `content="${safeOrigin}/og-image.jpg"`)
+        .replace("</head>", () => `${canonicalTag}\n  </head>`);
     };
 
     const sendHtml = (req: express.Request, res: express.Response) => {

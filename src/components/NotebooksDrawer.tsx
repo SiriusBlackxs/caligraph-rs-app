@@ -124,10 +124,10 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
       });
       return () => window.cancelAnimationFrame(raf);
     }
-    if (previousFocusRef.current && typeof previousFocusRef.current.focus === 'function') {
+    if (previousFocusRef.current?.isConnected && typeof previousFocusRef.current.focus === 'function') {
       previousFocusRef.current.focus();
-      previousFocusRef.current = null;
     }
+    previousFocusRef.current = null;
   }, [open]);
 
   useEffect(() => {
@@ -139,10 +139,10 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
       });
       return () => window.cancelAnimationFrame(raf);
     }
-    if (beforeBackupFocusRef.current && typeof beforeBackupFocusRef.current.focus === 'function') {
+    if (beforeBackupFocusRef.current?.isConnected && typeof beforeBackupFocusRef.current.focus === 'function') {
       beforeBackupFocusRef.current.focus();
-      beforeBackupFocusRef.current = null;
     }
+    beforeBackupFocusRef.current = null;
   }, [pendingBackupFile]);
 
   useEffect(() => {

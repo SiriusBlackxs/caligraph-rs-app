@@ -191,6 +191,9 @@ const AngleBadgeControl: React.FC<AngleBadgeControlProps> = ({
               isDraggingSliderRef.current = false;
               onSetAngleDeg(sliderDeg, true);
             }}
+            onBlur={() => {
+              isDraggingSliderRef.current = false;
+            }}
             onKeyUp={(e) => {
               if (
                 e.key === 'ArrowLeft' ||

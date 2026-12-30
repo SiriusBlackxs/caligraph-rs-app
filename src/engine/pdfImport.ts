@@ -44,37 +44,39 @@ export async function renderPdfFileToImages(
     for (let pageNum = 1; pageNum <= total; pageNum++) {
       options.onProgress?.(pageNum, total);
       const page = await pdf.getPage(pageNum);
-      const baseViewport = page.getViewport({ scale: 1 });
-      const longest = Math.max(baseViewport.width, baseViewport.height, 1);
-      const scale = Math.min(2.0, Math.max(0.05, maxEdgePx / longest));
-      const viewport = page.getViewport({ scale });
-
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(viewport.width));
-      canvas.height = Math.max(1, Math.round(viewport.height));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) continue;
+      try {
+        const baseViewport = page.getViewport({ scale: 1 });
+        const longest = Math.max(baseViewport.width, baseViewport.height, 1);
+        const scale = Math.min(2.0, Math.max(0.05, maxEdgePx / longest));
+        const viewport = page.getViewport({ scale });
 
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
 
-      await page.render({
-        canvas,
-        canvasContext: ctx,
-        viewport,
-      }).promise;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
-      results.push({
-        pageNumber: pageNum,
-        dataUrl,
-        width: canvas.width,
-        height: canvas.height,
-      });
+        await page.render({
+          canvas,
+          canvasContext: ctx,
+          viewport,
+        }).promise;
 
-      page.cleanup();
-      canvas.width = 0;
-      canvas.height = 0;
+        const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+        results.push({
+          pageNumber: pageNum,
+          dataUrl,
+          width: canvas.width,
+          height: canvas.height,
+        });
+      } finally {
+        page.cleanup();
+        canvas.width = 0;
+        canvas.height = 0;
+      }
     }
 
     return results;

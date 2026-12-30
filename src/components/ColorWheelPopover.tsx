@@ -157,13 +157,16 @@ export function ColorWheelPopover({
   const [light, setLight] = useState(initHsl.l);
   const [hexDraft, setHexDraft] = useState(activeColor.toLowerCase());
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const container = dialogRef.current;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key === 'Tab' && container) {
@@ -194,9 +197,9 @@ export function ColorWheelPopover({
     return () => {
       window.cancelAnimationFrame(raf);
       window.removeEventListener('keydown', onKey);
-      if (prev && typeof prev.focus === 'function') prev.focus();
+      if (prev?.isConnected && typeof prev.focus === 'function') prev.focus();
     };
-  }, [onClose]);
+  }, []);
 
   useEffect(() => {
     const next = hexToHsl(activeColor);

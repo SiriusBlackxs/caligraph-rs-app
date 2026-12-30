@@ -9,6 +9,7 @@ import {
 } from './latexFormat';
 import {
   RECOGNITION_ENGINES,
+  applyGeneratedOnlyLoopGuard,
   buildOrtWasmPaths,
   createTokenStreamCounter,
   detectDegenerateTokenLoop,
@@ -23,6 +24,8 @@ import {
   isLocalRecognitionEngine,
   isModelDtypeCachedComplete,
   isValidLocalEngineId,
+  mergeEosTokenIds,
+  normalizeImageProcessorConfig,
   parseRecognitionEngineId,
   resolveFallbackNotice,
   shouldTerminateUnresponsiveWorker,
@@ -772,4 +775,148 @@ test('detectDegenerateTokenLoop catches NaN collapses and short repeating cycles
   }
   assert.equal(loops.length, 1);
   assert.deepEqual(loops[0], { patternLength: 1, tokenCount: 12 });
+});
+
+test('mergeEosTokenIds unions explicit and metadata stop tokens safely', () => {
+  assert.deepEqual(
+    mergeEosTokenIds('lighton', [151645, 151644], 151643n, -1, null, 'bad', 151646),
+    [151645, 151643, 151644, 151646],
+  );
+  assert.deepEqual(mergeEosTokenIds('glm', undefined, 59254), [59246, 59253, 59254]);
+  assert.deepEqual(mergeEosTokenIds('qwen', [248046, 248044, 248045]), [248046, 248044, 248045]);
+});
+
+test('applyGeneratedOnlyLoopGuard skips prompt/EOS, breaks loops, and detects NaN logits immediately', () => {
+  const eos = new Set([9, 10]);
+
+  // NaN at index 0 triggers immediate nanDetected (GreedySampler would silently pick token 0)
+  const nanLogits = new Float32Array([Number.NaN, 1.0, 2.0, 3.0]);
+  assert.equal(
+    applyGeneratedOnlyLoopGuard([1n, 2n], nanLogits, { promptLength: 2, eosTokenIds: eos }).nanDetected,
+    true,
+  );
+
+  // All -Infinity logits also trigger nanDetected
+  const infLogits = new Float32Array([-Infinity, -Infinity, -Infinity]);
+  assert.equal(
+    applyGeneratedOnlyLoopGuard([1n], infLogits, { promptLength: 1, eosTokenIds: eos }).nanDetected,
+    true,
+  );
+
+  // Prompt tokens & EOS tokens are NEVER penalized
+  const cleanLogits = new Float32Array([1, 4, 2, -2, 5, 1, 1, 1, 1, 3, 2]);
+  const res1 = applyGeneratedOnlyLoopGuard(
+    [1n, 1n, 1n, 9n, 9n, 9n, 4n, 4n, 3n, 3n, 3n],
+    cleanLogits,
+    { promptLength: 6, eosTokenIds: eos, repeatPenalty: 1.1, minCountForPenalty: 2, noRepeatNgramSize: 4 },
+  );
+  assert.equal(res1.nanDetected, false);
+  assert.equal(cleanLogits[1], 4); // prompt-only token untouched
+  assert.equal(cleanLogits[9], 3); // EOS untouched
+  assert.ok(cleanLogits[4] < 5); // repeated positive generated token attenuated
+  assert.ok(cleanLogits[3] < -2); // repeated negative generated token pushed lower
+
+  // Repeated generated 4-gram blocks next repeated token (unless it is EOS)
+  const ngramLogits = new Float32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  applyGeneratedOnlyLoopGuard(
+    [100n, 1n, 2n, 3n, 4n, 1n, 2n, 3n],
+    ngramLogits,
+    { promptLength: 1, eosTokenIds: eos, repeatPenalty: 1.0, noRepeatNgramSize: 4 },
+  );
+  assert.equal(ngramLogits[4], -Infinity);
+
+  const eosNgramLogits = new Float32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  applyGeneratedOnlyLoopGuard(
+    [100n, 1n, 2n, 3n, 9n, 1n, 2n, 3n],
+    eosNgramLogits,
+    { promptLength: 1, eosTokenIds: eos, repeatPenalty: 1.0, noRepeatNgramSize: 4 },
+  );
+  assert.equal(eosNgramLogits[9], 9); // EOS never banned by no-repeat n-gram
+});
+
+test('detectDegenerateTokenLoop catches longer 9-20 token repeating phrase/LaTeX cycles', () => {
+  const longCycle = [101n, 102n, 103n, 104n, 105n, 106n, 107n, 108n, 109n, 110n];
+  assert.equal(detectDegenerateTokenLoop([...longCycle, ...longCycle]), null);
+  assert.deepEqual(detectDegenerateTokenLoop([...longCycle, ...longCycle, ...longCycle]), {
+    patternLength: 10,
+    tokenCount: 30,
+  });
+});
+
+test('normalizeImageProcessorConfig restores missing do_normalize and bicubic resample', () => {
+  // Mirrors GLM-OCR-ONNX preprocessor_config.json (missing do_normalize & resample)
+  const glmProcessor = {
+    do_normalize: undefined as boolean | undefined,
+    do_rescale: true,
+    do_convert_rgb: true,
+    resample: 2,
+    image_mean: [0.48145466, 0.4578275, 0.40821073],
+    image_std: [0.26862954, 0.26130258, 0.27577711],
+    config: { do_rescale: true },
+  };
+  assert.deepEqual(normalizeImageProcessorConfig(glmProcessor, 'glm'), {
+    patchedNormalize: true,
+    patchedResample: true,
+  });
+  assert.equal(glmProcessor.do_normalize, true);
+  assert.equal(glmProcessor.resample, 3);
+  assert.equal((glmProcessor.config as Record<string, unknown>).do_normalize, true);
+  assert.equal((glmProcessor.config as Record<string, unknown>).resample, 3);
+
+  // Mirrors Qwen3.5-4B-ONNX-OPT preprocessor_config.json
+  const qwenProcessor = {
+    do_normalize: undefined as boolean | undefined,
+    resample: 2,
+    image_mean: [0.5, 0.5, 0.5],
+    image_std: [0.5, 0.5, 0.5],
+    config: {},
+  };
+  assert.deepEqual(normalizeImageProcessorConfig(qwenProcessor, 'qwen'), {
+    patchedNormalize: true,
+    patchedResample: true,
+  });
+  assert.equal(qwenProcessor.do_normalize, true);
+  assert.equal(qwenProcessor.resample, 3);
+
+  // Never overrides explicit do_normalize: false or explicit config.resample: 2
+  const explicitProcessor = {
+    do_normalize: false,
+    resample: 2,
+    image_mean: [0.5, 0.5, 0.5],
+    image_std: [0.5, 0.5, 0.5],
+    config: { do_normalize: false, resample: 2 },
+  };
+  assert.deepEqual(normalizeImageProcessorConfig(explicitProcessor, 'lighton'), {
+    patchedNormalize: false,
+    patchedResample: false,
+  });
+  assert.equal(explicitProcessor.do_normalize, false);
+  assert.equal(explicitProcessor.resample, 2);
+
+  // Safely handles null/undefined or missing mean/std
+  assert.deepEqual(normalizeImageProcessorConfig(null, 'glm'), {
+    patchedNormalize: false,
+    patchedResample: false,
+  });
+  const noStats = { do_normalize: undefined as boolean | undefined, config: {} };
+  assert.deepEqual(normalizeImageProcessorConfig(noStats, 'glm'), {
+    patchedNormalize: false,
+    patchedResample: true,
+  });
+  assert.equal(noStats.do_normalize, undefined);
+
+  // Transformers.js ImageProcessor extends Callable (typeof === 'function')
+  const callableProcessor = Object.assign(() => {}, {
+    do_normalize: undefined as boolean | undefined,
+    resample: 2,
+    image_mean: [0.5, 0.5, 0.5],
+    image_std: [0.5, 0.5, 0.5],
+    config: {},
+  });
+  assert.deepEqual(normalizeImageProcessorConfig(callableProcessor, 'qwen'), {
+    patchedNormalize: true,
+    patchedResample: true,
+  });
+  assert.equal(callableProcessor.do_normalize, true);
+  assert.equal(callableProcessor.resample, 3);
 });

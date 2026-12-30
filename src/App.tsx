@@ -235,6 +235,9 @@ export default function App() {
 
   const historyRef = useRef<HistoryStack>(new HistoryStack());
   const pageHistoriesRef = useRef<Map<string, HistoryStack>>(new Map());
+  if (pageHistoriesRef.current.size === 0 && initialRef.current) {
+    pageHistoriesRef.current.set(initialRef.current.lib.activePageId, historyRef.current);
+  }
   const getOrCreatePageHistory = useCallback((pageId: string): HistoryStack => {
     let stack = pageHistoriesRef.current.get(pageId);
     if (!stack) {
@@ -270,6 +273,20 @@ export default function App() {
     return idx >= 0 ? idx : 0;
   }, [activeNotebook.pages, activePageId]);
   const activePage = activeNotebook.pages[activePageIndex];
+  const latestPersistedRef = useRef<SavedLibraryV2>({
+    activeNotebookId: activeNotebook.id,
+    activePageId: activePage.id,
+    contextAiEnabled,
+    settleDelayMs,
+    notebooks,
+  });
+  latestPersistedRef.current = {
+    activeNotebookId: activeNotebook.id,
+    activePageId: activePage.id,
+    contextAiEnabled,
+    settleDelayMs,
+    notebooks,
+  };
 
   const markUserEdited = useCallback(() => {
     if (!idbReadyRef.current) {
@@ -396,11 +413,14 @@ export default function App() {
         }
       }
       idbReadyRef.current = true;
+      if (!restored && userEditedBeforeIdbRef.current) {
+        saveSchedulerRef.current?.schedule(latestPersistedRef.current);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [showNotice]);
+  }, [resetAllHistories, showNotice]);
 
   const saveSchedulerRef = useRef<ReturnType<typeof createSaveScheduler<SavedLibraryV2>> | null>(
     null,
@@ -676,7 +696,8 @@ export default function App() {
   );
 
   const handleAddPage = useCallback(() => {
-    if (activeNotebook.pages.length >= MAX_PAGES_PER_NOTEBOOK) {
+    const currentNb = notebooksRef.current.find((n) => n.id === activeNotebook.id) ?? activeNotebook;
+    if (currentNb.pages.length >= MAX_PAGES_PER_NOTEBOOK) {
       showNotice(`Limite raggiunto: massimo ${MAX_PAGES_PER_NOTEBOOK} pagine per quaderno`, {
         level: 'error',
         persistent: true,
@@ -703,14 +724,17 @@ export default function App() {
     setActivePageId(pgId);
     setImportNotice(null);
     setDocGeneration((g) => g + 1);
-  }, [activeNotebook.id, activeNotebook.pages.length, markUserEdited, showNotice, switchHistoryToPage]);
+  }, [activeNotebook, markUserEdited, showNotice, switchHistoryToPage]);
 
   const handleDeletePage = useCallback(
     (pageId: string) => {
-      if (activeNotebook.pages.length <= 1) return;
+      const currentNb = notebooksRef.current.find((n) => n.id === activeNotebook.id) ?? activeNotebook;
+      if (currentNb.pages.length <= 1) return;
+      const curIdx = currentNb.pages.findIndex((p) => p.id === activePage.id);
+      const nextPages = currentNb.pages.filter((p) => p.id !== pageId);
+      if (nextPages.length === currentNb.pages.length) return;
       pageHistoriesRef.current.delete(pageId);
       markUserEdited();
-      const nextPages = activeNotebook.pages.filter((p) => p.id !== pageId);
       setNotebooks((prev) =>
         prev.map((nb) =>
           nb.id === activeNotebook.id
@@ -719,13 +743,13 @@ export default function App() {
         ),
       );
       if (pageId === activePage.id) {
-        const nextId = nextPages[Math.min(activePageIndex, nextPages.length - 1)].id;
+        const nextId = nextPages[Math.min(Math.max(0, curIdx), nextPages.length - 1)].id;
         switchHistoryToPage(nextId);
         setActivePageId(nextId);
         setDocGeneration((g) => g + 1);
       }
     },
-    [activeNotebook.id, activeNotebook.pages, activePage.id, activePageIndex, markUserEdited, switchHistoryToPage],
+    [activeNotebook, activePage.id, markUserEdited, switchHistoryToPage],
   );
 
   const handleImportPdfFile = useCallback(
@@ -765,7 +789,6 @@ export default function App() {
           return;
         }
         markUserEdited();
-        historyRef.current.clear();
         const nbId = genSafeId('nb');
         const pages: NotebookPage[] = rendered.map((pg) => ({
           id: genSafeId('pg'),
@@ -774,6 +797,7 @@ export default function App() {
           smartNotes: [],
           backgroundImage: pg.dataUrl,
         }));
+        switchHistoryToPage(pages[0].id);
         const title = sanitizeNotebookTitle(file.name.replace(/\.pdf$/i, ''), 'PDF annotato');
         setNotebooks((prev) =>
           prev.length >= MAX_NOTEBOOKS
@@ -820,7 +844,7 @@ export default function App() {
         );
       }
     },
-    [markUserEdited, notebooks.length, showNotice],
+    [markUserEdited, notebooks.length, showNotice, switchHistoryToPage],
   );
 
   const handleJumpToPage = useCallback((notebookId: string, pageId: string) => {
@@ -867,7 +891,6 @@ export default function App() {
           return;
         }
         markUserEdited();
-        historyRef.current.clear();
         const nbId = genSafeId('nb');
         const importedPages: NotebookPage[] = doc.pages.map((pg, idx) => ({
           id: genSafeId('pg'),
@@ -876,6 +899,7 @@ export default function App() {
           smartNotes: pg.smartNotes,
           ...(pg.backgroundImage ? { backgroundImage: pg.backgroundImage } : {}),
         }));
+        switchHistoryToPage(importedPages[0].id);
         const importedTitle = sanitizeNotebookTitle(
           file.name.replace(/\.(xopp|xoj|xml)$/i, ''),
           'Importato',
@@ -920,7 +944,7 @@ export default function App() {
         });
       }
     },
-    [markUserEdited, notebooks.length, showNotice],
+    [markUserEdited, notebooks.length, showNotice, switchHistoryToPage],
   );
 
   const handleExportXopp = useCallback(async () => {
@@ -1004,7 +1028,8 @@ export default function App() {
           return;
         }
         markUserEdited();
-        historyRef.current.clear();
+        resetAllHistories();
+        pageHistoriesRef.current.set(restored.activePageId, historyRef.current);
         invalidateSelectiveSaveCache(saveCacheRef.current);
         setNotebooks(restored.notebooks);
         setActiveNotebookId(restored.activeNotebookId);
@@ -1023,7 +1048,7 @@ export default function App() {
         });
       }
     },
-    [markUserEdited, showNotice],
+    [markUserEdited, resetAllHistories, showNotice],
   );
 
   const handleExportPng = useCallback(async () => {
@@ -1304,7 +1329,7 @@ export default function App() {
           onOpenNotebooks={() => setNotebooksOpen(true)}
         />
         {activeTab !== 'canvas' && (
-          <ErrorBoundary inline onBack={() => setActiveTab('canvas')}>
+          <ErrorBoundary key={activeTab} inline onBack={() => setActiveTab('canvas')}>
             <Suspense
               fallback={
                 <div className="flex-1 flex items-center justify-center text-neutral-400 text-xs gap-2">

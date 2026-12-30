@@ -1,6 +1,5 @@
 import {
   classifyStrokeCandidates,
-  classifyStrokeOffline,
   getGlyphDefinition,
   hasGlyphTemplate,
   hasMultiStrokeTemplate,

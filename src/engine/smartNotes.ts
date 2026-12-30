@@ -523,13 +523,14 @@ export function drawSmartNoteOnCanvas(
     const boxH = visualH * 1.3 + pad * 2;
     const tf = typeof ctx.getTransform === 'function' ? ctx.getTransform() : null;
     const dprScale = tf ? Math.max(1, Math.min(3, Math.hypot(tf.a, tf.b))) : 1;
-    const scratch = getEraseScratchCanvas(boxW * dprScale, boxH * dprScale);
+    const effScale = Math.min(dprScale, 4096 / Math.max(1, boxW), 4096 / Math.max(1, boxH));
+    const scratch = getEraseScratchCanvas(boxW * effScale, boxH * effScale);
     const sCtx = scratch?.getContext('2d');
     if (scratch && sCtx) {
       sCtx.setTransform(1, 0, 0, 1, 0, 0);
       sCtx.clearRect(0, 0, scratch.width, scratch.height);
       sCtx.save();
-      sCtx.scale(dprScale, dprScale);
+      sCtx.scale(effScale, effScale);
       sCtx.translate(-localLeft, -localTop);
       sCtx.font = ctx.font;
       sCtx.textBaseline = 'middle';

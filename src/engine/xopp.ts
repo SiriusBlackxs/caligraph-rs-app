@@ -15,6 +15,7 @@ export interface XoppExportOptions {
 }
 
 import {
+  MAX_BG_IMAGE_CHARS,
   MAX_POINTS_PER_STROKE,
   MAX_SMART_NOTES_PER_PAGE,
   MAX_SMART_NOTE_CHARS,
@@ -23,6 +24,7 @@ import {
   MAX_TOTAL_XOPP_POINTS,
   MAX_TOTAL_XOPP_STROKES,
   MAX_XOPP_DECOMPRESSED_BYTES,
+  isSafeBgDataUrl,
   MAX_XOPP_UPLOAD_BYTES,
 } from './limits';
 
@@ -628,14 +630,19 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     const target = getTargetPage();
     if (!target || target.backgroundImage) return;
     const b64 = body.replace(/\s+/g, '');
-    if (!b64 || b64.length > MAX_XOPP_DECOMPRESSED_BYTES) return;
+    if (!b64 || b64.length > MAX_BG_IMAGE_CHARS) return;
     if (!/^[A-Za-z0-9+/=]+$/.test(b64)) return;
     const mime = b64.startsWith('/9j/')
       ? 'image/jpeg'
       : b64.startsWith('UklGR')
         ? 'image/webp'
-        : 'image/png';
-    target.backgroundImage = `data:${mime};base64,${b64}`;
+        : b64.startsWith('iVBORw0KGgo')
+          ? 'image/png'
+          : null;
+    if (!mime) return;
+    const dataUrl = `data:${mime};base64,${b64}`;
+    if (!isSafeBgDataUrl(dataUrl)) return;
+    target.backgroundImage = dataUrl;
     const left = Number(attrs.left);
     const top = Number(attrs.top);
     const right = Number(attrs.right);

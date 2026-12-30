@@ -269,6 +269,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
     }
     return { status: 'empty', data: null };
   } catch {
+    dbPromise = null;
     return { status: 'error', data: null };
   }
 }
@@ -303,9 +304,7 @@ export async function saveLibrarySelectiveToIdb(
         });
       }
       if (cache.bgByPageId.get(pg.id) !== pg.backgroundImage || !cache.pageIds.has(pg.id)) {
-        if (pg.backgroundImage || cache.bgByPageId.get(pg.id) !== undefined) {
-          bgWrites.push({ id: pg.id, bg: pg.backgroundImage });
-        }
+        bgWrites.push({ id: pg.id, bg: pg.backgroundImage });
       }
     }
   }
@@ -360,6 +359,7 @@ export async function saveLibrarySelectiveToIdb(
         resolve(false);
       };
     } catch {
+      dbPromise = null;
       resolve(false);
     }
   });
@@ -383,6 +383,7 @@ export async function saveLibraryToIdb(payload: unknown): Promise<boolean> {
         resolve(false);
       };
     } catch {
+      dbPromise = null;
       resolve(false);
     }
   });

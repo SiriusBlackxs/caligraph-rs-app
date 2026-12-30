@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getCachedBounds } from '../engine/boundsCache';
 import { normalizeMathExpression } from '../engine/digitalInk';
+import { isSafeBgDataUrl } from '../engine/limits';
 import { drawRibbonOnCanvas } from '../engine/ribbon';
 import {
   drawSmartNoteOnCanvas,
@@ -192,9 +193,11 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
 
         const isDark = background === 'dark';
         const hiddenStrokeIds = new Set<number>();
+        const hiddenClusterIds = new Set<number>();
         const visibleNotes = page.smartNotes.filter((n) => {
           if (n.sourceStrokeIds.length === 0) return true;
           if (strength === 'strong') {
+            hiddenClusterIds.add(n.clusterId);
             for (const sid of n.sourceStrokeIds) hiddenStrokeIds.add(sid);
             return true;
           }
@@ -202,7 +205,16 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
         });
 
         const visibleStrokes = page.strokes.filter(
-          (s) => !s.deleted && s.displayPoints.length > 0 && (!hiddenStrokeIds.has(s.id) || showOriginalInk),
+          (s) =>
+            !s.deleted &&
+            s.displayPoints.length > 0 &&
+            (showOriginalInk ||
+              (!hiddenStrokeIds.has(s.id) &&
+                !(
+                  s.autoSpawned &&
+                  s.clusterId !== undefined &&
+                  hiddenClusterIds.has(s.clusterId)
+                ))),
         );
 
         if (visibleStrokes.length === 0 && visibleNotes.length === 0) {
@@ -310,13 +322,15 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
         }
       };
 
-      if (page.backgroundImage) {
+      let pendingBgImg: HTMLImageElement | null = null;
+      if (page.backgroundImage && isSafeBgDataUrl(page.backgroundImage)) {
         const src = page.backgroundImage;
         const cached = getCachedBgImage(src);
         if (cached) {
           render(cached);
         } else {
           const img = new Image();
+          pendingBgImg = img;
           img.onload = () => {
             setCachedBgImage(src, img);
             render(img);
@@ -330,6 +344,10 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
 
       return () => {
         cancelled = true;
+        if (pendingBgImg) {
+          pendingBgImg.onload = null;
+          pendingBgImg.onerror = null;
+        }
       };
     }, [background, isVisible, noteStyle, page.backgroundImage, page.smartNotes, page.strokes, showOriginalInk, strength]);
 

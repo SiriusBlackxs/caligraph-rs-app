@@ -384,6 +384,222 @@ export function getEngineEosTokenIds(engineId: LocalEngineId): readonly number[]
   return [248046, 248044];
 }
 
+export interface ImageProcessorLike {
+  do_normalize?: boolean | null;
+  do_rescale?: boolean | null;
+  do_convert_rgb?: boolean | null;
+  resample?: number | null;
+  image_mean?: number[] | number | null;
+  image_std?: number[] | number | null;
+  config?: {
+    do_normalize?: boolean | null;
+    do_rescale?: boolean | null;
+    do_convert_rgb?: boolean | null;
+    resample?: number | null;
+  };
+}
+
+/**
+ * Patches missing image_processor flags when a Hugging Face repo omits keys
+ * from preprocessor_config.json that are explicitly enabled in processor_config.json.
+ * In particular, onnx-community/GLM-OCR-ONNX and onnx-community/Qwen3.5-4B-ONNX-OPT
+ * omit `do_normalize: true` and `resample: 3` (bicubic) from preprocessor_config.json,
+ * causing @huggingface/transformers to feed unnormalized [0, 1] pixels into the vision
+ * encoder (which degrades recognition and induces runaway generation loops).
+ */
+export function normalizeImageProcessorConfig(
+  imageProcessor: ImageProcessorLike | null | undefined,
+  engineId: LocalEngineId,
+): { patchedNormalize: boolean; patchedResample: boolean } {
+  let patchedNormalize = false;
+  let patchedResample = false;
+  if (!imageProcessor || (typeof imageProcessor !== 'object' && typeof imageProcessor !== 'function')) {
+    return { patchedNormalize, patchedResample };
+  }
+
+  const hasMeanAndStd = imageProcessor.image_mean != null && imageProcessor.image_std != null;
+  if (imageProcessor.do_normalize == null && hasMeanAndStd) {
+    imageProcessor.do_normalize = true;
+    if (imageProcessor.config && typeof imageProcessor.config === 'object') {
+      imageProcessor.config.do_normalize = true;
+    }
+    patchedNormalize = true;
+  }
+
+  if (imageProcessor.do_rescale == null) {
+    imageProcessor.do_rescale = true;
+    if (imageProcessor.config && typeof imageProcessor.config === 'object') {
+      imageProcessor.config.do_rescale = true;
+    }
+  }
+
+  if (imageProcessor.do_convert_rgb == null) {
+    imageProcessor.do_convert_rgb = true;
+    if (imageProcessor.config && typeof imageProcessor.config === 'object') {
+      imageProcessor.config.do_convert_rgb = true;
+    }
+  }
+
+  // LightOnOCR-3, GLM-OCR, and Qwen3.5 all specify resample: 3 (bicubic) in processor_config.json
+  const configResampleMissing =
+    !imageProcessor.config || imageProcessor.config.resample == null;
+  if (
+    (engineId === 'lighton' || engineId === 'glm' || engineId === 'qwen') &&
+    (imageProcessor.resample == null || (configResampleMissing && imageProcessor.resample === 2))
+  ) {
+    imageProcessor.resample = 3;
+    if (imageProcessor.config && typeof imageProcessor.config === 'object') {
+      imageProcessor.config.resample = 3;
+    }
+    patchedResample = true;
+  }
+
+  return { patchedNormalize, patchedResample };
+}
+
+function pushFiniteTokenIds(target: Set<number>, raw: unknown): void {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) {
+    target.add(raw);
+    return;
+  }
+  if (typeof raw === 'bigint' && raw >= 0n) {
+    target.add(Number(raw));
+    return;
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      pushFiniteTokenIds(target, item);
+    }
+  }
+}
+
+/**
+ * Unions explicit per-model EOS token IDs with any EOS IDs exposed by the
+ * loaded model's generation_config, config, or tokenizer so overriding
+ * `eos_token_id` in generate() never drops a valid stop token.
+ */
+export function mergeEosTokenIds(
+  engineId: LocalEngineId,
+  ...extraSources: unknown[]
+): number[] {
+  const merged = new Set<number>(getEngineEosTokenIds(engineId));
+  for (const src of extraSources) {
+    pushFiniteTokenIds(merged, src);
+  }
+  return Array.from(merged);
+}
+
+export interface LoopGuardOptions {
+  promptLength: number;
+  eosTokenIds: ReadonlySet<number>;
+  /**
+   * Mild penalty applied only to *generated* non-EOS tokens that appear
+   * repeatedly (never penalizes prompt tokens or EOS).
+   */
+  repeatPenalty?: number;
+  /**
+   * Window of most recent generated tokens inspected for repetition.
+   */
+  windowSize?: number;
+  /**
+   * Blocks exact repetition of an n-gram inside the *generated* output
+   * (never bans EOS tokens). Set to 0 to disable.
+   */
+  noRepeatNgramSize?: number;
+  /**
+   * Minimum number of occurrences inside the generated window before applying
+   * the repetition penalty (default 2: first repeat gets a nudge; double
+   * letters / normal words remain natural).
+   */
+  minCountForPenalty?: number;
+}
+
+export interface LoopGuardResult {
+  nanDetected: boolean;
+}
+
+/**
+ * Applies repetition penalty and optional no-repeat n-gram blocking strictly
+ * to *already generated* non-EOS tokens, and detects NaN logit corruption
+ * before GreedySampler silently collapses to token 0 ("!").
+ */
+export function applyGeneratedOnlyLoopGuard(
+  sequenceIds: ReadonlyArray<bigint | number>,
+  logitsData: Float32Array,
+  options: LoopGuardOptions,
+): LoopGuardResult {
+  const len = logitsData.length;
+  if (len === 0) return { nanDetected: false };
+
+  // In JS GreedySampler uses `arr[i] > max` starting at max = arr[0].
+  // If arr[0] is NaN, every comparison is false and argmax silently locks onto token 0 ("!").
+  if (Number.isNaN(logitsData[0])) {
+    return { nanDetected: true };
+  }
+  let hasFinite = false;
+  for (let i = 0; i < len; i++) {
+    const v = logitsData[i];
+    if (Number.isFinite(v)) {
+      hasFinite = true;
+      break;
+    }
+  }
+  if (!hasFinite) {
+    return { nanDetected: true };
+  }
+
+  const promptLen = Math.max(0, options.promptLength);
+  if (sequenceIds.length <= promptLen) {
+    return { nanDetected: false };
+  }
+
+  const windowSize = options.windowSize ?? 48;
+  const start = Math.max(promptLen, sequenceIds.length - windowSize);
+  const generated = sequenceIds.slice(start).map((id) => Number(id));
+  const eos = options.eosTokenIds;
+  const basePenalty = options.repeatPenalty ?? 1.08;
+  const minCount = Math.max(1, options.minCountForPenalty ?? 2);
+
+  if (basePenalty > 1.0) {
+    const counts = new Map<number, number>();
+    for (const tok of generated) {
+      if (!Number.isInteger(tok) || tok < 0 || tok >= len || eos.has(tok)) continue;
+      counts.set(tok, (counts.get(tok) ?? 0) + 1);
+    }
+    for (const [tok, count] of counts.entries()) {
+      if (count < minCount) continue;
+      const logit = logitsData[tok];
+      if (!Number.isFinite(logit)) continue;
+      // Progressive penalty: gentle on 2nd occurrence, stronger on 3rd+ to break greedy loops cleanly
+      const effectivePenalty = Math.min(2.0, basePenalty + (count - minCount) * 0.06);
+      logitsData[tok] = logit < 0 ? logit * effectivePenalty : logit / effectivePenalty;
+    }
+  }
+
+  const ngramSize = options.noRepeatNgramSize ?? 4;
+  if (ngramSize >= 3 && generated.length >= ngramSize) {
+    const prefixLen = ngramSize - 1;
+    const tailStart = generated.length - prefixLen;
+    // Search all earlier n-grams inside the generated window (excluding EOS targets)
+    for (let i = 0; i <= generated.length - ngramSize; i++) {
+      let match = true;
+      for (let j = 0; j < prefixLen; j++) {
+        if (generated[i + j] !== generated[tailStart + j]) {
+          match = false;
+          break;
+        }
+      }
+      if (!match) continue;
+      const banned = generated[i + prefixLen];
+      if (Number.isInteger(banned) && banned >= 0 && banned < len && !eos.has(banned)) {
+        logitsData[banned] = -Infinity;
+      }
+    }
+  }
+
+  return { nanDetected: false };
+}
+
 /**
  * Builds version-stamped URLs for the local /ort/ binaries (or CDN fallback) so
  * upgrading onnxruntime-web never pairs a new .mjs loader with a stale cached .wasm.
@@ -497,8 +713,8 @@ export function detectDegenerateTokenLoop(
     }
   }
   // 2) Short cycle of 2..8 tokens repeated >= 4 consecutive times (e.g. "ciao ciao ciao ciao")
-  const maxPeriod = Math.min(8, Math.floor(len / 4));
-  for (let period = 2; period <= maxPeriod; period++) {
+  const maxShortPeriod = Math.min(8, Math.floor(len / 4));
+  for (let period = 2; period <= maxShortPeriod; period++) {
     const first = tokenIds[len - 1];
     let hasVariation = false;
     for (let i = 1; i < period; i++) {
@@ -509,6 +725,30 @@ export function detectDegenerateTokenLoop(
     }
     if (!hasVariation) continue;
     const span = period * 4;
+    let matches = true;
+    for (let i = 0; i < span; i++) {
+      if (tokenIds[len - 1 - i] !== tokenIds[len - 1 - (i % period)]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return { patternLength: period, tokenCount: len };
+    }
+  }
+  // 3) Longer phrase / LaTeX cycle of 9..20 tokens repeated >= 3 consecutive times
+  const maxLongPeriod = Math.min(20, Math.floor(len / 3));
+  for (let period = 9; period <= maxLongPeriod; period++) {
+    const first = tokenIds[len - 1];
+    let hasVariation = false;
+    for (let i = 1; i < period; i++) {
+      if (tokenIds[len - 1 - i] !== first) {
+        hasVariation = true;
+        break;
+      }
+    }
+    if (!hasVariation) continue;
+    const span = period * 3;
     let matches = true;
     for (let i = 0; i < span; i++) {
       if (tokenIds[len - 1 - i] !== tokenIds[len - 1 - (i % period)]) {
@@ -540,7 +780,7 @@ export function createTokenStreamCounter(
   let count = 0;
   let loopReported = false;
   const recentTokens: bigint[] = [];
-  const maxHistory = 40;
+  const maxHistory = 96;
   return {
     put(value: unknown) {
       if (!seenPrompt) {
