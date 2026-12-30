@@ -39,7 +39,8 @@ const SUBSCRIPT_MAP: Readonly<Record<string, string>> = {
 };
 
 const SYMBOL_COMMANDS: ReadonlyArray<[RegExp, string]> = [
-  [/\\(?:times|cdot)/g, '·'],
+  [/\\times(?![a-zA-Z])/g, '×'],
+  [/\\cdot(?![a-zA-Z])/g, '·'],
   [/\\div/g, '÷'],
   [/\\pm/g, '±'],
   [/\\mp/g, '∓'],
@@ -222,7 +223,7 @@ function replaceSqrtWithOptionalRoot(src: string, depth: number): string {
     }
     const rawInner = g1.content.trim();
     const inner =
-      depth < 4 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(rawInner)
+      depth < 8 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(rawInner)
         ? latexToReadableMath(rawInner, depth + 1)
         : rawInner;
     const radicand = inner.length === 1 ? inner : `(${inner})`;
@@ -268,11 +269,11 @@ export function latexToReadableMath(raw: string, depth = 0): string {
   for (const fracCmd of ['\\dfrac', '\\tfrac', '\\frac']) {
     s = replaceCommandWithTwoGroups(s, fracCmd, (numRaw, denRaw) => {
       const num =
-        depth < 4 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(numRaw)
+        depth < 8 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(numRaw)
           ? latexToReadableMath(numRaw, depth + 1)
           : numRaw.trim();
       const den =
-        depth < 4 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(denRaw)
+        depth < 8 && /\\(?:frac|dfrac|tfrac|sqrt)|[\^_]/.test(denRaw)
           ? latexToReadableMath(denRaw, depth + 1)
           : denRaw.trim();
       const fmtPart = (p: string) => (/[+\-\s/]/.test(p) ? `(${p})` : p);
@@ -300,7 +301,7 @@ export function latexToReadableMath(raw: string, depth = 0): string {
   s = s
     .replace(/\\([a-zA-Z]+)/g, '$1')
     .replace(/[{}]/g, '')
-    .replace(/\s*([=+·÷±≠≤≥≈])\s*/g, ' $1 ')
+    .replace(/\s*([=+·×÷±≠≤≥≈])\s*/g, ' $1 ')
     .replace(/([^\^(\s])\s*-\s*/g, (match, prev: string, offset: number, full: string) => {
       const next = full[offset + match.length] ?? '';
       const hasSpaces = /\s/.test(match);
@@ -334,9 +335,9 @@ const FIGCAPTION_BLOCK_RE = /<figcaption\b[^>]*>[\s\S]*?<\/figcaption>/gi;
 const LAYOUT_MARKER_RE = /<\/?(?:figure|figcaption|table|thead|tbody|tr|td|th|div|span|p|br|img)\b[^>]*>/gi;
 const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\([^)]*\)/g;
 const PURE_NOISE_RE = /^[\s|_—–/\\.,:;'"`~^*#<>()[\]{}-]+$/;
-const REPEATED_CHAR_LOOP_RE = /([^0-9])\1{6,}/;
-const REPEATED_WORD_LOOP_RE = /\b(\w{2,16})(?:[\s,.;:]+?\1){3,}\b/i;
-const REPEATED_PHRASE_LOOP_RE = /\b(\w+\s+\w+(?:\s+\w+)?)(?:[\s,.;:]+?\1){2,}\b/i;
+const REPEATED_CHAR_LOOP_RE = /([^0-9.\-_=*])\1{8,}/;
+const REPEATED_WORD_LOOP_RE = /\b(\w{2,16})(?:[\s,.;:]+?\1){4,}\b/i;
+const REPEATED_PHRASE_LOOP_RE = /\b(\w+\s+\w+(?:\s+\w+)?)(?:[\s,.;:]+?\1){3,}\b/i;
 const VLM_CAPTION_HALLUCINATION_RE =
   /(?:(?:^|<figure[^>]*>|\n)\s*type\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|^(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\b|^it\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|^description\s*:\s*(?:the|this|a|an)\b|^no\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\.?$|^i(?:\s+am|'m)\s+sorry\b|^i\s+cannot\s+(?:read|transcribe|see|identify)\b|^non\s+c['’]è\s+testo\b|^impossibile\s+leggere\b)/i;
 

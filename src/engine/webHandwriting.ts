@@ -118,16 +118,17 @@ export interface WebHandwritingResult {
 export async function recognizeWithWebHandwritingCandidates(
   strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
   inputType: 'mouse' | 'stylus' | 'touch' = 'stylus',
-  timeoutMs = 400,
+  timeoutMs = 1200,
   isKnownWord?: (word: string) => boolean,
   language: 'it' | 'en' = 'it',
 ): Promise<WebHandwritingResult | null> {
   if (strokes.length === 0) return null;
+  const initTimeoutMs = Math.max(timeoutMs, 1500);
   let initTimer: ReturnType<typeof setTimeout> | undefined;
   const recognizer = await Promise.race([
     getNativeRecognizer(language),
     new Promise<null>((resolve) => {
-      initTimer = setTimeout(() => resolve(null), timeoutMs);
+      initTimer = setTimeout(() => resolve(null), initTimeoutMs);
     }),
   ]);
   if (initTimer !== undefined) clearTimeout(initTimer);
@@ -135,6 +136,7 @@ export async function recognizeWithWebHandwritingCandidates(
   if (!recognizer || !StrokeCtor) return null;
 
   let drawing: NativeHandwritingDrawing | null = null;
+  let predictionSettled = false;
   try {
     drawing = recognizer.startDrawing({
       recognitionType: 'text',
@@ -170,17 +172,36 @@ export async function recognizeWithWebHandwritingCandidates(
         addedStrokes++;
       }
     }
-    if (addedStrokes === 0) return null;
+    if (addedStrokes === 0) {
+      predictionSettled = true;
+      return null;
+    }
 
     let predTimer: ReturnType<typeof setTimeout> | undefined;
+    const predPromise = drawing.getPrediction().finally(() => {
+      predictionSettled = true;
+    });
     const preds = await Promise.race([
-      drawing.getPrediction(),
+      predPromise,
       new Promise<null>((resolve) => {
         predTimer = setTimeout(() => resolve(null), timeoutMs);
       }),
     ]);
     if (predTimer !== undefined) clearTimeout(predTimer);
-    const rawCandidates = (preds ?? [])
+    if (preds === null) {
+      // Timed out while prediction is still pending: clear only once it settles
+      predPromise
+        .catch(() => undefined)
+        .finally(() => {
+          try {
+            drawing?.clear();
+          } catch {
+            // Ignore cleanup errors from experimental browser API
+          }
+        });
+      return null;
+    }
+    const rawCandidates = preds
       .map((p) => sanitizeWebHint(p?.text))
       .filter((c): c is string => Boolean(c));
     if (rawCandidates.length === 0) return null;
@@ -192,12 +213,15 @@ export async function recognizeWithWebHandwritingCandidates(
       isMath: ranked.isMath,
     };
   } catch {
+    predictionSettled = true;
     return null;
   } finally {
-    try {
-      drawing?.clear();
-    } catch {
-      // Ignore cleanup errors from experimental browser API
+    if (predictionSettled) {
+      try {
+        drawing?.clear();
+      } catch {
+        // Ignore cleanup errors from experimental browser API
+      }
     }
   }
 }
@@ -210,7 +234,7 @@ export async function recognizeWithWebHandwritingCandidates(
 export async function recognizeWithWebHandwriting(
   strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
   inputType: 'mouse' | 'stylus' | 'touch' = 'stylus',
-  timeoutMs = 400,
+  timeoutMs = 1200,
   language: 'it' | 'en' = 'it',
 ): Promise<string | null> {
   const res = await recognizeWithWebHandwritingCandidates(

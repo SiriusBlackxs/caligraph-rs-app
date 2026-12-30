@@ -38,6 +38,7 @@ interface NotebooksDrawerProps {
   onDeleteNotebook: (notebookId: string) => void;
   onSelectPage: (pageId: string) => void;
   onAddPage: () => void;
+  onRenamePage?: (pageId: string, nextTitle: string) => void;
   onDeletePage: (pageId: string) => void;
   onSelectSearchResult?: (notebookId: string, pageId: string) => void;
   onImportPdf?: (file: File) => void;
@@ -61,6 +62,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   onDeleteNotebook,
   onSelectPage,
   onAddPage,
+  onRenamePage,
   onDeletePage,
   onSelectSearchResult,
   onImportPdf,
@@ -68,9 +70,11 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   onImportBackup,
 }) => {
   const [editingNbId, setEditingNbId] = useState<string | null>(null);
+  const [editingPageId, setEditingPageId] = useState<string | null>(null);
   const [confirmDeleteNbId, setConfirmDeleteNbId] = useState<string | null>(null);
   const [confirmDeletePageId, setConfirmDeletePageId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState<string>('');
+  const [draftPageTitle, setDraftPageTitle] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [debouncedQuery, setDebouncedQuery] = useState<string>('');
   const [pendingBackupFile, setPendingBackupFile] = useState<File | null>(null);
@@ -144,6 +148,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
   useEffect(() => {
     if (!open) {
       setEditingNbId(null);
+      setEditingPageId(null);
       setConfirmDeleteNbId(null);
       setConfirmDeletePageId(null);
       setPendingBackupFile(null);
@@ -190,11 +195,21 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
         setConfirmDeletePageId(null);
         return;
       }
-      if (editingNbId === null) onClose();
+      if (editingNbId !== null) {
+        e.preventDefault();
+        setEditingNbId(null);
+        return;
+      }
+      if (editingPageId !== null) {
+        e.preventDefault();
+        setEditingPageId(null);
+        return;
+      }
+      onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [confirmDeleteNbId, confirmDeletePageId, editingNbId, onClose, open, pendingBackupFile]);
+  }, [confirmDeleteNbId, confirmDeletePageId, editingNbId, editingPageId, onClose, open, pendingBackupFile]);
 
   if (!open) return null;
 
@@ -347,9 +362,6 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                           aria-label={`Nuovo nome per ${nb.title}`}
                           value={draftTitle}
                           onChange={(e) => setDraftTitle(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Escape') setEditingNbId(null);
-                          }}
                           className="flex-1 min-w-0 px-1.5 py-1 rounded bg-neutral-950 border border-amber-500 text-neutral-100 outline-none"
                         />
                         <button
@@ -476,54 +488,100 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                         />
                       </button>
                       <div className="mt-1.5 px-1 flex items-center justify-between gap-1">
-                        <button
-                          type="button"
-                          onClick={() => onSelectPage(pg.id)}
-                          className="min-w-0 flex-1 text-left cursor-pointer"
-                        >
-                          <div className="font-semibold tabular-nums leading-tight">
-                            Pagina {idx + 1}
-                          </div>
-                          <div className="text-[10px] text-neutral-400 tabular-nums truncate">
-                            {itemsCount === 0
-                              ? 'Vuota'
-                              : `${activeStrokeCount} tratti${pg.smartNotes.length > 0 ? ` · ${pg.smartNotes.length} note` : ''}`}
-                          </div>
-                        </button>
-                        {activeNotebook.pages.length > 1 && (() => {
-                          const isConfirmPageDelete = confirmDeletePageId === pg.id;
-                          return (
+                        {editingPageId === pg.id && onRenamePage ? (
+                          <form
+                            className="flex-1 flex items-center gap-1 min-w-0"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const trimmed = draftPageTitle.trim();
+                              if (trimmed) onRenamePage(pg.id, trimmed);
+                              setEditingPageId(null);
+                            }}
+                          >
+                            <input
+                              autoFocus
+                              type="text"
+                              aria-label={`Nuovo nome per ${pg.title || `Pagina ${idx + 1}`}`}
+                              value={draftPageTitle}
+                              onChange={(e) => setDraftPageTitle(e.target.value)}
+                              className="flex-1 min-w-0 px-1 py-0.5 rounded bg-neutral-950 border border-amber-500 text-neutral-100 text-[11px] outline-none"
+                            />
+                            <button
+                              type="submit"
+                              aria-label="Salva nome pagina"
+                              className="p-1 rounded text-amber-400 hover:bg-white/10 cursor-pointer shrink-0"
+                            >
+                              <Check className="w-3 h-3" />
+                            </button>
+                          </form>
+                        ) : (
+                          <>
                             <button
                               type="button"
-                              aria-label={
-                                isConfirmPageDelete
-                                  ? `Conferma eliminazione pagina ${idx + 1}`
-                                  : `Elimina pagina ${idx + 1}`
-                              }
-                              title={
-                                isConfirmPageDelete
-                                  ? 'Tocca ancora per eliminare'
-                                  : 'Elimina pagina'
-                              }
-                              onClick={() => {
-                                if (isConfirmPageDelete) {
-                                  setConfirmDeletePageId(null);
-                                  onDeletePage(pg.id);
-                                } else {
-                                  setConfirmDeleteNbId(null);
-                                  setConfirmDeletePageId(pg.id);
-                                }
-                              }}
-                              className={`shrink-0 rounded-lg transition-colors cursor-pointer ${
-                                isConfirmPageDelete
-                                  ? 'px-2 py-1.5 text-[11px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/50'
-                                  : 'p-2 text-neutral-500 hover:text-rose-300 hover:bg-rose-500/15'
-                              }`}
+                              onClick={() => onSelectPage(pg.id)}
+                              className="min-w-0 flex-1 text-left cursor-pointer"
                             >
-                              {isConfirmPageDelete ? 'Sicuro?' : <Trash2 className="w-3.5 h-3.5" />}
+                              <div className="font-semibold tabular-nums leading-tight truncate">
+                                {pg.title || `Pagina ${idx + 1}`}
+                              </div>
+                              <div className="text-[10px] text-neutral-400 tabular-nums truncate">
+                                {itemsCount === 0
+                                  ? 'Vuota'
+                                  : `${activeStrokeCount} tratti${pg.smartNotes.length > 0 ? ` · ${pg.smartNotes.length} note` : ''}`}
+                              </div>
                             </button>
-                          );
-                        })()}
+                            {onRenamePage && (
+                              <button
+                                type="button"
+                                aria-label={`Rinomina ${pg.title || `Pagina ${idx + 1}`}`}
+                                title="Rinomina pagina"
+                                onClick={() => {
+                                  setConfirmDeleteNbId(null);
+                                  setConfirmDeletePageId(null);
+                                  setDraftPageTitle(pg.title || `Pagina ${idx + 1}`);
+                                  setEditingPageId(pg.id);
+                                }}
+                                className="shrink-0 p-1.5 rounded-lg text-neutral-500 hover:text-white hover:bg-neutral-700/60 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                            )}
+                            {activeNotebook.pages.length > 1 && (() => {
+                              const isConfirmPageDelete = confirmDeletePageId === pg.id;
+                              return (
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    isConfirmPageDelete
+                                      ? `Conferma eliminazione pagina ${idx + 1}`
+                                      : `Elimina pagina ${idx + 1}`
+                                  }
+                                  title={
+                                    isConfirmPageDelete
+                                      ? 'Tocca ancora per eliminare'
+                                      : 'Elimina pagina'
+                                  }
+                                  onClick={() => {
+                                    if (isConfirmPageDelete) {
+                                      setConfirmDeletePageId(null);
+                                      onDeletePage(pg.id);
+                                    } else {
+                                      setConfirmDeleteNbId(null);
+                                      setConfirmDeletePageId(pg.id);
+                                    }
+                                  }}
+                                  className={`shrink-0 rounded-lg transition-colors cursor-pointer ${
+                                    isConfirmPageDelete
+                                      ? 'px-2 py-1.5 text-[11px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/50'
+                                      : 'p-1.5 text-neutral-500 hover:text-rose-300 hover:bg-rose-500/15'
+                                  }`}
+                                >
+                                  {isConfirmPageDelete ? 'Sicuro?' : <Trash2 className="w-3 h-3" />}
+                                </button>
+                              );
+                            })()}
+                          </>
+                        )}
                       </div>
                     </div>
                   );

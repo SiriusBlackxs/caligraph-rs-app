@@ -212,7 +212,7 @@ export function splitStrokeByCapsule(
 
   const dist = Math.hypot(x1 - x0, y1 - y0);
   const stepSize = Math.max(2, radius * 0.45);
-  const steps = Math.min(24, Math.max(1, Math.ceil(dist / stepSize)));
+  const steps = Math.min(128, Math.max(1, Math.ceil(dist / stepSize)));
 
   // Fast bounding-box rejection before running exact intersections
   let minX = Infinity;

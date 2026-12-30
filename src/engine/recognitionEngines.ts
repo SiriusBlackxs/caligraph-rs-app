@@ -39,6 +39,7 @@ export interface LocalEngineState {
 
 export const RECOGNITION_ENGINE_STORAGE_KEY = 'caligraph.recognitionEngine.v1';
 export const LIGHTON_PREFER_CPU_STORAGE_KEY = 'caligraph.lightonPreferCpu.v1';
+export const LIGHTON_MANUAL_CPU_STORAGE_KEY = 'caligraph.lightonForceCpuManual.v1';
 
 export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
   {
@@ -260,6 +261,86 @@ export function hasAnyCachedWeightForDtype(
   return false;
 }
 
+/**
+ * Validates that a Cache API response for a model asset is not an HTTP error,
+ * captive-portal/proxy HTML page, or truncated ONNX graph/weight shard.
+ */
+export function isCacheResponseLikelyValid(
+  url: string,
+  status: number,
+  contentType: string | null,
+  contentLengthHeader: string | null,
+): boolean {
+  if (status >= 400 || (status !== 0 && (status < 200 || status >= 300))) {
+    return false;
+  }
+  const lowerUrl = url.toLowerCase();
+  const isOnnxData = lowerUrl.includes('.onnx_data');
+  const isOnnxGraph = lowerUrl.endsWith('.onnx') || lowerUrl.includes('.onnx?');
+  const isWeight = isOnnxData || isOnnxGraph;
+
+  const ct = (contentType ?? '').toLowerCase().trim();
+  if (isWeight && ct.startsWith('text/html')) {
+    return false;
+  }
+
+  if (contentLengthHeader !== null && contentLengthHeader.trim() !== '') {
+    const parsedLen = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(parsedLen) && parsedLen >= 0) {
+      if (isOnnxData && parsedLen < 1024) return false;
+      if (isOnnxGraph && parsedLen < 128) return false;
+      if (parsedLen === 0) return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Scans Transformers.js Cache API buckets, validating every matching entry
+ * (status, MIME type, Content-Length header) and optionally purging clearly
+ * corrupted/truncated weight responses so re-downloads succeed cleanly.
+ */
+export async function collectValidCachedModelUrls(
+  modelIdFilter?: string,
+  purgeCorrupt = true,
+): Promise<string[]> {
+  if (typeof caches === 'undefined') return [];
+  const validUrls: string[] = [];
+  const keys = await caches.keys();
+  for (const key of keys) {
+    if (!key.includes('transformers')) continue;
+    const cache = await caches.open(key);
+    const reqs = await cache.keys();
+    for (const req of reqs) {
+      if (modelIdFilter && !urlMatchesModelId(req.url, modelIdFilter)) continue;
+      let res: Response | undefined;
+      try {
+        res = await cache.match(req);
+      } catch {
+        continue;
+      }
+      if (!res) continue;
+      const valid = isCacheResponseLikelyValid(
+        req.url,
+        res.status,
+        res.headers?.get?.('content-type') ?? null,
+        res.headers?.get?.('content-length') ?? null,
+      );
+      if (valid) {
+        validUrls.push(req.url);
+      } else if (purgeCorrupt) {
+        try {
+          await cache.delete(req);
+        } catch {
+          // Best-effort cleanup of corrupt cache entry
+        }
+      }
+    }
+  }
+  return validUrls;
+}
+
 export function createInitialLocalEngineState(): LocalEngineState {
   return {
     status: 'idle',
@@ -293,6 +374,56 @@ export function getQwenPrompt(language: 'it' | 'en'): string {
   return 'Trascrivi solo il testo o la formula scritta a mano in questa immagine. Rispetta accenti italiani, maiuscole e simboli matematici. Rispondi solo con il testo nudo, senza spiegazioni né virgolette.';
 }
 
+/**
+ * Returns the explicit EOS token IDs from each model's generation_config.json
+ * so greedy decoding stops cleanly even if generation_config metadata is missing.
+ */
+export function getEngineEosTokenIds(engineId: LocalEngineId): readonly number[] {
+  if (engineId === 'lighton') return [151645, 151643];
+  if (engineId === 'glm') return [59246, 59253];
+  return [248046, 248044];
+}
+
+/**
+ * Builds version-stamped URLs for the local /ort/ binaries (or CDN fallback) so
+ * upgrading onnxruntime-web never pairs a new .mjs loader with a stale cached .wasm.
+ */
+export function buildOrtWasmPaths(
+  mode: 'webgpu' | 'wasm',
+  ortVer: string,
+  origin: string,
+): { mjs: string; wasm: string } {
+  const safeOrigin = origin && origin !== 'null' ? origin.replace(/\/+$/, '') : '';
+  const suffix = mode === 'wasm' ? '' : '.asyncify';
+  const versionTag = encodeURIComponent(ortVer);
+  if (safeOrigin) {
+    const prefix = `${safeOrigin}/ort/`;
+    return {
+      mjs: `${prefix}ort-wasm-simd-threaded${suffix}.mjs?v=${versionTag}`,
+      wasm: `${prefix}ort-wasm-simd-threaded${suffix}.wasm?v=${versionTag}`,
+    };
+  }
+  const cdnPrefix = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ortVer}/dist/`;
+  return {
+    mjs: `${cdnPrefix}ort-wasm-simd-threaded${suffix}.mjs`,
+    wasm: `${cdnPrefix}ort-wasm-simd-threaded${suffix}.wasm`,
+  };
+}
+
+/**
+ * Extracts a concise, path-scrubbed diagnostic snippet from raw ONNX Runtime
+ * errors so desktop users see the actual failing kernel/reason instead of a blind generic message.
+ */
+export function formatOrtDiagnosticSnippet(raw: string, maxLen = 140): string {
+  const scrubbed = raw
+    .replace(/\/mnt\/[^\s"')]+/g, '[ort]')
+    .replace(/https?:\/\/[^\s"')]+/g, '[url]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!scrubbed) return '';
+  return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen - 1)}…` : scrubbed;
+}
+
 export function resolveFallbackNotice(
   selectedEngine: RecognitionEngineId,
   localState: LocalEngineState,
@@ -308,3 +439,152 @@ export function resolveFallbackNotice(
   }
   return `${meta.label} non ancora scaricato · uso Browser locale`;
 }
+
+export type RecognizePhase = 'image' | 'processor' | 'generate' | 'decode';
+
+export function formatRecognizePhaseLabel(
+  phase: RecognizePhase,
+  tokens = 0,
+  isMathOnly = false,
+): string {
+  if (phase === 'image') return 'Elaborazione immagine…';
+  if (phase === 'processor') return 'Preparazione input…';
+  if (phase === 'decode') return 'Decodifica testo…';
+  if (tokens > 0) {
+    return isMathOnly ? `Formula… ${tokens} token` : `Generazione… ${tokens} token`;
+  }
+  return isMathOnly ? 'Codifica formula…' : 'Codifica visione…';
+}
+
+export function formatRecognizeStatusText(
+  phase: RecognizePhase,
+  tokens: number,
+  elapsedSec: number,
+  isMathOnly = false,
+): string {
+  const base = formatRecognizePhaseLabel(phase, tokens, isMathOnly);
+  const safeSec = Math.max(0, Math.floor(elapsedSec));
+  return safeSec >= 1 ? `${base} ${safeSec}s` : base;
+}
+
+export interface TokenLoopInfo {
+  patternLength: number;
+  tokenCount: number;
+}
+
+/**
+ * Detects runaway autoregressive repetition directly from generated token IDs
+ * so model.generate() can interrupt immediately instead of burning 40s to timeout.
+ * Uses conservative thresholds so real numbers/words (e.g. "1000000", "....") pass untouched.
+ */
+export function detectDegenerateTokenLoop(
+  tokenIds: readonly bigint[],
+): TokenLoopInfo | null {
+  const len = tokenIds.length;
+  // 1) Identical single token repeated >= 12 times in a row (e.g. NaN argmax -> token 0, "!!!!!!!!!!!!")
+  const singleThreshold = 12;
+  if (len >= singleThreshold) {
+    const last = tokenIds[len - 1];
+    let same = true;
+    for (let i = len - singleThreshold; i < len; i++) {
+      if (tokenIds[i] !== last) {
+        same = false;
+        break;
+      }
+    }
+    if (same) {
+      return { patternLength: 1, tokenCount: len };
+    }
+  }
+  // 2) Short cycle of 2..8 tokens repeated >= 4 consecutive times (e.g. "ciao ciao ciao ciao")
+  const maxPeriod = Math.min(8, Math.floor(len / 4));
+  for (let period = 2; period <= maxPeriod; period++) {
+    const first = tokenIds[len - 1];
+    let hasVariation = false;
+    for (let i = 1; i < period; i++) {
+      if (tokenIds[len - 1 - i] !== first) {
+        hasVariation = true;
+        break;
+      }
+    }
+    if (!hasVariation) continue;
+    const span = period * 4;
+    let matches = true;
+    for (let i = 0; i < span; i++) {
+      if (tokenIds[len - 1 - i] !== tokenIds[len - 1 - (i % period)]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return { patternLength: period, tokenCount: len };
+    }
+  }
+  return null;
+}
+
+/**
+ * Minimal duck-typed streamer adapter for Transformers.js model.generate({ streamer }).
+ * Skips the initial prompt put(all_input_ids) call, counts generated tokens only,
+ * and optionally reports degenerate token-ID repetition loops in real time.
+ */
+export function createTokenStreamCounter(
+  onToken: (tokenCount: number) => void,
+  onLoopDetected?: (info: TokenLoopInfo) => void,
+): {
+  put: (value: unknown) => void;
+  end: () => void;
+  getCount: () => number;
+} {
+  let seenPrompt = false;
+  let count = 0;
+  let loopReported = false;
+  const recentTokens: bigint[] = [];
+  const maxHistory = 40;
+  return {
+    put(value: unknown) {
+      if (!seenPrompt) {
+        seenPrompt = true;
+        return;
+      }
+      const seq = Array.isArray(value) && Array.isArray(value[0]) ? value[0] : null;
+      const stepCount = seq && seq.length > 0 ? seq.length : 1;
+      count += stepCount;
+      if (seq && onLoopDetected && !loopReported) {
+        for (const rawId of seq) {
+          if (typeof rawId === 'bigint') {
+            recentTokens.push(rawId);
+          } else if (typeof rawId === 'number' && Number.isFinite(rawId)) {
+            recentTokens.push(BigInt(Math.trunc(rawId)));
+          }
+        }
+        if (recentTokens.length > maxHistory) {
+          recentTokens.splice(0, recentTokens.length - maxHistory);
+        }
+        const loop = detectDegenerateTokenLoop(recentTokens);
+        if (loop) {
+          loopReported = true;
+          onLoopDetected({ patternLength: loop.patternLength, tokenCount: count });
+        }
+      }
+      onToken(count);
+    },
+    end() {
+      // No-op: final text is decoded once from generated token IDs
+    },
+    getCount() {
+      return count;
+    },
+  };
+}
+
+export function shouldTerminateUnresponsiveWorker(
+  pingAcked: boolean,
+  hasPendingWaitersOnWorker: boolean,
+): boolean {
+  if (pingAcked) return false;
+  // Terminate a worker that cannot answer a ping even after timeout, because its JS/WASM
+  // event loop is wedged inside session.run() and will block every subsequent queued request.
+  return !hasPendingWaitersOnWorker;
+}
+

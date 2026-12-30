@@ -464,7 +464,7 @@ export function hasErraticMixedCase(token: string): boolean {
 }
 
 const LINE_ARTIFACT_RE = /^[_\-—–/\\|.·,]+$/;
-const NON_ITALIAN_DIACRITIC_RE = /[âêîôûãõöÿčšžřěůłňťď]/i;
+const NON_ITALIAN_DIACRITIC_RE = /[âêîôûãõÿčšžřěůłňťď]/i;
 const SUB_SUP_GLITCH_RE = /[₀-₉⁰-⁹]/;
 const OCR_NOISE_IN_WORD_RE = /\p{L}[|01]\p{L}/u;
 
@@ -512,7 +512,7 @@ export function rankInkCandidates(
 
     if (!isMath && tokens.some(hasErraticMixedCase)) score += 12;
     if (!isMath && SUB_SUP_GLITCH_RE.test(normalizedCand)) score += 9;
-    if (!isMath && tokens.some(hasSuspiciousNonItalianDiacritic)) score += 6;
+    if (!isMath && tokens.some(hasSuspiciousNonItalianDiacritic)) score += 3.5;
     if (!isMath && tokens.some((tok) => OCR_NOISE_IN_WORD_RE.test(tok))) score += 4.5;
     if (preferMathContext && isMath) score -= 2.0;
 

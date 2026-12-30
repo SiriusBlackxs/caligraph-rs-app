@@ -52,7 +52,7 @@ function sanitizeStrokePoints(raw: unknown): StrokePoint[] | null {
   if (!Array.isArray(raw) || raw.length > MAX_POINTS_PER_STROKE) return null;
   const out: StrokePoint[] = [];
   for (const p of raw) {
-    if (!p || typeof p !== 'object') return null;
+    if (!p || typeof p !== 'object') continue;
     const pt = p as Partial<StrokePoint>;
     if (
       typeof pt.x !== 'number' ||
@@ -63,7 +63,7 @@ function sanitizeStrokePoints(raw: unknown): StrokePoint[] | null {
       !Number.isFinite(pt.pressure) ||
       (pt.t_s !== undefined && (typeof pt.t_s !== 'number' || !Number.isFinite(pt.t_s)))
     ) {
-      return null;
+      continue;
     }
     out.push({
       x: pt.x,
@@ -72,7 +72,7 @@ function sanitizeStrokePoints(raw: unknown): StrokePoint[] | null {
       t_s: pt.t_s ?? 0,
     });
   }
-  return out;
+  return out.length === 0 && raw.length > 0 ? null : out;
 }
 
 /**
@@ -83,7 +83,7 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
   if (!Array.isArray(raw) || raw.length > MAX_STROKES_PER_PAGE) return null;
   const out: CanvasStroke[] = [];
   for (const s of raw) {
-    if (!s || typeof s !== 'object') return null;
+    if (!s || typeof s !== 'object') continue;
     const item = s as Partial<CanvasStroke>;
     if (
       typeof item.id !== 'number' ||
@@ -96,7 +96,7 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
       item.baseWidth <= 0 ||
       item.baseWidth > 120
     ) {
-      return null;
+      continue;
     }
     if (
       item.opacity !== undefined &&
@@ -105,29 +105,29 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
         item.opacity < 0 ||
         item.opacity > 1)
     ) {
-      return null;
+      continue;
     }
     if (item.lineStyle !== undefined && !VALID_LINE_STYLES.has(item.lineStyle)) {
-      return null;
+      continue;
     }
     if (item.deleted !== undefined && typeof item.deleted !== 'boolean') {
-      return null;
+      continue;
     }
     if (item.isBeautified !== undefined && typeof item.isBeautified !== 'boolean') {
-      return null;
+      continue;
     }
     if (item.usedSyntheticPressure !== undefined && typeof item.usedSyntheticPressure !== 'boolean') {
-      return null;
+      continue;
     }
     if (item.autoSpawned !== undefined && typeof item.autoSpawned !== 'boolean') {
-      return null;
+      continue;
     }
     if (item.isShape !== undefined && typeof item.isShape !== 'boolean') {
-      return null;
+      continue;
     }
     const validShapeKinds = new Set(['line', 'arrow', 'rect', 'ellipse']);
     if (item.shapeKind !== undefined && !validShapeKinds.has(item.shapeKind)) {
-      return null;
+      continue;
     }
     const validGlyphRoles = new Set([
       'x_height',
@@ -169,11 +169,11 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
       item.clusterId !== undefined &&
       (typeof item.clusterId !== 'number' || !Number.isFinite(item.clusterId))
     ) {
-      return null;
+      continue;
     }
     const rawPoints = sanitizeStrokePoints(item.rawPoints);
     const displayPoints = sanitizeStrokePoints(item.displayPoints);
-    if (!rawPoints || !displayPoints) return null;
+    if (!rawPoints || !displayPoints) continue;
 
     const cleanStroke: CanvasStroke = {
       id: item.id,
@@ -257,7 +257,7 @@ export function sanitizeSmartNotes(raw: unknown): SmartNote[] {
       text: n.text.slice(0, MAX_SMART_NOTE_CHARS),
       x: n.x,
       y: n.y,
-      fontSize: Math.max(8, Math.min(1024, n.fontSize)),
+      fontSize: Math.max(16, Math.min(1024, n.fontSize)),
       maxWidth: Math.max(20, Math.min(20_000, n.maxWidth)),
       angleRad: n.angleRad,
       color: n.color.trim(),

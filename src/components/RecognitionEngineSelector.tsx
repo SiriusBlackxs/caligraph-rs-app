@@ -29,6 +29,7 @@ interface RecognitionEngineSelectorProps {
   onLoadEngine: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
   onDeactivateEngine: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
   onUnloadEngine: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
+  onRestartEngine?: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
   onSwitchLightOnDevice?: (device: 'webgpu' | 'wasm') => void;
   contextAiEnabled: boolean;
   onToggleContextAi: () => void;
@@ -48,6 +49,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
   onLoadEngine,
   onDeactivateEngine,
   onUnloadEngine,
+  onRestartEngine,
   onSwitchLightOnDevice,
   contextAiEnabled,
   onToggleContextAi,
@@ -275,6 +277,18 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                           : 'Pronto · CPU (stabile)'}
                   </span>
                   <div className="flex items-center gap-2 shrink-0">
+                    {onRestartEngine && (activeLocalState.status === 'running' || Boolean(activeLocalState.error)) && (
+                      <button
+                        type="button"
+                        onClick={() => onRestartEngine(activeLocalId)}
+                        aria-label={`Riavvia ${activeMeta.label}`}
+                        title="Termina il worker bloccato mantenendo i file in cache"
+                        className="flex items-center gap-1 text-amber-300/90 hover:text-amber-200 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Riavvia
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={activeLocalState.status === 'running'}

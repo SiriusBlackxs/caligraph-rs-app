@@ -66,7 +66,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           runtimeCaching: [
             {
-              urlPattern: /\/ort\/ort-wasm-simd-threaded(?:\.asyncify)?\.(?:mjs|wasm)$/i,
+              urlPattern: /\/ort\/ort-wasm-simd-threaded(?:\.asyncify)?\.(?:mjs|wasm)(?:\?.*)?$/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'ort-wasm-runtime-cache',

@@ -17,13 +17,13 @@ const CSP_DIRECTIVES = [
   // Production script-src omits 'unsafe-inline'.
   // blob: and 'unsafe-eval' are required by onnxruntime-web (Blob URL WASM factory + Emscripten embind).
   IS_PROD
-    ? "script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval' https://cdn.jsdelivr.net/npm/"
-    : "script-src 'self' 'unsafe-inline' blob: 'wasm-unsafe-eval' 'unsafe-eval' https://cdn.jsdelivr.net/npm/",
+    ? "script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval'"
+    : "script-src 'self' 'unsafe-inline' blob: 'wasm-unsafe-eval' 'unsafe-eval'",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob:",
   // data:/blob: required by RawImage.fromURL(dataUrl); *.hf.co / *.huggingface.co cover HF Hub regional CDN redirects.
-  "connect-src 'self' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://cdn.jsdelivr.net/npm/",
+  "connect-src 'self' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co",
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
@@ -46,6 +46,10 @@ async function startServer() {
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Permissions-Policy", "microphone=(), camera=(), geolocation=()");
     res.setHeader("Content-Security-Policy", CSP_DIRECTIVES);
+    if (process.env.ENABLE_COOP_COEP === "1") {
+      res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+      res.setHeader("Cross-Origin-Embedder-Policy", "credentialless");
+    }
     if (IS_PROD) {
       res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
     }
@@ -79,6 +83,7 @@ async function startServer() {
       "Content-Type",
       fileName.endsWith(".wasm") ? "application/wasm" : "text/javascript; charset=utf-8",
     );
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
     res.sendFile(targetPath);
   });

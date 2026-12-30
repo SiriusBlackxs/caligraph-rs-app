@@ -148,6 +148,7 @@ export function ColorWheelPopover({
   onPenLineStyleChange,
   onClose,
 }: ColorWheelPopoverProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const wheelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingRef = useRef(false);
   const initHsl = hexToHsl(activeColor);
@@ -155,6 +156,47 @@ export function ColorWheelPopover({
   const [sat, setSat] = useState(initHsl.s);
   const [light, setLight] = useState(initHsl.l);
   const [hexDraft, setHexDraft] = useState(activeColor.toLowerCase());
+
+  useEffect(() => {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const container = dialogRef.current;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab' && container) {
+        const focusable = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || !container.contains(active) || active === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || !container.contains(active) || active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    const raf = window.requestAnimationFrame(() => {
+      container?.querySelector<HTMLElement>('button, input')?.focus();
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onKey);
+      if (prev && typeof prev.focus === 'function') prev.focus();
+    };
+  }, [onClose]);
 
   useEffect(() => {
     const next = hexToHsl(activeColor);
@@ -244,7 +286,9 @@ export function ColorWheelPopover({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
+      aria-modal="true"
       aria-label={isHighlighter ? 'Colori e opzioni evidenziatore' : 'Ruota colori e stile tratto'}
       className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[104px] sm:top-full sm:mt-2 mx-auto sm:mx-0 w-auto max-w-[296px] sm:w-[264px] max-h-[calc(100dvh-216px)] sm:max-h-[calc(100vh-140px)] overflow-y-auto rounded-2xl border border-white/10 bg-neutral-900/90 backdrop-blur-md shadow-2xl p-3.5 z-50 text-xs text-neutral-200"
     >

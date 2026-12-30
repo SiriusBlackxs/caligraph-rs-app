@@ -172,6 +172,7 @@ function buildMetaV3(payload: PersistedLibraryShape): PersistedMetaV3 {
 export interface IdbLoadResult<T> {
   status: 'ok' | 'empty' | 'error';
   data: T | null;
+  missingPageIds?: string[];
 }
 
 export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoadResult<T>> {
@@ -191,6 +192,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
 
     if (meta && meta.version === 3 && Array.isArray(meta.notebooks)) {
       let anyReadFailed = false;
+      const missingPageIds: string[] = [];
       const hydratedNotebooks: Notebook[] = await Promise.all(
         meta.notebooks
           .filter((nb): nb is PersistedMetaNotebookV3 => Boolean(nb) && Array.isArray(nb.pages))
@@ -210,7 +212,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
                   }
                   if (strokesRes.ok && strokesRes.value === undefined) {
                     console.warn(`[storageDb] Chiave tratti mancante per la pagina "${pg.id}".`);
-                    anyReadFailed = true;
+                    missingPageIds.push(pg.id);
                   }
                   if (pg.hasBackgroundImage && bgRes.ok && bgRes.value === undefined) {
                     console.warn(`[storageDb] Immagine di sfondo mancante per la pagina "${pg.id}".`);
@@ -253,6 +255,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
           settleDelayMs: meta.settleDelayMs,
           notebooks: hydratedNotebooks,
         } as T,
+        ...(missingPageIds.length > 0 ? { missingPageIds } : {}),
       };
     }
 

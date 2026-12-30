@@ -60,7 +60,7 @@ export const CanvasToolRail: React.FC<CanvasToolRailProps> = ({
 
   return (
     <aside
-      aria-label="Strumenti Xournal++"
+      aria-label="Strumenti di disegno"
       className="flex flex-row sm:flex-col items-center gap-1 sm:gap-1.5 px-2 sm:px-1.5 py-1.5 sm:py-3 bg-neutral-900/90 backdrop-blur-md border-t sm:border-t-0 sm:border-r border-white/10 shrink-0 overflow-x-auto sm:overflow-x-visible sm:overflow-y-auto"
     >
       {/* Mobile-first pinned Notebooks shortcut on the far left of bottom thumb dock */}

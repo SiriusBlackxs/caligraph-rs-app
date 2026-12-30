@@ -246,3 +246,69 @@ test('parseSavedLibraryPayload enforces limits, deduplicates page IDs across not
   assert.equal('__proto_pollution' in strokeRecord, false);
 });
 
+test('parseSavedLibraryPayload skips malformed individual points/strokes and clamps SmartNote fontSize >= 16', async () => {
+  const { parseSavedLibraryPayload } = await import('./librarySchema');
+
+  const payload = {
+    activeNotebookId: 'nb-res',
+    activePageId: 'pg-res',
+    notebooks: [
+      {
+        id: 'nb-res',
+        title: 'Resilience',
+        updatedAt: 1000,
+        pages: [
+          {
+            id: 'pg-res',
+            title: 'Pag 1',
+            strokes: [
+              { id: 'bad-stroke', rawPoints: 'nope' },
+              {
+                id: 7,
+                mode: 'freehand',
+                tool: 'pen',
+                color: '#111827',
+                baseWidth: 2,
+                rawPoints: [
+                  { x: 0, y: 0, pressure: 0.5, t_s: 0 },
+                  { x: Number.NaN, y: 1, pressure: 0.5, t_s: 0.01 },
+                  { x: 10, y: 10, pressure: 0.5, t_s: 0.02 },
+                ],
+                displayPoints: [
+                  { x: 0, y: 0, pressure: 0.5, t_s: 0 },
+                  { x: 10, y: 10, pressure: 0.5, t_s: 0.02 },
+                ],
+                isBeautified: false,
+                deleted: false,
+                usedSyntheticPressure: false,
+              },
+            ],
+            smartNotes: [
+              {
+                id: 1,
+                clusterId: 1,
+                text: 'Piccola',
+                x: 0,
+                y: 0,
+                fontSize: 8,
+                maxWidth: 200,
+                angleRad: 0,
+                color: '#111827',
+                sourceStrokeIds: [],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const restored = parseSavedLibraryPayload(payload);
+  assert.ok(restored);
+  assert.equal(restored.notebooks[0].pages[0].strokes.length, 1);
+  assert.equal(restored.notebooks[0].pages[0].strokes[0].id, 7);
+  assert.equal(restored.notebooks[0].pages[0].strokes[0].rawPoints.length, 2);
+  assert.equal(restored.notebooks[0].pages[0].smartNotes[0].fontSize, 16);
+});
+
+

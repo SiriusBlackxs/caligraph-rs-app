@@ -80,6 +80,7 @@ import {
   loadLocalEngine,
   recognizeWithLocalEngine,
   renderStrokesForOcr,
+  restartLocalEngine,
   subscribeLocalEngineStates,
   switchLightOnDevice,
   unloadLocalEngine,
@@ -87,6 +88,13 @@ import {
 } from '../engine/localOcrClient';
 import { describeEmptyOcrResult } from '../engine/latexFormat';
 import { recognizeWithWebHandwritingCandidates } from '../engine/webHandwriting';
+import {
+  computePinchCameraUpdate,
+  computePinchSnapshot,
+  shouldRejectPalmTouch,
+  snapHighlighterEndpoint,
+  type PinchSnapshot,
+} from '../engine/touchGeometry';
 import {
   alignNoteToSameLineNeighbor,
   appendNoteEraseMarks,
@@ -201,6 +209,7 @@ interface CanvasWorkspaceProps {
   onAddPage?: () => void;
   onOpenNotebooks?: () => void;
   hidden?: boolean;
+  shortcutsDisabled?: boolean;
 }
 
 interface SettleHighlight {
@@ -359,6 +368,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onAddPage,
   onOpenNotebooks,
   hidden = false,
+  shortcutsDisabled = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -815,12 +825,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const arrowCurveFlipRef = useRef<boolean>(arrowCurveFlip);
   arrowCurveFlipRef.current = arrowCurveFlip;
   const hlSnappedRef = useRef<boolean>(false);
+  const hlShiftStartRef = useRef<boolean>(false);
+  const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStateRef = useRef<PinchSnapshot | null>(null);
+  const finishStrokeRef = useRef<((e?: React.PointerEvent<HTMLCanvasElement>) => void) | null>(null);
   const widthRef = useRef(baseWidth);
   widthRef.current = baseWidth;
   const settleDelayRef = useRef(settleDelayMs);
   settleDelayRef.current = settleDelayMs;
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
+  const shortcutsDisabledRef = useRef(shortcutsDisabled);
+  shortcutsDisabledRef.current = shortcutsDisabled;
 
   const allocateNextNoteId = useCallback((existing: ReadonlyArray<SmartNote> = smartNotesRef.current): number => {
     let maxExisting = 9999;
@@ -1057,6 +1073,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       setContextStatus(null);
     }
     void unloadLocalEngine(engine);
+  }, []);
+
+  const handleRestartLocalEngine = useCallback((engine: Exclude<RecognitionEngineId, 'auto'>) => {
+    if (engine === recognitionEngineRef.current) {
+      for (const ctrl of clusterAbortControllersRef.current.values()) {
+        ctrl.abort();
+      }
+      clusterAbortControllersRef.current.clear();
+      setEditableCluster(null);
+      setEditingWord(false);
+      setContextStatus(null);
+    }
+    void restartLocalEngine(engine);
   }, []);
 
   const handleSwitchLightOnDevice = useCallback((device: 'webgpu' | 'wasm') => {
@@ -1340,6 +1369,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
       const applyResolvedAiResult = (remappedResult: AiContextResult, engineLabel?: string) => {
         if (isStaleRequest()) return;
+        const inputIdSet = new Set(input.map((s) => s.id));
+        const liveSourceMap = new Map<number, { id: number; points: StrokePoint[] }>();
+        for (const s of strokesRef.current) {
+          if (
+            !s.deleted &&
+            !s.autoSpawned &&
+            (s.clusterId === clusterId || inputIdSet.has(s.id)) &&
+            s.mode === 'calligraphy' &&
+            s.tool !== 'highlighter' &&
+            s.rawPoints.length >= 2
+          ) {
+            liveSourceMap.set(s.id, { id: s.id, points: s.rawPoints });
+          }
+        }
+        // Never recreate ghost SmartNotes or status labels if all strokes were deleted/undone mid-OCR
+        if (liveSourceMap.size === 0) return;
+
         clusterAiResultsRef.current.set(clusterId, remappedResult);
         onUpdateClusterPayload(clusterId, remappedResult);
 
@@ -1379,23 +1425,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           remappedResult.recognized_text &&
           remappedResult.context_type !== 'diagram'
         ) {
-          const sourceMap = new Map<number, { id: number; points: StrokePoint[] }>();
-          for (const s of input) {
-            if (s.points.length >= 2) sourceMap.set(s.id, s);
-          }
-          for (const s of strokesRef.current) {
-            if (
-              !s.deleted &&
-              !s.autoSpawned &&
-              s.clusterId === clusterId &&
-              s.mode === 'calligraphy' &&
-              s.tool !== 'highlighter' &&
-              s.rawPoints.length >= 2
-            ) {
-              sourceMap.set(s.id, { id: s.id, points: s.rawPoints });
-            }
-          }
-          const sourceForNote = Array.from(sourceMap.values());
+          const sourceForNote = Array.from(liveSourceMap.values());
           if (sourceForNote.length > 0) {
             upsertSmartNote(
               clusterId,
@@ -1427,7 +1457,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               }
               return;
             }
-            const maxExpectedChars = Math.min(260, Math.max(96, input.length * 20));
+            const maxExpectedChars = Math.min(480, Math.max(160, input.length * 48));
             try {
               const localRes = await recognizeWithLocalEngine(
                 selectedEngine,
@@ -2732,7 +2762,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (hiddenRef.current) return;
+      if (hiddenRef.current || shortcutsDisabledRef.current) return;
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -2742,6 +2772,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         return;
       }
       if (e.code === 'Space') {
+        e.preventDefault();
         setIsSpaceDown(true);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
@@ -2808,10 +2839,21 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     };
     const onBlur = () => {
       setIsSpaceDown(false);
+      if (
+        rotateNoteRef.current ||
+        rotateSelectionRef.current ||
+        resizeSelectionRef.current ||
+        moveSelectionRef.current
+      ) {
+        finishStrokeRef.current?.();
+      }
       activePointerIdRef.current = null;
+      touchPointersRef.current.clear();
+      pinchStateRef.current = null;
       isPanningRef.current = false;
       isDrawingRef.current = false;
       isErasingRef.current = false;
+      hlShiftStartRef.current = false;
       shapeDragRef.current = null;
       selectMarqueeRef.current = null;
       moveSelectionRef.current = null;
@@ -3962,6 +4004,41 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'pen') {
+      lastPenActivityMsRef.current = performance.now();
+    } else if (e.pointerType === 'touch') {
+      if (
+        shouldRejectPalmTouch(
+          performance.now(),
+          lastPenActivityMsRef.current,
+          isDrawingRef.current && activePointerIdRef.current !== null,
+          touchPointersRef.current.size,
+        )
+      ) {
+        return;
+      }
+      touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic or automated pointer events may not have a capturable OS pointerId
+      }
+      if (touchPointersRef.current.size >= 2) {
+        const pts = Array.from(touchPointersRef.current.values());
+        pinchStateRef.current = computePinchSnapshot(pts[0], pts[1]);
+        isDrawingRef.current = false;
+        isErasingRef.current = false;
+        isPanningRef.current = false;
+        hlShiftStartRef.current = false;
+        shapeDragRef.current = null;
+        selectMarqueeRef.current = null;
+        activePointsRef.current = [];
+        activeRawPointsRef.current = [];
+        activePointerIdRef.current = null;
+        markOverlayDirty();
+        return;
+      }
+    }
     syncCustomCursor(
       e.clientX,
       e.clientY,
@@ -4222,6 +4299,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     activeRawPointsRef.current = [];
     activeUsedSyntheticRef.current = false;
     hlSnappedRef.current = false;
+    hlShiftStartRef.current = e.shiftKey && activeTool === 'highlighter';
     lastRawWorldRef.current = { x: world.x, y: world.y };
     if (e.pointerType === 'pen') {
       filterRef.current.configure(5.5, 0.08, 7.0);
@@ -4247,7 +4325,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     activeRawPointsRef.current.push({
       x: world.x,
       y: world.y,
-      pressure: filtered.pressure,
+      pressure: rawPressure,
       t_s: tS,
     });
     activePointsRef.current.push({
@@ -4260,6 +4338,37 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'pen') {
+      lastPenActivityMsRef.current = performance.now();
+    } else if (e.pointerType === 'touch' && touchPointersRef.current.has(e.pointerId)) {
+      touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touchPointersRef.current.size >= 2 && pinchStateRef.current) {
+        const pts = Array.from(touchPointersRef.current.values());
+        const nextSnap = computePinchSnapshot(pts[0], pts[1]);
+        const prevSnap = pinchStateRef.current;
+        const canvas = canvasRef.current;
+        if (canvas) {
+          const rect = canvas.getBoundingClientRect();
+          const updated = computePinchCameraUpdate(
+            prevSnap,
+            nextSnap,
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+            zoomRef.current,
+            panRef.current,
+          );
+          // Sync refs immediately so back-to-back pointermove events in the same frame do not drift
+          zoomRef.current = updated.zoom;
+          panRef.current = updated.pan;
+          setPan(updated.pan);
+          setZoom(updated.zoom);
+        }
+        pinchStateRef.current = nextSnap;
+        return;
+      }
+    }
     syncCustomCursor(
       e.clientX,
       e.clientY,
@@ -4536,22 +4645,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     );
     const events = validCoalesced.length > 0 ? validCoalesced : [e.nativeEvent];
 
-    // Hold Shift while highlighting to snap to a ruler-straight line (horizontal by default when close)
-    if (e.shiftKey && toolRef.current === 'highlighter' && activeRawPointsRef.current.length > 0) {
+    // Hold Shift while highlighting to snap to a ruler-straight horizontal or vertical line
+    if (
+      (e.shiftKey || hlShiftStartRef.current) &&
+      toolRef.current === 'highlighter' &&
+      activeRawPointsRef.current.length > 0
+    ) {
       const origin = activeRawPointsRef.current[0];
       const world = screenToWorld(e.clientX, e.clientY);
-      const dx = world.x - origin.x;
-      const dy = world.y - origin.y;
-      const tx = world.x;
-      const ty = Math.abs(dy) < Math.abs(dx) * 0.45 ? origin.y : world.y;
+      const snapped = snapHighlighterEndpoint(origin, world);
       const tS = Math.max(lastSampleTsRef.current + 0.008, (e.timeStamp - startTimeRef.current) / 1000);
       lastSampleTsRef.current = tS;
       hlSnappedRef.current = true;
       activePointsRef.current = [
         origin,
-        { x: tx, y: ty, pressure: 0.65, t_s: tS },
+        { x: snapped.x, y: snapped.y, pressure: 0.65, t_s: tS },
       ];
-      lastRawWorldRef.current = { x: tx, y: ty };
+      lastRawWorldRef.current = snapped;
       markOverlayDirty();
       return;
     }
@@ -4599,7 +4709,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       activeRawPointsRef.current.push({
         x: world.x,
         y: world.y,
-        pressure: filtered.pressure,
+        pressure: rawPressure,
         t_s: tS,
       });
       const dispPrev = activePointsRef.current[activePointsRef.current.length - 1];
@@ -4906,8 +5016,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     isDrawingRef.current = false;
 
     const isHlTool = toolRef.current === 'highlighter';
-    const wasHlSnapped = isHlTool && (Boolean(e?.shiftKey) || hlSnappedRef.current);
+    const wasHlSnapped = isHlTool && (Boolean(e?.shiftKey) || hlShiftStartRef.current || hlSnappedRef.current);
+    const hadShiftStart = hlShiftStartRef.current;
     hlSnappedRef.current = false;
+    hlShiftStartRef.current = false;
 
     // Capture the final pointerup endpoint so fast short mouse/stylus strokes never lose their end segment
     if (
@@ -4917,21 +5029,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       if (
         e &&
         e.type === 'pointerup' &&
-        e.shiftKey &&
+        (e.shiftKey || hadShiftStart) &&
         Number.isFinite(e.clientX) &&
         Number.isFinite(e.clientY) &&
         (e.clientX !== 0 || e.clientY !== 0)
       ) {
         const origin = activeRawPointsRef.current[0];
         const worldEnd = screenToWorld(e.clientX, e.clientY);
-        const dx = worldEnd.x - origin.x;
-        const dy = worldEnd.y - origin.y;
-        const tx = worldEnd.x;
-        const ty = Math.abs(dy) < Math.abs(dx) * 0.45 ? origin.y : worldEnd.y;
+        const snapped = snapHighlighterEndpoint(origin, worldEnd);
         const tS = lastSampleTsRef.current + 0.008;
         activePointsRef.current = [
           origin,
-          { x: tx, y: ty, pressure: 0.65, t_s: tS },
+          { x: snapped.x, y: snapped.y, pressure: 0.65, t_s: tS },
         ];
       }
       activeRawPointsRef.current = [...activePointsRef.current];
@@ -4973,7 +5082,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         activeRawPointsRef.current.push({
           x: worldEnd.x,
           y: worldEnd.y,
-          pressure: filtered.pressure,
+          pressure: rawPressure,
           t_s: tS,
         });
         const dispPrev = activePointsRef.current[activePointsRef.current.length - 1];
@@ -5046,6 +5155,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
     markDirty();
   };
+
+  finishStrokeRef.current = finishStroke;
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -5605,6 +5716,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 onLoadLocalEngine={handleLoadLocalEngine}
                 onDeactivateLocalEngine={handleDeactivateLocalEngine}
                 onUnloadLocalEngine={handleUnloadLocalEngine}
+                onRestartLocalEngine={handleRestartLocalEngine}
                 onSwitchLightOnDevice={handleSwitchLightOnDevice}
                 personalLexiconCount={personalLexicon.size}
                 onClearPersonalLexicon={handleClearPersonalLexicon}
@@ -5667,17 +5779,39 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={(ev) => {
+              const wasPinching = pinchStateRef.current !== null;
+              if (ev.pointerType === 'touch') {
+                touchPointersRef.current.delete(ev.pointerId);
+                if (touchPointersRef.current.size < 2) {
+                  pinchStateRef.current = null;
+                }
+              }
               dragNoteRef.current = null;
               activeGuidesRef.current = null;
               syncCustomCursor(ev.clientX, ev.clientY, ev.pointerType, false, 0.5, true);
-              finishStroke(ev);
+              if (!wasPinching) {
+                finishStroke(ev);
+              } else {
+                activePointerIdRef.current = null;
+              }
               markDirty();
             }}
             onPointerCancel={(ev) => {
+              const wasPinching = pinchStateRef.current !== null;
+              if (ev.pointerType === 'touch') {
+                touchPointersRef.current.delete(ev.pointerId);
+                if (touchPointersRef.current.size < 2) {
+                  pinchStateRef.current = null;
+                }
+              }
               dragNoteRef.current = null;
               activeGuidesRef.current = null;
               syncCustomCursor(null, null, ev.pointerType, false, 0.5, false);
-              finishStroke(ev);
+              if (!wasPinching) {
+                finishStroke(ev);
+              } else {
+                activePointerIdRef.current = null;
+              }
               markDirty();
             }}
             onPointerLeave={(ev) => {
@@ -6007,12 +6141,25 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             const loadingEntry = LOCAL_ENGINE_IDS.find(
               (id) => localEngineStates[id].status === 'loading',
             );
+            const runningEntry =
+              recognitionEngine !== 'auto' &&
+              localEngineStates[recognitionEngine].status === 'running'
+                ? recognitionEngine
+                : null;
+            const runningLabel = runningEntry
+              ? `${RECOGNITION_ENGINE_MAP[runningEntry].label} · ${localEngineStates[runningEntry].statusText || 'Lettura…'}`
+              : null;
             const loadingLabel = loadingEntry
               ? `Preparazione ${RECOGNITION_ENGINE_MAP[loadingEntry].label} · ${Math.round(localEngineStates[loadingEntry].progress)}%`
               : null;
-            const displayStatus = contextStatus ?? loadingLabel ?? externalNotice;
+            const hasExternalError =
+              Boolean(externalNotice) && externalNoticeLevel === 'error';
+            const displayStatus = hasExternalError
+              ? externalNotice
+              : (runningLabel ?? contextStatus ?? loadingLabel ?? externalNotice);
             const hasSelectionDock = selectedIds.length > 0 || selectedNoteId !== null;
-            const showMobilePill = Boolean(displayStatus) && (!hasSelectionDock || editingWord);
+            const showMobilePill =
+              Boolean(displayStatus) && (hasExternalError || Boolean(runningEntry) || !hasSelectionDock || editingWord);
 
             return (
               <div
@@ -6122,9 +6269,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                             onFocus={(ev) => ev.currentTarget.select()}
                             onChange={(ev) => setEditDraft(ev.target.value)}
                             onKeyDown={(ev) => {
-                              if (ev.key === 'Escape') setEditingWord(false);
+                              if (ev.key === 'Escape') {
+                                ev.currentTarget.dataset.cancelled = '1';
+                                setEditingWord(false);
+                              }
                             }}
-                            onBlur={() => setEditingWord(false)}
+                            onBlur={(ev) => {
+                              if (ev.currentTarget.dataset.cancelled === '1') {
+                                ev.currentTarget.dataset.cancelled = '';
+                                setEditingWord(false);
+                                return;
+                              }
+                              applyManualClusterWord(editDraft);
+                            }}
                             className={`px-2 py-1 sm:py-0.5 text-xs border rounded-lg backdrop-blur-md outline-none shadow-lg ${
                               background === 'dark'
                                 ? 'bg-neutral-900/90 border-amber-500/70 text-amber-200'
@@ -6153,7 +6310,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                           ))}
                         </form>
                       );
-                    })() : editableCluster && contextStatus ? (
+                    })() : !hasExternalError && editableCluster && contextStatus ? (
                       <button
                         type="button"
                         title="Clicca per correggere la parola riconosciuta"
@@ -6170,8 +6327,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                         {contextStatus}
                       </button>
                     ) : (() => {
-                      const isExternalError =
-                        !contextStatus && !loadingLabel && Boolean(externalNotice) && externalNoticeLevel === 'error';
+                      const isExternalError = hasExternalError;
                       return (
                         <span
                           role={isExternalError ? 'alert' : 'status'}
@@ -6187,7 +6343,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                           }`}
                         >
                           <span className="truncate">{displayStatus}</span>
-                          {!contextStatus && !loadingLabel && externalNotice && onClearNotice && (
+                          {runningEntry && !isExternalError && (
+                            <button
+                              type="button"
+                              onClick={() => handleRestartLocalEngine(runningEntry)}
+                              title="Interrompi lettura e riavvia il motore mantenendo i file in cache"
+                              className="pointer-events-auto ml-1 underline decoration-dotted underline-offset-2 hover:text-amber-200 cursor-pointer shrink-0"
+                            >
+                              Riavvia
+                            </button>
+                          )}
+                          {(isExternalError || (!contextStatus && !runningLabel && !loadingLabel && externalNotice)) && onClearNotice && (
                             <button
                               type="button"
                               aria-label="Chiudi avviso"

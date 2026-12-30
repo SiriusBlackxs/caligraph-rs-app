@@ -72,6 +72,7 @@ interface CanvasSettingsPopoverProps {
   onLoadLocalEngine: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
   onDeactivateLocalEngine: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
   onUnloadLocalEngine: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
+  onRestartLocalEngine?: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
   onSwitchLightOnDevice?: (device: 'webgpu' | 'wasm') => void;
   personalLexiconCount: number;
   onClearPersonalLexicon: () => void;
@@ -143,6 +144,7 @@ const BACKGROUND_OPTIONS: readonly {
 
 const SHORTCUTS = [
   { keys: 'P / H / T', action: 'Penna / Evidenziatore / Testo' },
+  { keys: 'M', action: 'Calligrafia / Libero' },
   { keys: 'E · Shift+E', action: 'Gomma / Cambia modalità' },
   { keys: 'V · Shift+V', action: 'Selezione / Lazzo libero' },
   { keys: 'L / A / R / C', action: 'Linea / Freccia / Rettangolo / Cerchio' },
@@ -189,6 +191,7 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
   onLoadLocalEngine,
   onDeactivateLocalEngine,
   onUnloadLocalEngine,
+  onRestartLocalEngine,
   onSwitchLightOnDevice,
   personalLexiconCount,
   onClearPersonalLexicon,
@@ -680,6 +683,7 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
                 onLoadEngine={onLoadLocalEngine}
                 onDeactivateEngine={onDeactivateLocalEngine}
                 onUnloadEngine={onUnloadLocalEngine}
+                onRestartEngine={onRestartLocalEngine}
                 onSwitchLightOnDevice={onSwitchLightOnDevice}
                 contextAiEnabled={contextAiEnabled}
                 onToggleContextAi={() => setContextAiEnabled(!contextAiEnabled)}

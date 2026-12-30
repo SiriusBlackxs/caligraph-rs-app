@@ -9,34 +9,49 @@ import {
 } from './latexFormat';
 import {
   RECOGNITION_ENGINES,
+  buildOrtWasmPaths,
+  createTokenStreamCounter,
+  detectDegenerateTokenLoop,
   findCachedDtypeForEngine,
+  formatOrtDiagnosticSnippet,
+  formatRecognizeStatusText,
   getEngineDtype,
+  getEngineEosTokenIds,
   getQwenPrompt,
   hasAnyCachedWeightForDtype,
+  isCacheResponseLikelyValid,
   isLocalRecognitionEngine,
   isModelDtypeCachedComplete,
   isValidLocalEngineId,
   parseRecognitionEngineId,
   resolveFallbackNotice,
+  shouldTerminateUnresponsiveWorker,
   urlMatchesModelId,
 } from './recognitionEngines';
 import {
   detectMathExpression,
   findPreviousLineContext,
   hasErraticMixedCase,
+  hasSuspiciousNonItalianDiacritic,
   isLikelyNonTextStroke,
   normalizeMathExpression,
   rankInkCandidates,
   rdpSimplifyPoints,
 } from './digitalInk';
-import { computeOcrCanvasLayout } from './localOcrClient';
+import {
+  LOCAL_RECOGNITION_TIMEOUT_MS,
+  computeOcrCanvasLayout,
+} from './localOcrClient';
 import { sanitizeWebHint } from './webHandwriting';
 import { decodeWordFromCandidates, isKnownLexiconWord } from './lexicon';
 import { applyPersonalLexiconCorrection } from './personalLexicon';
 import { sanitizeStrokeArray } from './librarySchema';
 import { searchNotebooks } from './search';
 import { HistoryStack } from './history';
+import { splitStrokeByCapsule } from './eraser';
+import { VelocityPressureEstimator } from './prediction';
 import { buildXoppXml, encodeXoppGzip, importXoppGzip } from './xopp';
+import { gzipSync } from 'node:zlib';
 import type { CanvasStroke, Notebook, SmartNote, StrokePoint } from './types';
 
 function pt(x: number, y: number, t_s = 0): StrokePoint {
@@ -48,7 +63,8 @@ test('latexToReadableMath formats fractions, powers, roots, and Greek operators 
   assert.equal(latexToReadableMath('$\\sqrt{x + 1} \\leq 4$'), '√(x + 1) ≤ 4');
   assert.equal(latexToReadableMath('\\alpha + \\beta \\neq \\pi'), 'α + β ≠ π');
   assert.equal(latexToReadableMath('x_{1} \\pm \\frac{a + b}{c - d}'), 'x₁ ± (a + b)/(c - d)');
-  assert.equal(latexToReadableMath('\\frac{2}{3} \\times 6 = 4'), '2/3 · 6 = 4');
+  assert.equal(latexToReadableMath('\\frac{2}{3} \\times 6 = 4'), '2/3 × 6 = 4');
+  assert.equal(latexToReadableMath('a \\cdot b'), 'a · b');
 });
 
 test('cleanLocalModelOutput strips wrappers and converts LaTeX from math models', () => {
@@ -587,4 +603,173 @@ test('audit round 2: XOPP export options, angleRad and <image> round-trip, and H
     assert.deepEqual(a2.changes[0].beautifiedPoints, [pt(20, 20)]);
     assert.deepEqual(a1.changes[0].beautifiedPoints, [pt(10, 10)]);
   }
+});
+
+test('monito fixes: timeout, LaTeX depth/times, lexicon fuzzy, diacritic ö, eraser steps, XOPP layers, pen pressure', () => {
+  assert.equal(LOCAL_RECOGNITION_TIMEOUT_MS, 45_000);
+
+  // \times vs \cdot and nesting depth > 4
+  assert.equal(latexToReadableMath('2 \\times 3 \\cdot 4'), '2 × 3 · 4');
+  const deepFrac = '\\frac{1}{\\frac{1}{\\frac{1}{\\frac{1}{\\frac{1}{x}}}}}';
+  assert.ok(!latexToReadableMath(deepFrac).includes('\\frac'), 'Deep nested \\frac should be converted');
+  const deepSqrt = '\\sqrt{\\sqrt{\\sqrt{\\sqrt{\\sqrt{x}}}}}';
+  assert.ok(!latexToReadableMath(deepSqrt).includes('\\sqrt'), 'Deep nested \\sqrt should be converted');
+
+  // Personal lexicon: 4-char fuzzy match and unique first-letter substitution on 6+ char words
+  const personal = new Set(['zoma', 'kardex']);
+  assert.equal(applyPersonalLexiconCorrection('zomo', personal), 'zoma');
+  assert.equal(applyPersonalLexiconCorrection('mardex', personal), 'kardex');
+
+  // Diacritics: ö allowed, č still penalized
+  assert.equal(hasSuspiciousNonItalianDiacritic('ö'), false);
+  assert.equal(hasSuspiciousNonItalianDiacritic('č'), true);
+
+  // Eraser capsule sampling handles fast long drags (>24 steps) without missing intersections
+  const line = [pt(300, 0), pt(300, 200)];
+  const split = splitStrokeByCapsule(line, 0, 100, 600, 100, 6);
+  assert.equal(split.hit, true);
+  assert.equal(split.segments.length, 2);
+
+  // XOPP multi-layer page emits warning
+  const multiLayerXml = `<?xml version="1.0" standalone="no"?>
+<xournal creator="test" fileversion="4">
+  <page width="595" height="842">
+    <background type="solid" color="#ffffffff" style="plain"/>
+    <layer><stroke tool="pen" color="#000000ff" width="2">10 10 20 20</stroke></layer>
+    <layer><stroke tool="pen" color="#ff0000ff" width="2">30 30 40 40</stroke></layer>
+  </page>
+</xournal>`;
+  const multiLayerGz = gzipSync(Buffer.from(multiLayerXml, 'utf8'));
+  const importedMulti = importXoppGzip(new Uint8Array(multiLayerGz));
+  assert.equal(importedMulti.pages.length, 1);
+  assert.equal(importedMulti.pages[0].strokes.length, 2);
+  assert.ok(importedMulti.warnings && importedMulti.warnings.length > 0);
+
+  // Native pen pressure near 0.5 is NOT treated as synthetic
+  const est = new VelocityPressureEstimator();
+  const res = est.resolvePressure(0.5, 'pen', undefined, 10, 10, 0);
+  assert.deepEqual(res, { pressure: 0.5, synthetic: false });
+});
+
+test('isCacheResponseLikelyValid rejects HTTP errors, HTML error pages, and truncated ONNX shards', () => {
+  const dataUrl = 'https://huggingface.co/tpendragon/LightOnOCR-3-1B-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx_data';
+  const graphUrl = 'https://huggingface.co/tpendragon/LightOnOCR-3-1B-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx';
+
+  // Valid binary weight responses
+  assert.equal(isCacheResponseLikelyValid(dataUrl, 200, 'application/octet-stream', '4096'), true);
+  assert.equal(isCacheResponseLikelyValid(graphUrl, 200, 'application/octet-stream', '512'), true);
+  assert.equal(isCacheResponseLikelyValid(dataUrl, 200, null, null), true);
+
+  // Invalid status codes
+  assert.equal(isCacheResponseLikelyValid(dataUrl, 404, 'application/octet-stream', '4096'), false);
+  assert.equal(isCacheResponseLikelyValid(dataUrl, 500, 'application/octet-stream', '4096'), false);
+  assert.equal(isCacheResponseLikelyValid(dataUrl, 302, null, null), false);
+
+  // Captive portal / proxy HTML cached under a weight URL
+  assert.equal(isCacheResponseLikelyValid(dataUrl, 200, 'text/html; charset=utf-8', '8192'), false);
+  assert.equal(isCacheResponseLikelyValid(graphUrl, 200, 'text/html', '2048'), false);
+
+  // Truncated/empty shards
+  assert.equal(isCacheResponseLikelyValid(dataUrl, 200, 'application/octet-stream', '0'), false);
+  assert.equal(isCacheResponseLikelyValid(dataUrl, 200, 'application/octet-stream', '256'), false);
+  assert.equal(isCacheResponseLikelyValid(graphUrl, 200, 'application/octet-stream', '32'), false);
+});
+
+test('versioned ORT paths, per-model EOS token IDs, and scrubbed ORT diagnostic snippets', () => {
+  // Version-stamped /ort/ URLs prevent pairing new .mjs loader with stale cached .wasm
+  const gpuPaths = buildOrtWasmPaths('webgpu', '1.31.1', 'https://app.example.com/');
+  assert.equal(
+    gpuPaths.mjs,
+    'https://app.example.com/ort/ort-wasm-simd-threaded.asyncify.mjs?v=1.31.1',
+  );
+  assert.equal(
+    gpuPaths.wasm,
+    'https://app.example.com/ort/ort-wasm-simd-threaded.asyncify.wasm?v=1.31.1',
+  );
+  const cpuPaths = buildOrtWasmPaths('wasm', '1.31.1', 'https://app.example.com');
+  assert.equal(cpuPaths.mjs, 'https://app.example.com/ort/ort-wasm-simd-threaded.mjs?v=1.31.1');
+  assert.equal(cpuPaths.wasm, 'https://app.example.com/ort/ort-wasm-simd-threaded.wasm?v=1.31.1');
+  const cdnPaths = buildOrtWasmPaths('webgpu', '1.31.1', 'null');
+  assert.equal(
+    cdnPaths.wasm,
+    'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.asyncify.wasm',
+  );
+
+  // Explicit EOS token IDs match generation_config.json for all 3 VLMs
+  assert.deepEqual(getEngineEosTokenIds('lighton'), [151645, 151643]);
+  assert.deepEqual(getEngineEosTokenIds('glm'), [59246, 59253]);
+  assert.deepEqual(getEngineEosTokenIds('qwen'), [248046, 248044]);
+
+  // Scrubs internal paths & URLs while keeping actionable kernel/reason text
+  const rawOrt =
+    "Can't execute OrtRun: Failed to find kernel for GatherBlockQuantized at /mnt/vss/_work/onnxruntime/op.cc:42 from https://example.com/model";
+  const scrubbed = formatOrtDiagnosticSnippet(rawOrt);
+  assert.ok(scrubbed.includes('GatherBlockQuantized'));
+  assert.ok(!scrubbed.includes('/mnt/'));
+  assert.ok(!scrubbed.includes('https://'));
+  assert.ok(formatOrtDiagnosticSnippet('x'.repeat(200), 60).length <= 60);
+  assert.equal(formatOrtDiagnosticSnippet('   '), '');
+});
+
+test('live recognize status formatting, token stream counter, and watchdog decision logic', () => {
+  // Phase + elapsed seconds formatting
+  assert.equal(formatRecognizeStatusText('image', 0, 0, false), 'Elaborazione immagine…');
+  assert.equal(formatRecognizeStatusText('processor', 0, 2, false), 'Preparazione input… 2s');
+  assert.equal(formatRecognizeStatusText('generate', 0, 7, false), 'Codifica visione… 7s');
+  assert.equal(formatRecognizeStatusText('generate', 0, 5, true), 'Codifica formula… 5s');
+  assert.equal(formatRecognizeStatusText('generate', 6, 11, false), 'Generazione… 6 token 11s');
+  assert.equal(formatRecognizeStatusText('generate', 4, 8, true), 'Formula… 4 token 8s');
+  assert.equal(formatRecognizeStatusText('decode', 9, 12, false), 'Decodifica testo… 12s');
+
+  // Streamer skips initial prompt put(all_input_ids) and counts only generated tokens
+  const seen: number[] = [];
+  const streamer = createTokenStreamCounter((n) => seen.push(n));
+  streamer.put([[1n, 2n, 3n, 4n]]);
+  assert.equal(streamer.getCount(), 0);
+  assert.deepEqual(seen, []);
+  streamer.put([[100n]]);
+  streamer.put([[101n]]);
+  streamer.put([[102n]]);
+  streamer.end();
+  assert.equal(streamer.getCount(), 3);
+  assert.deepEqual(seen, [1, 2, 3]);
+
+  // Watchdog only terminates a worker that fails ping with no remaining active waiters
+  assert.equal(shouldTerminateUnresponsiveWorker(true, false), false);
+  assert.equal(shouldTerminateUnresponsiveWorker(true, true), false);
+  assert.equal(shouldTerminateUnresponsiveWorker(false, true), false);
+  assert.equal(shouldTerminateUnresponsiveWorker(false, false), true);
+});
+
+test('detectDegenerateTokenLoop catches NaN collapses and short repeating cycles without false positives', () => {
+  // Normal sequences & short repeated chars never trigger
+  assert.equal(detectDegenerateTokenLoop([1n, 2n, 3n, 4n, 5n]), null);
+  assert.equal(detectDegenerateTokenLoop(Array(8).fill(7n)), null);
+  assert.equal(detectDegenerateTokenLoop([1n, 2n, 1n, 2n, 1n, 2n]), null);
+
+  // Single token repeated >= 12 times (e.g. NaN argmax -> token 0 or "!!!!!!!!!!!!")
+  assert.deepEqual(detectDegenerateTokenLoop(Array(12).fill(0n)), {
+    patternLength: 1,
+    tokenCount: 12,
+  });
+
+  // 3-token cycle repeated 4 times consecutively
+  const cycle = [10n, 20n, 30n];
+  assert.deepEqual(detectDegenerateTokenLoop([...cycle, ...cycle, ...cycle, ...cycle]), {
+    patternLength: 3,
+    tokenCount: 12,
+  });
+
+  // Streamer callback fires once when loop starts
+  const loops: Array<{ patternLength: number; tokenCount: number }> = [];
+  const streamer = createTokenStreamCounter(
+    () => {},
+    (info) => loops.push(info),
+  );
+  streamer.put([[1n, 2n, 3n]]); // prompt skipped
+  for (let i = 0; i < 15; i++) {
+    streamer.put([[42n]]);
+  }
+  assert.equal(loops.length, 1);
+  assert.deepEqual(loops[0], { patternLength: 1, tokenCount: 12 });
 });

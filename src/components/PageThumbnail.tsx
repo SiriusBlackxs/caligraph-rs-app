@@ -27,23 +27,36 @@ const THUMB_H = 92;
 const MAX_CACHED_BG_IMAGES = 32;
 const decodedBgCache = new Map<string, HTMLImageElement>();
 
+function compactBgCacheKey(src: string): string {
+  const len = src.length;
+  let hash = 2166136261;
+  const step = Math.max(1, Math.floor(len / 256));
+  for (let i = 0; i < len; i += step) {
+    hash ^= src.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${len}:${(hash >>> 0).toString(36)}:${src.slice(-24)}`;
+}
+
 function getCachedBgImage(src: string): HTMLImageElement | null {
-  const existing = decodedBgCache.get(src);
+  const key = compactBgCacheKey(src);
+  const existing = decodedBgCache.get(key);
   if (!existing) return null;
   // Refresh insertion order for LRU eviction
-  decodedBgCache.delete(src);
-  decodedBgCache.set(src, existing);
+  decodedBgCache.delete(key);
+  decodedBgCache.set(key, existing);
   return existing;
 }
 
 function setCachedBgImage(src: string, img: HTMLImageElement): void {
-  if (decodedBgCache.has(src)) {
-    decodedBgCache.delete(src);
+  const key = compactBgCacheKey(src);
+  if (decodedBgCache.has(key)) {
+    decodedBgCache.delete(key);
   } else if (decodedBgCache.size >= MAX_CACHED_BG_IMAGES) {
     const oldest = decodedBgCache.keys().next().value;
     if (oldest !== undefined) decodedBgCache.delete(oldest);
   }
-  decodedBgCache.set(src, img);
+  decodedBgCache.set(key, img);
 }
 
 function measureNoteWorldBounds(

@@ -375,11 +375,12 @@ interface ImportedImageBounds {
   bottom: number;
 }
 
-interface ImportedXoppDocument {
+export interface ImportedXoppDocument {
   background: CanvasBackground;
   strokes: CanvasStroke[];
   pages: ImportedXoppPage[];
   pageCount: number;
+  warnings?: string[];
 }
 
 function centerPageContent(
@@ -484,6 +485,8 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
   let hasExplicitPages = false;
   let currentPage: ImportedXoppPage | null = null;
   let fallbackPage: ImportedXoppPage = { strokes: [], smartNotes: [] };
+  let currentPageLayerCount = 0;
+  let mergedMultiLayerPages = 0;
 
   const getTargetPage = (): ImportedXoppPage | null => {
     if (currentPage) return currentPage;
@@ -694,6 +697,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     if (tag === 'page') {
       if (isClosing) {
         if (currentPage && pages.length < MAX_XOPP_PAGES) {
+          if (currentPageLayerCount > 1) mergedMultiLayerPages++;
           centerPageContent(
             currentPage.strokes,
             currentPage.smartNotes,
@@ -702,8 +706,10 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
           pages.push(currentPage);
         }
         currentPage = null;
+        currentPageLayerCount = 0;
       } else if (!selfClosing) {
         if (currentPage && pages.length < MAX_XOPP_PAGES) {
+          if (currentPageLayerCount > 1) mergedMultiLayerPages++;
           centerPageContent(
             currentPage.strokes,
             currentPage.smartNotes,
@@ -712,12 +718,18 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
           pages.push(currentPage);
         }
         hasExplicitPages = true;
+        currentPageLayerCount = 0;
         currentPage = pages.length < MAX_XOPP_PAGES ? { strokes: [], smartNotes: [] } : null;
       }
       continue;
     }
 
     if (isClosing) continue;
+
+    if (tag === 'layer') {
+      currentPageLayerCount++;
+      continue;
+    }
 
     if (tag === 'background') {
       handleBackground(parseAttrsMap(attrsRaw));
@@ -751,6 +763,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
 
   // Handle unclosed trailing <page> gracefully without losing parsed strokes
   if (currentPage && pages.length < MAX_XOPP_PAGES) {
+    if (currentPageLayerCount > 1) mergedMultiLayerPages++;
     centerPageContent(
       currentPage.strokes,
       currentPage.smartNotes,
@@ -760,6 +773,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
   }
 
   if (pages.length === 0) {
+    if (currentPageLayerCount > 1) mergedMultiLayerPages++;
     centerPageContent(
       fallbackPage.strokes,
       fallbackPage.smartNotes,
@@ -768,12 +782,20 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     pages.push(fallbackPage);
   }
 
+  const warnings: string[] = [];
+  if (mergedMultiLayerPages > 0) {
+    warnings.push(
+      `${mergedMultiLayerPages === 1 ? '1 pagina conteneva più livelli' : `${mergedMultiLayerPages} pagine contenevano più livelli`}: i livelli sono stati uniti su uno solo.`,
+    );
+  }
+
   const allStrokes = pages.flatMap((p) => p.strokes);
   return {
     background: detectedBg,
     strokes: allStrokes,
     pages,
     pageCount: pages.length,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 

@@ -11,12 +11,20 @@ import {
 import { isNaNLogitCorruption } from './latexFormat';
 import {
   RECOGNITION_ENGINE_MAP,
+  buildOrtWasmPaths,
+  collectValidCachedModelUrls,
+  createTokenStreamCounter,
   findCachedDtypeForEngine,
+  formatOrtDiagnosticSnippet,
+  formatRecognizePhaseLabel,
   getEngineDtype,
+  getEngineEosTokenIds,
   getQwenPrompt,
   isValidLocalEngineId,
   urlMatchesModelId,
   type LocalEngineId,
+  type RecognizePhase,
+  type TokenLoopInfo,
 } from './recognitionEngines';
 
 interface LoadMessage {
@@ -46,7 +54,12 @@ interface CancelMessage {
   requestId: number;
 }
 
-type WorkerInbound = LoadMessage | RecognizeMessage | UnloadMessage | CancelMessage;
+interface PingMessage {
+  type: 'ping';
+  pingId: number;
+}
+
+type WorkerInbound = LoadMessage | RecognizeMessage | UnloadMessage | CancelMessage | PingMessage;
 
 interface ProgressPayload {
   status?: string;
@@ -74,7 +87,10 @@ env.allowLocalModels = false;
 if (env.backends?.onnx?.wasm) {
   env.backends.onnx.wasm.proxy = false;
   const canThread = typeof self !== 'undefined' && Boolean(self.crossOriginIsolated);
-  if (!canThread) {
+  if (canThread) {
+    const hw = typeof self.navigator?.hardwareConcurrency === 'number' ? self.navigator.hardwareConcurrency : 4;
+    env.backends.onnx.wasm.numThreads = Math.max(2, Math.min(4, hw));
+  } else {
     env.backends.onnx.wasm.numThreads = 1;
   }
 }
@@ -101,17 +117,8 @@ function configureWasmRuntime(mode: 'webgpu' | 'wasm') {
   const ortVer = onnxEnv?.versions?.web;
   if (!ortVer || !onnxEnv?.wasm) return;
   const origin =
-    typeof self !== 'undefined' && self.location?.origin && self.location.origin !== 'null'
-      ? self.location.origin
-      : '';
-  const prefix = origin
-    ? `${origin}/ort/`
-    : `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ortVer}/dist/`;
-  const suffix = mode === 'wasm' ? '' : '.asyncify';
-  onnxEnv.wasm.wasmPaths = {
-    mjs: `${prefix}ort-wasm-simd-threaded${suffix}.mjs`,
-    wasm: `${prefix}ort-wasm-simd-threaded${suffix}.wasm`,
-  };
+    typeof self !== 'undefined' && self.location?.origin ? self.location.origin : '';
+  onnxEnv.wasm.wasmPaths = buildOrtWasmPaths(mode, ortVer, origin);
 }
 
 function isWebGpuDeviceLostError(err: unknown): boolean {
@@ -127,6 +134,42 @@ function isWebGpuDeviceLostError(err: unknown): boolean {
     lower.includes('context lost') ||
     lower.includes('invalid buffer') ||
     (lower.includes('ortrun') && (lower.includes('wgpu') || lower.includes('webgpu') || lower.includes('lost')))
+  );
+}
+
+function isWebGpuRuntimeError(err: unknown): boolean {
+  if (isWebGpuDeviceLostError(err)) return true;
+  const lower = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  // Never mask network, HTTP, CSP, storage quota, or stall timeout errors as GPU fallback
+  if (
+    lower.includes('404') ||
+    lower.includes('403') ||
+    lower.includes('401') ||
+    lower.includes('429') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network') ||
+    lower.includes('content security policy') ||
+    lower.includes('csp') ||
+    lower.includes('quota') ||
+    lower.includes('storage') ||
+    lower.includes('si è bloccato')
+  ) {
+    return false;
+  }
+  return (
+    lower.includes('webgpu') ||
+    lower.includes('wgpu') ||
+    lower.includes('gpu') ||
+    lower.includes('shader') ||
+    lower.includes('adapter') ||
+    lower.includes('dawn') ||
+    lower.includes('d3d12') ||
+    lower.includes('vulkan') ||
+    lower.includes('fp16') ||
+    lower.includes('f16') ||
+    lower.includes('ortrun') ||
+    lower.includes('onnxruntime') ||
+    lower.includes('could not find an implementation')
   );
 }
 
@@ -173,18 +216,7 @@ async function isModelCached(
   const modelId = RECOGNITION_ENGINE_MAP[engineId].modelId;
   if (!modelId) return false;
   try {
-    const keys = await caches.keys();
-    const urls: string[] = [];
-    for (const key of keys) {
-      if (!key.includes('transformers')) continue;
-      const cache = await caches.open(key);
-      const reqs = await cache.keys();
-      for (const req of reqs) {
-        if (urlMatchesModelId(req.url, modelId)) {
-          urls.push(req.url);
-        }
-      }
-    }
+    const urls = await collectValidCachedModelUrls(modelId, true);
     return findCachedDtypeForEngine(urls, engineId, preferredDtype) !== null;
   } catch {
     // Ignore cache probe failures
@@ -381,9 +413,15 @@ function makeProgressAggregator(
   };
 }
 
-function formatFriendlyError(err: unknown, engineId?: LocalEngineId): string {
+function formatFriendlyError(
+  err: unknown,
+  engineId?: LocalEngineId,
+  device?: 'webgpu' | 'wasm',
+  phaseLabel?: string,
+): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const lower = raw.toLowerCase();
+  const phaseSuffix = phaseLabel ? ` (${phaseLabel})` : '';
   if (isWebGpuDeviceLostError(err)) {
     return 'La GPU del browser si è interrotta (memoria video esaurita o driver in pausa). Ricarica il modello dalla cache o usa un modello più leggero.';
   }
@@ -424,9 +462,14 @@ function formatFriendlyError(err: unknown, engineId?: LocalEngineId): string {
     return 'Archiviazione browser bloccata in questa finestra.';
   }
   if (lower.includes('ortrun') || lower.includes('onnxruntime') || lower.includes('/mnt/')) {
-    return 'Errore del motore WebGPU durante la lettura. Prova a ricaricare il modello dalla cache.';
+    const backendLabel = device === 'wasm' ? 'CPU' : device === 'webgpu' ? 'WebGPU' : 'locale';
+    const detail = formatOrtDiagnosticSnippet(raw);
+    return detail
+      ? `Errore del motore ${backendLabel}${phaseSuffix}: ${detail}`
+      : `Errore del motore ${backendLabel}${phaseSuffix}. Prova a ricaricare il modello dalla cache.`;
   }
-  return raw || 'Errore durante il caricamento del modello locale.';
+  const base = raw || 'Errore durante il caricamento del modello locale.';
+  return phaseLabel && !base.includes(phaseLabel) ? `${base}${phaseSuffix}` : base;
 }
 
 async function clearModelCache(modelId: string) {
@@ -590,47 +633,11 @@ async function ensureLoaded(
     };
   };
 
-  const isWebGpuLoadError = (err: unknown): boolean => {
-    if (isWebGpuDeviceLostError(err)) return true;
-    const lower = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
-    // Never mask network, HTTP, CSP, storage quota, or stall timeout errors as GPU fallback
-    if (
-      lower.includes('404') ||
-      lower.includes('403') ||
-      lower.includes('401') ||
-      lower.includes('429') ||
-      lower.includes('failed to fetch') ||
-      lower.includes('network') ||
-      lower.includes('content security policy') ||
-      lower.includes('csp') ||
-      lower.includes('quota') ||
-      lower.includes('storage') ||
-      lower.includes('si è bloccato')
-    ) {
-      return false;
-    }
-    return (
-      lower.includes('webgpu') ||
-      lower.includes('wgpu') ||
-      lower.includes('gpu') ||
-      lower.includes('shader') ||
-      lower.includes('adapter') ||
-      lower.includes('dawn') ||
-      lower.includes('d3d12') ||
-      lower.includes('vulkan') ||
-      lower.includes('fp16') ||
-      lower.includes('f16') ||
-      lower.includes('ortrun') ||
-      lower.includes('onnxruntime') ||
-      lower.includes('could not find an implementation')
-    );
-  };
-
   let entry: LoadedVlmEntry;
   try {
     entry = await loadWithDevice(targetDevice);
   } catch (err) {
-    if (canUseCpuFallback && targetDevice === 'webgpu' && isWebGpuLoadError(err)) {
+    if (canUseCpuFallback && targetDevice === 'webgpu' && isWebGpuRuntimeError(err)) {
       // Cannot swap asyncify.wasm -> ort-wasm-simd-threaded.wasm in the same worker; signal clean restart
       throw new Error('RESTART_FOR_CPU');
     }
@@ -653,6 +660,11 @@ function enqueueTask(work: () => Promise<void>) {
 self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
   const msg = event.data;
   if (!msg) return;
+
+  if (msg.type === 'ping') {
+    post({ type: 'pong', pingId: msg.pingId });
+    return;
+  }
 
   if (msg.type === 'cancel') {
     if (typeof msg.requestId === 'number') {
@@ -766,16 +778,44 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
         return;
       }
 
-      const runInference = async (entry: LoadedVlmEntry): Promise<{ text: string; cancelled: boolean }> => {
+      let currentPhase: RecognizePhase = 'image';
+      let generatedTokens = 0;
+
+      const emitRecognizeProgress = (
+        engineId: LocalEngineId,
+        phase: RecognizePhase,
+        tokens: number,
+        isMathOnly: boolean,
+      ) => {
+        post({
+          type: 'recognize_progress',
+          requestId: msg.requestId,
+          engineId,
+          phase,
+          tokens,
+          statusText: formatRecognizePhaseLabel(phase, tokens, isMathOnly),
+        });
+      };
+
+      const runInference = async (
+        entry: LoadedVlmEntry,
+      ): Promise<{ text: string; cancelled: boolean; loopInfo?: TokenLoopInfo }> => {
+        const isMathOnly = Boolean(RECOGNITION_ENGINE_MAP[entry.engineId].isMathOnly);
         let inputs: Record<string, unknown> | null = null;
         let generated: unknown = null;
         let trimmed: unknown = null;
+        let loopInfo: TokenLoopInfo | undefined;
         try {
           const maxNewTokens = RECOGNITION_ENGINE_MAP[entry.engineId].maxNewTokens ?? 96;
+          currentPhase = 'image';
+          generatedTokens = 0;
+          emitRecognizeProgress(entry.engineId, 'image', 0, isMathOnly);
           const image = await RawImage.fromURL(msg.imageDataUrl);
           if (cancelledRequestIds.delete(msg.requestId)) {
             return { text: '', cancelled: true };
           }
+          currentPhase = 'processor';
+          emitRecognizeProgress(entry.engineId, 'processor', 0, isMathOnly);
           const messages =
             entry.engineId === 'lighton'
               ? [{ role: 'user', content: [{ type: 'image' }] }]
@@ -819,25 +859,48 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
           if (cancelledRequestIds.delete(msg.requestId)) {
             return { text: '', cancelled: true };
           }
+          currentPhase = 'generate';
+          emitRecognizeProgress(entry.engineId, 'generate', 0, isMathOnly);
           const stoppingCriteria = new InterruptableStoppingCriteria();
           activeRecognizeRequestId = msg.requestId;
           activeRecognizeEngineId = entry.engineId;
           activeStoppingCriteria = stoppingCriteria;
+          let lastTokenEmit = 0;
+          const streamer = createTokenStreamCounter(
+            (tokenCount) => {
+              generatedTokens = tokenCount;
+              const now = Date.now();
+              if (tokenCount === 1 || now - lastTokenEmit >= 180) {
+                lastTokenEmit = now;
+                emitRecognizeProgress(entry.engineId, 'generate', tokenCount, isMathOnly);
+              }
+            },
+            (detected) => {
+              loopInfo = detected;
+              stoppingCriteria.interrupt();
+            },
+          );
           const generateArgs: Record<string, unknown> = {
             ...inputs,
             max_new_tokens: maxNewTokens,
             do_sample: false,
             stopping_criteria: [stoppingCriteria],
+            streamer,
+            // Explicit EOS IDs prevent runaway decoding if generation_config metadata is missing;
+            // do not set repetition_penalty (penalizes <|im_end|> and double letters in Transformers.js).
+            eos_token_id: [...getEngineEosTokenIds(entry.engineId)],
           };
-          if (entry.engineId === 'lighton') {
-            // Do not set repetition_penalty: Transformers.js penalizes all_input_ids including <|im_end|> and double letters
-            generateArgs.eos_token_id = [151645, 151643];
-          }
           generated = await entry.model.generate(generateArgs);
           if (cancelledRequestIds.delete(msg.requestId)) {
             return { text: '', cancelled: true };
           }
+          currentPhase = 'decode';
+          emitRecognizeProgress(entry.engineId, 'decode', generatedTokens, isMathOnly);
           const inputLen = (inputs as { input_ids?: { dims?: number[] } }).input_ids?.dims?.[1] ?? 0;
+          const genLen = (generated as { dims?: number[] } | null)?.dims?.[1];
+          if (typeof genLen === 'number' && inputLen > 0 && genLen <= inputLen) {
+            return { text: '', cancelled: false };
+          }
           const sliceable = generated as { slice?: (a: null, b: [number, null]) => unknown };
           trimmed =
             typeof sliceable?.slice === 'function' && inputLen > 0
@@ -849,6 +912,7 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
           return {
             text: Array.isArray(decoded) ? String(decoded[0] ?? '') : '',
             cancelled: false,
+            ...(loopInfo ? { loopInfo } : {}),
           };
         } finally {
           if (trimmed && trimmed !== generated) {
@@ -891,6 +955,46 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
           return;
         }
 
+        // Handle runaway repetition loops interrupted early by the streamer
+        if (result.loopInfo) {
+          const compact = result.text.replace(/\s+/g, ' ').trim();
+          const hasTrailingNonWhitespaceLoop = /\S/.test(result.text.slice(-16));
+          if (
+            entry.engineId === 'lighton' &&
+            entry.device === 'webgpu' &&
+            (result.loopInfo.patternLength === 1 || isNaNLogitCorruption(result.text))
+          ) {
+            await disposeLoadedEntry('lighton');
+            post({
+              type: 'restart_for_cpu',
+              requestId: msg.requestId,
+              engineId: 'lighton',
+              reason: 'gpu_nan',
+            });
+            return;
+          }
+          if (!hasTrailingNonWhitespaceLoop && compact.length > 0 && !isNaNLogitCorruption(compact)) {
+            post({
+              type: 'recognized',
+              requestId: msg.requestId,
+              engineId: msg.engineId,
+              text: result.text.trim(),
+              elapsedMs: Date.now() - t0,
+            });
+            return;
+          }
+          const preview = compact.length > 48 ? `${compact.slice(0, 47)}…` : compact;
+          post({
+            type: 'error',
+            requestId: msg.requestId,
+            engineId: msg.engineId,
+            error: preview
+              ? `Loop di generazione interrotto dopo ${result.loopInfo.tokenCount} token ("${preview}").`
+              : `Loop di generazione interrotto dopo ${result.loopInfo.tokenCount} token.`,
+          });
+          return;
+        }
+
         // Detect WebGPU NaN-logit collapse (e.g. "T%D!!!!!!!!!!!!!!!!…") and restart in a pure-CPU worker
         if (
           entry.engineId === 'lighton' &&
@@ -916,6 +1020,14 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
         });
       } catch (err) {
         const entry = loadedModels.get(msg.engineId);
+        const phaseLabel =
+          currentPhase === 'image'
+            ? 'fase immagine'
+            : currentPhase === 'processor'
+              ? 'fase input'
+              : currentPhase === 'decode'
+                ? 'fase decodifica'
+                : `generazione token ${generatedTokens}`;
         if (isWebGpuDeviceLostError(err)) {
           if (msg.engineId === 'lighton' && entry?.device === 'webgpu') {
             await disposeLoadedEntry('lighton');
@@ -935,7 +1047,17 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
             requestId: msg.requestId,
             engineId: msg.engineId,
             isCached,
-            error: formatFriendlyError(err, msg.engineId),
+            error: formatFriendlyError(err, msg.engineId, entry?.device, phaseLabel),
+          });
+          return;
+        }
+        if (msg.engineId === 'lighton' && entry?.device === 'webgpu' && isWebGpuRuntimeError(err)) {
+          await disposeLoadedEntry('lighton');
+          post({
+            type: 'restart_for_cpu',
+            requestId: msg.requestId,
+            engineId: 'lighton',
+            reason: 'load_failed',
           });
           return;
         }
@@ -943,7 +1065,7 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
           type: 'error',
           requestId: msg.requestId,
           engineId: msg.engineId,
-          error: formatFriendlyError(err, msg.engineId),
+          error: formatFriendlyError(err, msg.engineId, entry?.device, phaseLabel),
         });
       } finally {
         cancelledRequestIds.delete(msg.requestId);

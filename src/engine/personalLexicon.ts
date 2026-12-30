@@ -136,13 +136,14 @@ export function applyPersonalLexiconCorrection(
 ): string {
   if (!text || words.size === 0) return text;
   if (/[=√∫∑\\]/.test(text)) return text;
-  return text.replace(/\p{L}{5,}/gu, (token) => {
+  return text.replace(/\p{L}{4,}/gu, (token) => {
     const lower = token.normalize('NFC').toLowerCase();
     if (words.has(lower) || isAlreadyKnown?.(lower)) return token;
+    const allowFirstLetterSub = lower.length >= 6;
     let uniqueMatch: string | null = null;
     for (const candidate of words) {
-      if (candidate.length < 5 || Math.abs(candidate.length - lower.length) > 1) continue;
-      if (candidate[0] !== lower[0]) continue;
+      if (candidate.length < 4 || Math.abs(candidate.length - lower.length) > 1) continue;
+      if (!allowFirstLetterSub && candidate[0] !== lower[0]) continue;
       if (isEditDistanceOne(lower, candidate)) {
         if (uniqueMatch !== null && uniqueMatch !== candidate) {
           return token;

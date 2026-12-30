@@ -15,6 +15,7 @@ export interface RenderPdfOptions {
   maxEdgePx?: number;
   jpegQuality?: number;
   onProgress?: (current: number, total: number) => void;
+  onTruncated?: (totalPdfPages: number, importedPages: number) => void;
 }
 
 /**
@@ -35,6 +36,9 @@ export async function renderPdfFileToImages(
 
   try {
     const total = Math.min(pdf.numPages, maxPages);
+    if (pdf.numPages > maxPages) {
+      options.onTruncated?.(pdf.numPages, total);
+    }
     const results: RenderedPdfPage[] = [];
 
     for (let pageNum = 1; pageNum <= total; pageNum++) {

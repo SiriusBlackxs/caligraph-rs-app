@@ -45,8 +45,9 @@ export class VelocityPressureEstimator {
     if (
       pointerType === 'pen' &&
       typeof nativePressure === 'number' &&
+      Number.isFinite(nativePressure) &&
       nativePressure > 0.001 &&
-      Math.abs(nativePressure - 0.5) > 0.0005
+      nativePressure <= 1.0
     ) {
       const clamped = Math.min(Math.max(nativePressure, 0.08), 1.0);
       this.smoothedPressure = clamped;
