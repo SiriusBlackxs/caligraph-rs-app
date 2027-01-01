@@ -94,15 +94,18 @@ export function useCanvasPreferences(options: UseCanvasPreferencesOptions = {}) 
     onMarkDirtyRef.current?.();
   }, []);
 
+  const recentColorsRef = useRef(recentColors);
+  recentColorsRef.current = recentColors;
+
   const rememberRecentColor = useCallback((normalized: string) => {
-    setRecentColors((prev) => {
-      const next = [normalized, ...prev.filter((c) => c.toLowerCase() !== normalized)].slice(
-        0,
-        MAX_RECENT_COLORS,
-      );
-      writePreference('recentColors', next);
-      return next;
-    });
+    const prev = recentColorsRef.current;
+    const next = [normalized, ...prev.filter((c) => c.toLowerCase() !== normalized)].slice(
+      0,
+      MAX_RECENT_COLORS,
+    );
+    recentColorsRef.current = next;
+    writePreference('recentColors', next);
+    setRecentColors(next);
   }, []);
 
   return {

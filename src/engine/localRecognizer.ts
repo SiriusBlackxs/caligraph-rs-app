@@ -1156,6 +1156,42 @@ export function getNnClassProb(pred: LocalNnPrediction | null, glyph: string): n
   return idx !== undefined ? pred.probs[idx] : 0;
 }
 
+/**
+ * Smooth, bounded geometric band penalty so variable-size handwriting and
+ * slightly oversized/compact capitals aren't eliminated by a hard -3.5 cliff.
+ * Bands: 0=other, 1=upper, 2=x-height, 3='i'/'ì', 4=ascender, 5=descender.
+ */
+export function computeBandLogitPenalty(
+  band: number,
+  topAboveBase: number,
+  botBelowBase: number,
+  relH: number,
+): number {
+  switch (band) {
+    case 1: {
+      if (topAboveBase < 1.18) return 3.5;
+      if (topAboveBase > 1.96) {
+        return Math.min(1.6, (topAboveBase - 1.96) * 1.4);
+      }
+      return 0;
+    }
+    case 2:
+      return topAboveBase >= 1.28 ? Math.min(1.8, (topAboveBase - 1.28) * 3.0) : 0;
+    case 3:
+      return topAboveBase >= 1.32 ? Math.min(1.5, (topAboveBase - 1.32) * 2.6) : 0;
+    case 4:
+      return topAboveBase < 1.14 && relH < 1.14
+        ? Math.min(1.2, (1.14 - Math.max(topAboveBase, relH)) * 2.8)
+        : 0;
+    case 5:
+      return botBelowBase < 0.14 && topAboveBase >= 1.26
+        ? Math.min(1.5, (topAboveBase - 1.26) * 2.8)
+        : 0;
+    default:
+      return 0;
+  }
+}
+
 export function classifyWithLocalNn(
   pts: readonly StrokePoint[],
   xHeight: number,
@@ -1397,23 +1433,7 @@ export function classifyWithLocalNn(
     for (let j = 0; j < HID2_DIM; j++) s += m.q3[off + j] * hid2[j];
     let v = m.b3[k] + s * m.s3[k];
     if (xHeight >= 14) {
-      switch (CLASS_BAND[k]) {
-        case 1:
-          if (topAboveBase < 1.18 || topAboveBase > 1.96) v -= 3.5;
-          break;
-        case 2:
-          if (topAboveBase >= 1.24) v -= 2.5;
-          break;
-        case 3:
-          if (topAboveBase >= 1.28) v -= 2.0;
-          break;
-        case 4:
-          if (topAboveBase < 1.14 && relH < 1.14) v -= 1.4;
-          break;
-        case 5:
-          if (botBelowBase < 0.14 && topAboveBase >= 1.24) v -= 2.0;
-          break;
-      }
+      v -= computeBandLogitPenalty(CLASS_BAND[k], topAboveBase, botBelowBase, relH);
     }
     logits[k] = v;
     if (v > maxL) maxL = v;
@@ -1427,7 +1447,7 @@ export function classifyWithLocalNn(
   }
 
   let noiseProb = 0;
-  const probs = m.probsBuf;
+  const probs = m.probsBuf.slice();
   const topProbs: Array<{ glyph: string; prob: number }> = [];
   const invSum = 1 / sumExp;
   for (let k = 0; k < OUT_DIM; k++) {

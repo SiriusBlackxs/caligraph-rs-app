@@ -772,9 +772,15 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
                   max={3500}
                   step={100}
                   value={settleDelayMs}
+                  disabled={recognitionTriggerMode === 'manual' && recognitionEngine !== 'auto'}
                   onChange={(e) => setSettleDelayMs(Number(e.target.value))}
-                  className="w-full accent-amber-500 cursor-pointer"
+                  className="w-full accent-amber-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 />
+                {recognitionTriggerMode === 'long_pause' && effectiveSettleDelayMs > settleDelayMs && (
+                  <span className="text-[10.5px] text-amber-300/80">
+                    Minimo effettivo {(effectiveSettleDelayMs / 1000).toFixed(1)}s in modalità Pausa lunga.
+                  </span>
+                )}
               </label>
 
               <div className="flex items-center justify-between text-[11px] pt-0.5">

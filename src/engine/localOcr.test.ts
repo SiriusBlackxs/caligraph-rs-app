@@ -11,9 +11,13 @@ import {
   RECOGNITION_ENGINES,
   applyGeneratedOnlyLoopGuard,
   buildOrtWasmPaths,
+  buildPpOcrVocab,
+  computeStrokeClusterSignature,
   createTokenStreamCounter,
   decodeBase64DataUrl,
+  decodeCtcGreedy,
   detectDegenerateTokenLoop,
+  estimateDynamicMaxNewTokens,
   findCachedDtypeForEngine,
   formatOrtDiagnosticSnippet,
   formatRecognizeStatusText,
@@ -56,12 +60,15 @@ import {
 } from './localOcrClient';
 import {
   LFM_VISION_SPEC,
+  PPOCR_VISION_SPEC,
   QWEN35_VISION_SPEC,
   TEXTELLER_VISION_SPEC,
   computeVisionCanvasLayout,
+  encodePpOcrVisionInputs,
   encodeVisionInputs,
   expandImagePlaceholderTokens,
   hasNonFiniteValues,
+  planHorizontalOcrChunks,
   resizeRgbaToRgb,
   validatePixelImage,
   type OcrPixelImage,
@@ -142,7 +149,11 @@ test('cleanLocalModelOutput rejects VLM figure captions, repetition loops, and n
 });
 
 test('recognitionEngines exposes valid free engine metadata and safe fallbacks', () => {
-  assert.equal(RECOGNITION_ENGINES.length, 5);
+  assert.equal(RECOGNITION_ENGINES.length, 6);
+  assert.equal(
+    RECOGNITION_ENGINES.find((e) => e.id === 'ppocr')?.modelId,
+    'monkt/paddleocr-onnx',
+  );
   assert.equal(
     RECOGNITION_ENGINES.find((e) => e.id === 'lfm')?.modelId,
     'onnx-community/LFM2.5-VL-450M-ONNX',
@@ -159,6 +170,7 @@ test('recognitionEngines exposes valid free engine metadata and safe fallbacks',
     RECOGNITION_ENGINES.find((e) => e.id === 'texteller')?.modelId,
     'onnx-community/TexTeller3-ONNX',
   );
+  assert.equal(parseRecognitionEngineId('ppocr'), 'ppocr');
   assert.equal(parseRecognitionEngineId('lfm'), 'lfm');
   assert.equal(parseRecognitionEngineId('qwen35'), 'qwen35');
   assert.equal(parseRecognitionEngineId('lighton4b'), 'lighton4b');
@@ -173,10 +185,13 @@ test('recognitionEngines exposes valid free engine metadata and safe fallbacks',
   assert.equal(parseRecognitionEngineId('texify'), 'auto');
   assert.equal(parseRecognitionEngineId('invalid'), 'auto');
   assert.equal(isLocalRecognitionEngine('auto'), true);
+  assert.equal(isLocalRecognitionEngine('ppocr'), true);
   assert.equal(isLocalRecognitionEngine('lfm'), true);
   assert.equal(isLocalRecognitionEngine('qwen35'), true);
   assert.equal(isLocalRecognitionEngine('lighton4b'), true);
   assert.equal(isLocalRecognitionEngine('texteller'), true);
+  assert.equal(getEngineDtype('ppocr', true), 'q4');
+  assert.equal(getEngineDtype('ppocr', false), 'q4');
   assert.equal(getEngineDtype('lfm', true), 'q4f16');
   assert.equal(getEngineDtype('lfm', false), 'q4');
   assert.equal(getEngineDtype('qwen35', true), 'q4f16');
@@ -185,12 +200,17 @@ test('recognitionEngines exposes valid free engine metadata and safe fallbacks',
   assert.equal(getEngineDtype('lighton4b', false), 'q4');
   assert.equal(getEngineDtype('texteller', true), 'q4f16');
   assert.equal(getEngineDtype('texteller', false), 'q4');
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'ppocr')?.expectedWeightFiles, 1);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'ppocr')?.requiresWebGpu, false);
+  assert.equal(isHeavyRecognitionEngine('ppocr'), false);
+  assert.equal(estimateDynamicMaxNewTokens('ppocr', 12, 3), 0);
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lfm')?.expectedWeightFiles, 6);
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lfm')?.requiresWebGpu, false);
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'qwen35')?.expectedWeightFiles, 6);
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'qwen35')?.requiresWebGpu, false);
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lighton4b')?.expectedWeightFiles, 7);
   assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lighton4b')?.requiresWebGpu, false);
+  assert.equal(getEngineRecognizeTimeoutMs('ppocr'), 15_000);
   assert.equal(getEngineRecognizeTimeoutMs('qwen35'), 90_000);
   assert.equal(getEngineRecognizeTimeoutMs('lighton4b'), 120_000);
   assert.equal(getEngineRecognizeTimeoutMs('lfm'), 45_000);
@@ -1320,6 +1340,375 @@ test('recognition trigger modes parse safely and stretch settle delay for long_p
   assert.equal(resolveEffectiveSettleDelayMs(3200, 'long_pause', 'qwen35'), 3200);
   assert.equal(resolveEffectiveSettleDelayMs(900, 'manual', 'lighton4b'), 900);
 });
+
+test('latexToReadableMath preserves binomials, accents, and standard math functions', () => {
+  assert.equal(latexToReadableMath('\\binom{n}{k}'), 'C(n, k)');
+  assert.equal(latexToReadableMath('\\sin(x) + \\cos(x)'), 'sin(x) + cos(x)');
+  assert.equal(latexToReadableMath('\\lim_{x} \\ln(x)'), 'lim_x ln(x)');
+  assert.equal(latexToReadableMath('\\vec{v}'), 'v\u20D7');
+  assert.equal(latexToReadableMath('\\bar{x}'), 'x\u0304');
+  assert.equal(latexToReadableMath('\\hat{y}'), 'y\u0302');
+});
+
+test('estimateDynamicMaxNewTokens scales with stroke count and aspect ratio while respecting engine caps', () => {
+  const shortLfm = estimateDynamicMaxNewTokens('lfm', 1, 1.0);
+  const longLfm = estimateDynamicMaxNewTokens('lfm', 30, 8.0);
+  assert.ok(shortLfm >= 20 && shortLfm < 40, `Expected tight budget for 1 stroke, got ${shortLfm}`);
+  assert.equal(longLfm, 96);
+
+  const shortMath = estimateDynamicMaxNewTokens('texteller', 1, 1.0);
+  const longMath = estimateDynamicMaxNewTokens('texteller', 20, 4.0);
+  assert.ok(shortMath >= 40 && shortMath < 64, `Expected compact math budget, got ${shortMath}`);
+  assert.equal(longMath, 128);
+});
+
+test('computeStrokeClusterSignature is deterministic and sensitive to geometry, count, engine, and language', () => {
+  const wordA = [
+    { points: [{ x: 10, y: 20 }, { x: 40, y: 20 }, { x: 40, y: 50 }] },
+    { points: [{ x: 60, y: 20 }, { x: 60, y: 50 }] },
+  ];
+  const wordAShifted = [
+    { points: [{ x: 110, y: 220 }, { x: 140, y: 220 }, { x: 140, y: 250 }] },
+    { points: [{ x: 160, y: 220 }, { x: 160, y: 250 }] },
+  ];
+  const wordB = [
+    { points: [{ x: 10, y: 20 }, { x: 120, y: 50 }] },
+  ];
+  assert.equal(
+    computeStrokeClusterSignature('lfm', 'it', wordA),
+    computeStrokeClusterSignature('lfm', 'it', wordAShifted),
+  );
+  assert.notEqual(
+    computeStrokeClusterSignature('lfm', 'it', wordA),
+    computeStrokeClusterSignature('lfm', 'en', wordA),
+  );
+  assert.notEqual(
+    computeStrokeClusterSignature('lfm', 'it', wordA),
+    computeStrokeClusterSignature('qwen35', 'it', wordA),
+  );
+  assert.notEqual(
+    computeStrokeClusterSignature('lfm', 'it', wordA),
+    computeStrokeClusterSignature('lfm', 'it', wordB),
+  );
+});
+
+test('hasErraticMixedCase accepts common scientific units and chemical formulas', () => {
+  for (const unit of ['kHz', 'MHz', 'GHz', 'dBm', 'mAh', 'kWh', 'NaCl', 'pH', 'mRNA', 'kPa', 'GiB']) {
+    assert.equal(hasErraticMixedCase(unit), false, `Should allow scientific token ${unit}`);
+  }
+  assert.equal(hasErraticMixedCase('cIaO'), true);
+});
+
+test('HistoryStack caps undo entries at MAX_HISTORY_ACTIONS', async () => {
+  const { HistoryStack, MAX_HISTORY_ACTIONS } = await import('./history');
+  const h = new HistoryStack();
+  for (let i = 0; i < MAX_HISTORY_ACTIONS + 25; i++) {
+    h.push({ type: 'delete_strokes', ids: [i] });
+  }
+  assert.equal(h.counts().undo, MAX_HISTORY_ACTIONS);
+  const newest = h.popUndo();
+  assert.deepEqual(newest, { type: 'delete_strokes', ids: [MAX_HISTORY_ACTIONS + 24] });
+});
+
+test('shouldProbeWebGpuOnPlatform and resolveDefaultPreferCpu honor live probe while keeping explicit overrides', async () => {
+  const { shouldProbeWebGpuOnPlatform } = await import('./recognitionEngines');
+  const linuxUa = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36';
+  assert.equal(shouldProbeWebGpuOnPlatform(null, linuxUa, 'Linux x86_64'), true);
+  assert.equal(shouldProbeWebGpuOnPlatform('1', linuxUa, 'Linux x86_64'), false);
+  assert.equal(shouldProbeWebGpuOnPlatform('0', linuxUa, 'Linux x86_64'), false);
+  assert.equal(resolveDefaultPreferCpu(null, linuxUa, 'Linux x86_64', 'gpu'), false);
+  assert.equal(resolveDefaultPreferCpu(null, linuxUa, 'Linux x86_64', 'cpu'), true);
+  assert.equal(resolveDefaultPreferCpu('1', linuxUa, 'Linux x86_64', 'gpu'), true);
+  assert.equal(resolveDefaultPreferCpu('0', linuxUa, 'Linux x86_64', 'cpu'), false);
+});
+
+test('planHorizontalOcrChunks splits wide WASM rows with overlap while keeping short words and TexTeller intact', async () => {
+  const { planHorizontalOcrChunks, stitchOverlappingOcrChunks } = await import('./visionEncode');
+  const wideLine = Array.from({ length: 12 }, (_, idx) => ({
+    points: [
+      { x: idx * 110, y: 10 },
+      { x: idx * 110 + 70, y: 60 },
+    ],
+  }));
+  const wasmChunks = planHorizontalOcrChunks(wideLine, 'lfm', 'wasm');
+  assert.ok(wasmChunks.length >= 2, `Expected split on wide WASM row, got ${wasmChunks.length}`);
+  // Formulas must never split horizontally
+  assert.equal(planHorizontalOcrChunks(wideLine, 'texteller', 'wasm').length, 1);
+  // Short word stays in a single pass
+  const shortWord = wideLine.slice(0, 2);
+  assert.equal(planHorizontalOcrChunks(shortWord, 'lfm', 'wasm').length, 1);
+
+  assert.equal(
+    stitchOverlappingOcrChunks(['Perché è una prova', 'una prova molto chiara', 'molto chiara oggi']),
+    'Perché è una prova molto chiara oggi',
+  );
+  assert.equal(
+    stitchOverlappingOcrChunks(['Ciao mondo', 'Caffè caldo']),
+    'Ciao mondo Caffè caldo',
+  );
+});
+
+test('groupClustersIntoOcrRows merges same-line non-math clusters left-to-right and isolates math/other lines', async () => {
+  const { groupClustersIntoOcrRows } = await import('./geometry');
+  const rows = groupClustersIntoOcrRows([
+    { clusterId: 2, bounds: [220, 100, 310, 142] as [number, number, number, number] },
+    { clusterId: 1, bounds: [40, 102, 160, 144] as [number, number, number, number] },
+    { clusterId: 3, bounds: [42, 240, 180, 285] as [number, number, number, number] },
+    { clusterId: 4, bounds: [360, 98, 460, 150] as [number, number, number, number], isMath: true },
+  ]);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(
+    rows[0].map((r) => r.clusterId),
+    [1, 2],
+  );
+  assert.deepEqual(
+    rows[1].map((r) => r.clusterId),
+    [3],
+  );
+  assert.deepEqual(
+    rows[2].map((r) => r.clusterId),
+    [4],
+  );
+});
+
+test('computeBandLogitPenalty keeps lowercase guard below 1.18 and smooths oversized capitals above 1.96', async () => {
+  const { computeBandLogitPenalty } = await import('./localRecognizer');
+  assert.equal(computeBandLogitPenalty(1, 1.5, 0, 1.5), 0);
+  assert.equal(computeBandLogitPenalty(1, 1.17, 0, 1.17), 3.5);
+  assert.ok(computeBandLogitPenalty(1, 2.2, 0, 2.2) > 0);
+  assert.ok(computeBandLogitPenalty(1, 4.0, 0, 4.0) <= 1.6);
+  assert.ok(computeBandLogitPenalty(2, 2.5, 0, 2.5) <= 1.8);
+  assert.equal(computeBandLogitPenalty(0, 5.0, 5.0, 5.0), 0);
+});
+
+test('parseColorToRgb handles hex3, hex6, rgb, rgba, and fallback cleanly', async () => {
+  const { parseColorToRgb } = await import('./exportMedia');
+  assert.deepEqual(parseColorToRgb('#fff'), [255, 255, 255]);
+  assert.deepEqual(parseColorToRgb('#1a2b3c'), [0x1a, 0x2b, 0x3c]);
+  assert.deepEqual(parseColorToRgb('rgb(12, 34, 56)'), [12, 34, 56]);
+  assert.deepEqual(parseColorToRgb('rgba(200, 100, 50, 0.4)'), [200, 100, 50]);
+  assert.deepEqual(parseColorToRgb('invalid-color', [9, 8, 7]), [9, 8, 7]);
+});
+
+test('SelectiveSaveCache tracks per-page smartNotes alongside strokes and backgrounds', async () => {
+  const { createSelectiveSaveCache, seedSelectiveSaveCache, invalidateSelectiveSaveCache } =
+    await import('./storageDb');
+  const cache = createSelectiveSaveCache();
+  const notes = [
+    {
+      id: 1,
+      clusterId: 10,
+      text: 'Ciao',
+      x: 0,
+      y: 0,
+      fontSize: 32,
+      maxWidth: 200,
+      angleRad: 0,
+      color: '#111827',
+      sourceStrokeIds: [],
+      isMath: false,
+    },
+  ];
+  seedSelectiveSaveCache(cache, [
+    {
+      id: 'nb1',
+      title: 'Test',
+      updatedAt: 1,
+      background: 'paper',
+      mode: 'calligraphy',
+      strength: 'strong',
+      noteStyle: 'caveat',
+      showOriginalInk: false,
+      pages: [
+        { id: 'p1', title: 'P1', strokes: [], smartNotes: notes },
+      ],
+    },
+  ]);
+  assert.equal(cache.pageIds.has('p1'), true);
+  assert.equal(cache.notesByPageId.get('p1'), notes);
+  invalidateSelectiveSaveCache(cache);
+  assert.equal(cache.notesByPageId.size, 0);
+});
+
+test('PP-OCRv5 vocab builder and CTC greedy decoder handle blanks, repeats, spaces, and Italian accents', () => {
+  const vocab = buildPpOcrVocab('c\na\nf\nè\n');
+  assert.deepEqual(vocab, ['<blank>', 'c', 'a', 'f', 'è', ' ']);
+
+  const C = vocab.length; // 6
+  // Emit sequence: c, c, <blank>, a, f, <blank>, f, è, ' ', a -> "caffè a"
+  const steps = [
+    { idx: 1, p: 0.9 }, // c
+    { idx: 1, p: 0.8 }, // c (collapsed)
+    { idx: 0, p: 0.99 }, // blank
+    { idx: 2, p: 0.95 }, // a
+    { idx: 3, p: 0.9 }, // f
+    { idx: 0, p: 0.99 }, // blank separates double f
+    { idx: 3, p: 0.85 }, // f
+    { idx: 4, p: 0.92 }, // è
+    { idx: 5, p: 0.88 }, // ' '
+    { idx: 2, p: 0.9 }, // a
+  ];
+  const probs = new Float32Array(steps.length * C);
+  steps.forEach((st, t) => {
+    probs[t * C + st.idx] = st.p;
+  });
+  const decoded = decodeCtcGreedy(probs, steps.length, C, vocab);
+  assert.equal(decoded.text, 'caffè a');
+  assert.ok(decoded.confidence > 0.88 && decoded.confidence < 0.93);
+
+  // Empty / truncated bounds must fail safely
+  assert.deepEqual(decodeCtcGreedy(new Float32Array(0), 5, C, vocab), {
+    text: '',
+    confidence: 0,
+  });
+});
+
+test('PP-OCRv5 vision encoder produces height=48 aligned CHW tensors with white right-padding and caches cleanly', () => {
+  assert.equal(PPOCR_VISION_SPEC.height, 48);
+  const w = 120;
+  const h = 96;
+  const data = new Uint8ClampedArray(w * h * 4).fill(255);
+  // Draw dark horizontal stroke across center
+  for (let x = 20; x < 100; x++) {
+    for (let y = 44; y < 52; y++) {
+      const idx = (y * w + x) * 4;
+      data[idx] = 17;
+      data[idx + 1] = 17;
+      data[idx + 2] = 17;
+      data[idx + 3] = 255;
+    }
+  }
+  const encoded = encodePpOcrVisionInputs({ width: w, height: h, data }, 0.05);
+  assert.equal(encoded.kind, 'ppocr');
+  assert.equal(encoded.pixelDims[0], 1);
+  assert.equal(encoded.pixelDims[1], 3);
+  assert.equal(encoded.pixelDims[2], 48);
+  assert.equal(encoded.pixelDims[3] % 8, 0);
+  assert.equal(encoded.pixelDims[3], 64); // 120/96*48 = 60 -> aligned to 64
+  assert.equal(encoded.pixelValues.length, 3 * 48 * 64);
+  // Last column (index 63) must be pure white right-padding (+1.0)
+  assert.equal(encoded.pixelValues[63], 1.0);
+  // Check normalized range [-1, 1]
+  for (let i = 0; i < encoded.pixelValues.length; i++) {
+    const v = encoded.pixelValues[i];
+    assert.ok(Number.isFinite(v) && v >= -1.0001 && v <= 1.0001);
+  }
+
+  // 2x oversampled canvas layout
+  const layout = computeVisionCanvasLayout(240, 60, 'ppocr');
+  assert.equal(layout.outH, 96);
+  assert.equal(layout.patchGrid, 8);
+  assert.ok(layout.outW >= PPOCR_VISION_SPEC.minWidth * 2);
+
+  // Dynamic-width PP-OCRv5 must never split wide lines into chunks
+  const wideLine = [
+    { points: [{ x: 0, y: 0 }, { x: 400, y: 40 }] },
+    { points: [{ x: 420, y: 0 }, { x: 900, y: 40 }] },
+  ];
+  assert.equal(planHorizontalOcrChunks(wideLine, 'ppocr', 'wasm').length, 1);
+
+  // Cache completeness requires BOTH rec.onnx and dict.txt
+  const ppModel = 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx';
+  const ppDict = 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/dict.txt';
+  assert.equal(isModelDtypeCachedComplete([ppModel], 'ppocr', 'q4'), false);
+  assert.equal(isModelDtypeCachedComplete([ppDict], 'ppocr', 'q4'), false);
+  assert.equal(isModelDtypeCachedComplete([ppModel, ppDict], 'ppocr', 'q4'), true);
+  assert.equal(findCachedDtypeForEngine([ppModel, ppDict], 'ppocr'), 'q4');
+  assert.equal(hasAnyCachedWeightForDtype([ppModel], 'ppocr', 'q4'), true);
+  assert.equal(hasAnyCachedWeightForDtype([ppModel], 'ppocr', 'q4f16'), false);
+});
+
+test('createSaveScheduler enforces maxDelayMs, tracks uncommitted async writes, and restores failed snapshots', async () => {
+  const { createSaveScheduler } = await import('./saveScheduler');
+  let nextId = 1;
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  const setTimer = (fn: () => void, ms: number) => {
+    const id = nextId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const clearTimer = (id: number) => {
+    timers.delete(id);
+  };
+
+  let failNext = true;
+  let fakeNow = 0;
+  const saved: string[] = [];
+  const scheduler = createSaveScheduler<string>(
+    async (snap) => {
+      saved.push(snap);
+      if (failNext) {
+        failNext = false;
+        return false;
+      }
+      return true;
+    },
+    100,
+    setTimer,
+    clearTimer,
+    300,
+    () => fakeNow,
+  );
+
+  // Continuous edits within maxDelayMs keep a single active timer
+  scheduler.schedule('v1');
+  assert.equal(timers.size, 1);
+  fakeNow = 150;
+  scheduler.schedule('v2');
+  assert.equal(timers.size, 1);
+  assert.equal(scheduler.hasPending(), true);
+  assert.equal(scheduler.hasUncommitted(), true);
+
+  // Reaching maxDelayMs flushes automatically even without pausing
+  fakeNow = 310;
+  scheduler.schedule('v3');
+  assert.equal(scheduler.isSaving(), true);
+  assert.equal(scheduler.hasUncommitted(), true);
+  await Promise.resolve();
+  await Promise.resolve();
+  // Failed async save restores v3 as pending
+  assert.equal(scheduler.isSaving(), false);
+  assert.equal(scheduler.hasPending(), true);
+
+  // Retry flush succeeds and clears uncommitted state
+  assert.equal(scheduler.flush(), true);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduler.hasPending(), false);
+  assert.equal(scheduler.hasUncommitted(), false);
+  assert.deepEqual(saved, ['v3', 'v3']);
+  scheduler.dispose();
+});
+
+test('visionEncode validates dimensions even with prevalidatedInkRatio and clamps factor-aligned area to maxPixels', async () => {
+  const { computeFactorAlignedSize } = await import('./visionEncode');
+  // Non-finite inputs must fall back safely
+  const [nw, nh] = computeFactorAlignedSize(Number.NaN, Number.POSITIVE_INFINITY, 32, 65_536, 65_536);
+  assert.ok(Number.isFinite(nw) && Number.isFinite(nh) && nw % 32 === 0 && nh % 32 === 0);
+  assert.ok(nw * nh <= 65_536);
+
+  // Extreme wide aspect when minPixels === maxPixels (WASM) must never overshoot maxPixels
+  const [ww, wh] = computeFactorAlignedSize(900, 70, 32, 65_536, 65_536);
+  assert.ok(ww * wh <= 65_536);
+
+  // Structural dimension check must still reject invalid buffers even when prevalidatedInkRatio is set
+  assert.throws(() =>
+    encodeVisionInputs(
+      'lfm',
+      { width: 5000, height: 100, data: new Uint8ClampedArray(5000 * 100 * 4), inkRatio: 0.1 },
+      { prevalidatedInkRatio: 0.1 },
+    ),
+  );
+  assert.throws(() =>
+    encodeVisionInputs(
+      'lfm',
+      { width: 100, height: 100, data: new Uint8ClampedArray(16), inkRatio: 0.1 },
+      { prevalidatedInkRatio: 0.1 },
+    ),
+  );
+});
+
+
 
 
 

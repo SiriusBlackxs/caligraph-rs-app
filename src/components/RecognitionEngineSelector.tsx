@@ -13,6 +13,7 @@ import {
   Cpu,
   Crown,
   FunctionSquare,
+  Gauge,
 } from 'lucide-react';
 import {
   RECOGNITION_ENGINES,
@@ -42,6 +43,7 @@ interface RecognitionEngineSelectorProps {
 
 const ENGINE_ICONS: Readonly<Record<RecognitionEngineId, React.ComponentType<{ className?: string }>>> = {
   auto: Zap,
+  ppocr: Gauge,
   lfm: ScanText,
   qwen35: Cpu,
   lighton4b: Crown,
@@ -71,6 +73,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
     typeof window !== 'undefined' && Boolean(window.crossOriginIsolated);
   const showSingleThreadNotice =
     activeLocalId !== null &&
+    activeLocalId !== 'ppocr' &&
     !isCrossOriginIsolated &&
     activeLocalState?.device !== 'webgpu';
   const isHeavyEngine = isHeavyRecognitionEngine(selectedEngine);
@@ -119,8 +122,6 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
               aria-checked={isSelected}
               onClick={() => onSelectEngine(engine.id)}
               className={`group flex flex-col items-start gap-1 px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer min-w-0 ${
-                engine.id === 'auto' ? 'col-span-2 ' : ''
-              }${
                 isSelected
                   ? 'bg-amber-500/12 border-amber-500/65 text-amber-100'
                   : 'bg-neutral-950 border-neutral-800 text-neutral-300 hover:border-neutral-700 hover:text-white'
@@ -291,7 +292,9 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                         ? 'Errore ultima lettura'
                         : activeLocalState.device === 'webgpu'
                           ? 'Pronto · WebGPU'
-                          : 'Pronto · CPU (stabile)'}
+                          : activeLocalId === 'ppocr'
+                            ? 'Pronto · CPU (ultra-rapido)'
+                            : 'Pronto · CPU (stabile)'}
                   </span>
                   <div className="flex items-center gap-2 shrink-0">
                     {onRestartEngine && (activeLocalState.status === 'running' || Boolean(activeLocalState.error)) && (
@@ -344,7 +347,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                     Attivo solo in RAM (cache browser non salvata o spazio insufficiente): ricaricando la pagina o dopo un reset GPU dovrai riscaricarlo.
                   </p>
                 )}
-                {onSwitchEngineDevice && activeLocalState.status === 'ready' && (
+                {onSwitchEngineDevice && activeLocalState.status === 'ready' && activeLocalId !== 'ppocr' && (
                   <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-neutral-400">
                     <span>
                       Modalità:{' '}

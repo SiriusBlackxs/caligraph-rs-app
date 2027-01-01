@@ -42,6 +42,7 @@ import {
   boundingBox,
   estimateReferenceXHeight,
   extractSettledClusterGroups,
+  groupClustersIntoOcrRows,
   type PendingStrokeEntry,
 } from '../engine/geometry';
 import {
@@ -64,13 +65,14 @@ import { detectMathExpression } from '../engine/digitalInk';
 import {
   LOCAL_ENGINE_IDS,
   RECOGNITION_ENGINE_MAP,
+  computeStrokeClusterSignature,
+  estimateDynamicMaxNewTokens,
   resolveEffectiveSettleDelayMs,
   resolveFallbackNotice,
 } from '../engine/recognitionEngines';
 import {
   isLocalEngineReady,
-  recognizeWithLocalEngine,
-  renderStrokesForOcrPixels,
+  recognizeStrokesWithOverlapSplit,
 } from '../engine/localOcrClient';
 import { useLocalOcrEngines } from '../hooks/useLocalOcrEngines';
 import { useCanvasPreferences } from '../hooks/useCanvasPreferences';
@@ -379,6 +381,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     >
   >(new Map());
   const [pendingManualCount, setPendingManualCount] = useState<number>(0);
+  const localOcrCacheRef = useRef<Map<string, { text: string; isMathModel: boolean }>>(new Map());
   const {
     recognitionLang,
     recognitionLangRef,
@@ -1329,26 +1332,60 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         if (selectedEngine !== 'auto') {
           const metaLabel = RECOGNITION_ENGINE_MAP[selectedEngine].label;
           if (isLocalEngineReady(selectedEngine)) {
-            const pixelImage = renderStrokesForOcrPixels(input, selectedEngine);
-            if (!pixelImage) {
-              // Non-text stroke (divider or tiny speck): keep ink cleanly without sending to VLM
-              if (latestAiRequestClusterIdRef.current === clusterId && !isStaleRequest()) {
-                setEditableCluster(null);
-                setContextStatus(null);
-              }
-              return;
-            }
+            const rawBounds = boundingBox(input.flatMap((s) => s.points));
+            const rawSpanX = Math.max(1, rawBounds[2] - rawBounds[0]);
+            const rawSpanY = Math.max(1, rawBounds[3] - rawBounds[1]);
             const maxExpectedChars = Math.min(480, Math.max(160, input.length * 48));
+            const aspectRatio = rawSpanX / rawSpanY;
+            const dynamicMaxTokens = estimateDynamicMaxNewTokens(
+              selectedEngine,
+              input.length,
+              aspectRatio,
+            );
+            const cacheSig = computeStrokeClusterSignature(
+              selectedEngine,
+              recognitionLangRef.current,
+              input,
+            );
+            const cachedOcr = cacheSig ? localOcrCacheRef.current.get(cacheSig) : undefined;
             try {
-              const localRes = await recognizeWithLocalEngine(
-                selectedEngine,
-                pixelImage,
-                recognitionLangRef.current,
-                controller.signal,
-                maxExpectedChars,
-              );
+              const localRes = cachedOcr
+                ? {
+                    text: cachedOcr.text,
+                    rawText: cachedOcr.text,
+                    elapsedMs: 0,
+                    isMathModel: cachedOcr.isMathModel,
+                    truncatedByLength: false,
+                    chunkCount: 1,
+                  }
+                : await recognizeStrokesWithOverlapSplit(
+                    selectedEngine,
+                    input,
+                    recognitionLangRef.current,
+                    controller.signal,
+                    maxExpectedChars,
+                    { clusterId, maxNewTokens: dynamicMaxTokens },
+                  );
+              if (localRes === null) {
+                // Non-text stroke (divider or tiny speck): keep ink cleanly without sending to VLM
+                if (latestAiRequestClusterIdRef.current === clusterId && !isStaleRequest()) {
+                  setEditableCluster(null);
+                  setContextStatus(null);
+                }
+                return;
+              }
               if (isStaleRequest()) return;
               if (localRes.text) {
+                if (cacheSig && !cachedOcr) {
+                  if (localOcrCacheRef.current.size >= 64) {
+                    const oldestKey = localOcrCacheRef.current.keys().next().value;
+                    if (oldestKey !== undefined) localOcrCacheRef.current.delete(oldestKey);
+                  }
+                  localOcrCacheRef.current.set(cacheSig, {
+                    text: localRes.text,
+                    isMathModel: localRes.isMathModel,
+                  });
+                }
                 clusterAlternativesRef.current.delete(clusterId);
                 const isMath =
                   localRes.isMathModel ||
@@ -3944,7 +3981,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       });
       if (notesChanged) {
         smartNotesRef.current = nextNotes;
-        setSmartNotes(nextNotes);
+        pendingNotesCommitRef.current = nextNotes;
       }
 
       if (changed) {
@@ -3953,8 +3990,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           ...replacements,
         ];
         // Update ref synchronously so rapid 144Hz pointer events never double-split stale strokes
+        // and defer React commit until pointer-up via pendingStrokesCommitRef
         strokesRef.current = nextStrokes;
-        setStrokes(nextStrokes);
+        pendingStrokesCommitRef.current = nextStrokes;
       }
       if (changed || notesChanged) {
         markDirty();
@@ -3986,7 +4024,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const hitSet = new Set(newlyErased);
       const nextStrokes = strokesRef.current.map((s) => (hitSet.has(s.id) ? { ...s, deleted: true } : s));
       strokesRef.current = nextStrokes;
-      setStrokes(nextStrokes);
+      pendingStrokesCommitRef.current = nextStrokes;
       markDirty();
     }
     if (!showOriginalInkRef.current) {
@@ -4637,7 +4675,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         ? e.nativeEvent.getCoalescedEvents()
         : [];
     const validCoalesced = coalesced.filter(
-      (ev) => Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY) && (ev.clientX !== 0 || ev.clientY !== 0),
+      (ev) => Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY),
     );
     const events = validCoalesced.length > 0 ? validCoalesced : [e.nativeEvent];
 
@@ -4688,7 +4726,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const evTs = Number.isFinite(ev.timeStamp) && ev.timeStamp > 0
         ? (ev.timeStamp - startTimeRef.current) / 1000
         : lastSampleTsRef.current + 0.008;
-      const tS = Math.max(evTs, lastSampleTsRef.current + 0.008);
+      const tS = Math.max(evTs, lastSampleTsRef.current + 0.001);
       lastSampleTsRef.current = tS;
 
       const { pressure: rawPressure, synthetic } = pressureEstRef.current.resolvePressure(
@@ -4787,9 +4825,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             .filter((s) => !deadTempIds.has(s.id))
             .map((s) => (extraRemovedSet.has(s.id) ? { ...s, deleted: true } : s));
           strokesRef.current = cleaned;
-          setStrokes(cleaned);
+          pendingStrokesCommitRef.current = cleaned;
           markDirty();
         }
+        flushPendingTransformsToReact();
 
         if (
           expandedRemovedIds.length > 0 ||
@@ -4820,11 +4859,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             extraSet.has(s.id) ? { ...s, deleted: true } : s,
           );
           strokesRef.current = updated;
-          setStrokes(updated);
+          pendingStrokesCommitRef.current = updated;
           markDirty();
         }
+        flushPendingTransformsToReact();
         historyRef.current.push({ type: 'delete_strokes', ids: expandedIds });
         setHistoryTick((t) => t + 1);
+      } else {
+        flushPendingTransformsToReact();
       }
       return;
     }
@@ -6412,14 +6454,59 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                       const items = Array.from(pendingManualOcrRef.current.values());
                       pendingManualOcrRef.current.clear();
                       setPendingManualCount(0);
-                      for (const item of items) {
-                        requestClusterAiCorrection(
-                          item.clusterId,
-                          item.input,
-                          item.targetStrength,
-                          item.refXHeight,
-                          item.isMergeUpdate,
-                        );
+                      const isMathEngine =
+                        recognitionEngineRef.current !== 'auto' &&
+                        Boolean(RECOGNITION_ENGINE_MAP[recognitionEngineRef.current].isMathOnly);
+                      const rows = isMathEngine
+                        ? items.map((item) => [item])
+                        : groupClustersIntoOcrRows(
+                            items.map((item) => ({
+                              ...item,
+                              bounds: boundingBox(item.input.flatMap((s) => s.points)),
+                            })),
+                          );
+                      for (const row of rows) {
+                        if (row.length === 1) {
+                          const item = row[0];
+                          requestClusterAiCorrection(
+                            item.clusterId,
+                            item.input,
+                            item.targetStrength,
+                            item.refXHeight,
+                            item.isMergeUpdate,
+                          );
+                        } else {
+                          const primary = row[0];
+                          const absorbedIds = new Set(row.slice(1).map((r) => r.clusterId));
+                          if (absorbedIds.size > 0) {
+                            const nextNotes = smartNotesRef.current.filter(
+                              (n) => !absorbedIds.has(n.clusterId),
+                            );
+                            if (nextNotes.length !== smartNotesRef.current.length) {
+                              smartNotesRef.current = nextNotes;
+                              setSmartNotes(nextNotes);
+                            }
+                          }
+                          const seenStrokeIds = new Set<number>();
+                          const mergedInput = row
+                            .flatMap((r) => r.input)
+                            .filter((s) => {
+                              if (seenStrokeIds.has(s.id)) return false;
+                              seenStrokeIds.add(s.id);
+                              return true;
+                            });
+                          const xhs = row
+                            .map((r) => r.refXHeight)
+                            .filter((v): v is number => typeof v === 'number');
+                          const refXHeight = xhs.length > 0 ? Math.max(...xhs) : undefined;
+                          requestClusterAiCorrection(
+                            primary.clusterId,
+                            mergedInput,
+                            primary.targetStrength,
+                            refXHeight,
+                            false,
+                          );
+                        }
                       }
                     }}
                     className={`pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer shrink-0 shadow-sm ${

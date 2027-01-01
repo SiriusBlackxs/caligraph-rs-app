@@ -265,6 +265,36 @@ export function latexToReadableMath(raw: string, depth = 0): string {
     s = replaceCommandWithOneGroup(s, wrapper, (inner) => inner);
   }
 
+  // Handle \binom{n}{k} before stripping braces/backslashes
+  s = replaceCommandWithTwoGroups(s, '\\binom', (nRaw, kRaw) => {
+    const n = depth < 8 && /\\|[\^_]/.test(nRaw) ? latexToReadableMath(nRaw, depth + 1) : nRaw.trim();
+    const k = depth < 8 && /\\|[\^_]/.test(kRaw) ? latexToReadableMath(kRaw, depth + 1) : kRaw.trim();
+    return `C(${n}, ${k})`;
+  });
+
+  // Handle accent wrappers (\vec, \bar, \hat, \tilde, \dot, \ddot) using Unicode combining marks
+  const ACCENT_WRAPPERS: ReadonlyArray<readonly [string, string]> = [
+    ['\\vec', '\u20D7'],
+    ['\\bar', '\u0304'],
+    ['\\overline', '\u0304'],
+    ['\\hat', '\u0302'],
+    ['\\tilde', '\u0303'],
+    ['\\dot', '\u0307'],
+    ['\\ddot', '\u0308'],
+  ];
+  for (const [cmd, combining] of ACCENT_WRAPPERS) {
+    s = replaceCommandWithOneGroup(s, cmd, (inner) => {
+      const t = inner.trim();
+      return t.length === 1 ? `${t}${combining}` : t;
+    });
+  }
+
+  // Preserve standard math function names with clean spacing
+  s = s.replace(
+    /\\(arcsin|arccos|arctan|sinh|cosh|tanh|sin|cos|tan|cot|sec|csc|lim|log|ln|exp|min|max|sup|inf|det|deg|gcd|mod)(?![a-zA-Z])/g,
+    '$1',
+  );
+
   // Handle nested \frac{a}{b}, \dfrac{a}{b}, \tfrac{a}{b}
   for (const fracCmd of ['\\dfrac', '\\tfrac', '\\frac']) {
     s = replaceCommandWithTwoGroups(s, fracCmd, (numRaw, denRaw) => {
@@ -435,7 +465,7 @@ export function cleanLocalModelOutput(
     .replace(/^(?:testo(?:\s+riconosciuto)?|trascrizione|output|result)\s*:\s*/i, '')
     .trim();
 
-  if (!s || PURE_NOISE_RE.test(s) || isSuspiciousOcrOutput(s)) {
+  if (!s || PURE_NOISE_RE.test(s) || (s !== withoutThink && isSuspiciousOcrOutput(s))) {
     return '';
   }
 
@@ -451,14 +481,14 @@ export function cleanLocalModelOutput(
 
   if (
     isMathModel ||
-    /\\(?:frac|dfrac|tfrac|sqrt|times|cdot|div|pm|mp|leq|le|geq|ge|neq|ne|approx|equiv|infty|Delta|delta|theta|alpha|beta|gamma|epsilon|lambda|mu|pi|sigma|phi|omega|Omega|partial|sum|prod|int|rightarrow|leftarrow|Rightarrow|forall|exists|in|notin)\b/.test(s) ||
+    /\\(?:frac|dfrac|tfrac|binom|vec|bar|overline|hat|tilde|dot|ddot|sin|cos|tan|lim|log|ln|exp|sqrt|times|cdot|div|pm|mp|leq|le|geq|ge|neq|ne|approx|equiv|infty|Delta|delta|theta|alpha|beta|gamma|epsilon|lambda|mu|pi|sigma|phi|omega|Omega|partial|sum|prod|int|rightarrow|leftarrow|Rightarrow|forall|exists|in|notin)\b/.test(s) ||
     /^\$[\s\S]*\$$/.test(s) ||
     /^\\[\(\[][\s\S]*\\[\)\]]$/.test(s) ||
     /[a-zA-Z0-9]\^(?:\{[^{}]+\}|[0-9ni+-])/.test(s) ||
     /[a-zA-Z]_\{\d+\}/.test(s)
   ) {
     const formatted = latexToReadableMath(s);
-    if (!formatted || PURE_NOISE_RE.test(formatted) || isSuspiciousOcrOutput(formatted)) {
+    if (!formatted || PURE_NOISE_RE.test(formatted) || (formatted !== s && isSuspiciousOcrOutput(formatted))) {
       return '';
     }
     return formatted;

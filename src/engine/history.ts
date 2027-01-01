@@ -1,11 +1,16 @@
 import type { CanvasStroke, HistoryAction, StrokePoint } from './types';
 
+export const MAX_HISTORY_ACTIONS = 150;
+
 export class HistoryStack {
   private undoStack: HistoryAction[] = [];
   private redoStack: HistoryAction[] = [];
 
   push(action: HistoryAction): void {
     this.undoStack.push(action);
+    if (this.undoStack.length > MAX_HISTORY_ACTIONS) {
+      this.undoStack.splice(0, this.undoStack.length - MAX_HISTORY_ACTIONS);
+    }
     this.redoStack = [];
   }
 

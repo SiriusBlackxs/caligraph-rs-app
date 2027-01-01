@@ -1,7 +1,8 @@
-export type RecognitionEngineId = 'auto' | 'lfm' | 'qwen35' | 'lighton4b' | 'texteller';
+export type RecognitionEngineId = 'auto' | 'ppocr' | 'lfm' | 'qwen35' | 'lighton4b' | 'texteller';
 export type LocalEngineId = Exclude<RecognitionEngineId, 'auto'>;
 
 export const LOCAL_ENGINE_IDS = [
+  'ppocr',
   'lfm',
   'qwen35',
   'lighton4b',
@@ -48,6 +49,14 @@ export const LIGHTON_PREFER_CPU_STORAGE_KEY = 'caligraph.lightonPreferCpu.v1';
 export const LIGHTON_MANUAL_CPU_STORAGE_KEY = 'caligraph.lightonForceCpuManual.v1';
 export const ENGINE_PREFER_CPU_STORAGE_PREFIX = 'caligraph.forceCpuManual.v2.';
 
+export const PPOCR_LATIN_FILES = {
+  modelUrl: 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx',
+  dictUrl: 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/dict.txt',
+  expectedBytes: 7_862_832,
+  inputName: 'x',
+  outputName: 'fetch_name_0',
+} as const;
+
 export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
   {
     id: 'auto',
@@ -55,6 +64,20 @@ export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
     meta: 'Immediato · Locale',
     description: 'Nessuna API esterna e nessuna quota. Usa il riconoscimento nativo del browser quando disponibile; per italiano e formule scarica un modello qui sotto.',
     isLocal: true,
+  },
+  {
+    id: 'ppocr',
+    label: 'PP-OCRv5',
+    meta: '~7,5 MB · Ultra-rapido IT',
+    description: 'PP-OCRv5 Latin mobile (CRNN/CTC ONNX): 40× più leggero dei VLM, singola passata (~50–100 ms su CPU) con supporto nativo agli accenti italiani.',
+    caveat: 'Eccellente su stampatello e scrittura pulita/lineare. Per corsivo difficile o formule LaTeX usa LFM2.5-VL, Qwen3.5-2B o TexTeller 3.',
+    isLocal: true,
+    requiresWebGpu: false,
+    modelId: 'monkt/paddleocr-onnx',
+    sizeLabel: '~7,5 MB',
+    maxNewTokens: 0,
+    expectedWeightFiles: 1,
+    recognizeTimeoutMs: 15_000,
   },
   {
     id: 'lfm',
@@ -115,14 +138,16 @@ export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
 
 export const RECOGNITION_ENGINE_MAP: Readonly<Record<RecognitionEngineId, RecognitionEngineMeta>> = {
   auto: RECOGNITION_ENGINES[0],
-  lfm: RECOGNITION_ENGINES[1],
-  qwen35: RECOGNITION_ENGINES[2],
-  lighton4b: RECOGNITION_ENGINES[3],
-  texteller: RECOGNITION_ENGINES[4],
+  ppocr: RECOGNITION_ENGINES[1],
+  lfm: RECOGNITION_ENGINES[2],
+  qwen35: RECOGNITION_ENGINES[3],
+  lighton4b: RECOGNITION_ENGINES[4],
+  texteller: RECOGNITION_ENGINES[5],
 };
 
 export const VALID_RECOGNITION_ENGINE_IDS = new Set<RecognitionEngineId>([
   'auto',
+  'ppocr',
   'lfm',
   'qwen35',
   'lighton4b',
@@ -206,10 +231,14 @@ export function urlMatchesModelId(url: string, modelId: string): boolean {
   }
 }
 
+export function isPpOcrEngine(engineId: LocalEngineId): boolean {
+  return engineId === 'ppocr';
+}
+
 export function getAllowedEngineDtypes(
   engineId: LocalEngineId,
 ): readonly ('fp16' | 'q4' | 'q4f16')[] {
-  if (engineId === 'lighton4b') return ['q4'];
+  if (engineId === 'lighton4b' || engineId === 'ppocr') return ['q4'];
   return ['q4f16', 'q4'];
 }
 
@@ -227,6 +256,33 @@ function isEncoderDecoderEngine(engineId: LocalEngineId): boolean {
   return engineId === 'texteller';
 }
 
+function matchesPpOcrCacheUrls(urls: readonly string[], modelId: string): boolean {
+  let hasModel = false;
+  let hasDict = false;
+  for (const url of urls) {
+    if (!urlMatchesModelId(url, modelId)) continue;
+    let decodedPath: string;
+    try {
+      const raw = new URL(url).pathname;
+      try {
+        decodedPath = decodeURIComponent(raw);
+      } catch {
+        decodedPath = raw;
+      }
+    } catch {
+      continue;
+    }
+    const lower = decodedPath.toLowerCase();
+    if (lower.endsWith('/languages/latin/rec.onnx') || lower.endsWith('/rec.onnx')) {
+      hasModel = true;
+    }
+    if (lower.endsWith('/languages/latin/dict.txt') || lower.endsWith('/dict.txt')) {
+      hasDict = true;
+    }
+  }
+  return hasModel && hasDict;
+}
+
 /**
  * Checks whether all ONNX graph (+ external weight chunks when used) for a
  * specific dtype are present in Cache API URLs (rejects partial downloads and
@@ -240,6 +296,9 @@ export function isModelDtypeCachedComplete(
   const meta = RECOGNITION_ENGINE_MAP[engineId];
   const modelId = meta.modelId;
   if (!modelId) return false;
+  if (engineId === 'ppocr') {
+    return dtype === 'q4' && matchesPpOcrCacheUrls(urls, modelId);
+  }
   const isEncDec = isEncoderDecoderEngine(engineId);
   const components = isEncDec ? ENCODER_DECODER_ONNX_COMPONENTS : VLM_ONNX_COMPONENTS;
   const expectedFiles = meta.expectedWeightFiles ?? (isEncDec ? 2 : 6);
@@ -306,6 +365,18 @@ export function hasAnyCachedWeightForDtype(
 ): boolean {
   const modelId = RECOGNITION_ENGINE_MAP[engineId].modelId;
   if (!modelId) return false;
+  if (engineId === 'ppocr') {
+    if (dtype !== 'q4') return false;
+    return urls.some((u) => {
+      if (!urlMatchesModelId(u, modelId)) return false;
+      try {
+        const lower = decodeURIComponent(new URL(u).pathname).toLowerCase();
+        return lower.endsWith('/languages/latin/rec.onnx') || lower.endsWith('/rec.onnx');
+      } catch {
+        return false;
+      }
+    });
+  }
   const components = isEncoderDecoderEngine(engineId)
     ? ENCODER_DECODER_ONNX_COMPONENTS
     : VLM_ONNX_COMPONENTS;
@@ -452,15 +523,32 @@ export function isExperimentalWebGpuPlatform(userAgent?: string, platform?: stri
  * Resolves whether a local engine should prefer stable CPU WASM execution:
  * - '1' in localStorage: user explicitly forced CPU
  * - '0' in localStorage: user explicitly opted into WebGPU ("Prova GPU")
- * - unset: safely defaults to CPU on desktop Linux (experimental WebGPU)
+ * - unset: uses live WebGPU probe result ('gpu' | 'cpu') when available;
+ *   otherwise safely defaults to CPU on desktop Linux (experimental WebGPU).
  */
 export function resolveDefaultPreferCpu(
   rawStoredValue: string | null | undefined,
   userAgent?: string,
   platform?: string,
+  probeResult?: 'gpu' | 'cpu' | null,
 ): boolean {
   if (rawStoredValue === '1') return true;
   if (rawStoredValue === '0') return false;
+  if (probeResult === 'gpu') return false;
+  if (probeResult === 'cpu') return true;
+  return isExperimentalWebGpuPlatform(userAgent, platform);
+}
+
+/**
+ * Returns true when an explicit live WebGPU compute micro-probe should run
+ * before picking the default backend (no explicit user override stored).
+ */
+export function shouldProbeWebGpuOnPlatform(
+  rawStoredValue: string | null | undefined,
+  userAgent?: string,
+  platform?: string,
+): boolean {
+  if (rawStoredValue === '1' || rawStoredValue === '0') return false;
   return isExperimentalWebGpuPlatform(userAgent, platform);
 }
 
@@ -468,12 +556,76 @@ export function getEngineDtype(
   engineId: LocalEngineId,
   hasWebGpu: boolean,
 ): 'fp16' | 'q4' | 'q4f16' {
-  if (engineId === 'lighton4b') return 'q4';
+  if (engineId === 'lighton4b' || engineId === 'ppocr') return 'q4';
   return hasWebGpu ? 'q4f16' : 'q4';
 }
 
 export function getEngineRecognizeTimeoutMs(engineId: LocalEngineId, defaultMs = 45_000): number {
   return RECOGNITION_ENGINE_MAP[engineId].recognizeTimeoutMs ?? defaultMs;
+}
+
+/**
+ * Builds the exact CTC vocabulary table for PaddleOCR PP-OCRv5 Latin mobile:
+ * index 0 is CTC blank, 1..N are non-empty dictionary lines, and N+1 is space (' ').
+ */
+export function buildPpOcrVocab(dictText: string): string[] {
+  const lines = dictText
+    .replace(/\r/g, '')
+    .split('\n')
+    .filter((line) => line.length > 0);
+  return ['<blank>', ...lines, ' '];
+}
+
+export interface CtcDecodeResult {
+  text: string;
+  confidence: number;
+}
+
+/**
+ * Pure greedy CTC decoder for PP-OCRv5 probability outputs ([1, seqLen, numClasses]).
+ * Collapses consecutive duplicate classes and ignores CTC blank index 0.
+ */
+export function decodeCtcGreedy(
+  probs: Float32Array,
+  seqLen: number,
+  numClasses: number,
+  vocab: readonly string[],
+): CtcDecodeResult {
+  if (seqLen <= 0 || numClasses <= 0 || probs.length < seqLen * numClasses) {
+    return { text: '', confidence: 0 };
+  }
+  let text = '';
+  let prev = 0;
+  let probSum = 0;
+  let emitted = 0;
+  for (let t = 0; t < seqLen; t++) {
+    const base = t * numClasses;
+    let bestIdx = 0;
+    let bestProb = probs[base];
+    for (let c = 1; c < numClasses; c++) {
+      const p = probs[base + c];
+      if (p > bestProb) {
+        bestProb = p;
+        bestIdx = c;
+      }
+    }
+    if (bestIdx !== 0 && bestIdx !== prev) {
+      const ch = vocab[bestIdx];
+      if (ch !== undefined) {
+        text += ch;
+        if (Number.isFinite(bestProb)) {
+          probSum += bestProb;
+          emitted++;
+        }
+      }
+    }
+    prev = bestIdx;
+  }
+  const trimmed = text.trim();
+  return {
+    text: trimmed,
+    confidence: emitted > 0 ? probSum / emitted : 0,
+  };
 }
 
 export function getLfmPrompt(language: 'it' | 'en'): string {
@@ -993,5 +1145,78 @@ export function computeOrtNumThreads(
       ? Math.floor(hardwareConcurrency)
       : 4;
   return Math.max(1, Math.min(8, hw));
+}
+
+/**
+ * Estimates a safe, conservative token generation ceiling proportional to stroke
+ * count and image aspect ratio so short words cannot stall greedy decoding.
+ */
+export function estimateDynamicMaxNewTokens(
+  engineId: LocalEngineId,
+  strokeCount: number,
+  aspectRatio = 1,
+): number {
+  if (engineId === 'ppocr') return 0;
+  const metaMax = RECOGNITION_ENGINE_MAP[engineId].maxNewTokens ?? 96;
+  const safeStrokes = Math.max(1, Math.min(64, Math.round(strokeCount)));
+  const safeAspect = Number.isFinite(aspectRatio) ? Math.max(0.5, Math.min(16, aspectRatio)) : 1;
+  if (RECOGNITION_ENGINE_MAP[engineId].isMathOnly) {
+    const est = 32 + safeStrokes * 10 + Math.round(Math.max(0, safeAspect - 1.5) * 8);
+    return Math.max(40, Math.min(metaMax, est));
+  }
+  const est = 16 + safeStrokes * 6 + Math.round(Math.max(0, safeAspect - 1.5) * 8);
+  return Math.max(20, Math.min(metaMax, est));
+}
+
+/**
+ * Builds a deterministic compact signature for a stroke cluster + OCR engine/lang
+ * to power an in-memory LRU cache across undo/redo and duplicate dispatches.
+ */
+export function computeStrokeClusterSignature(
+  engineId: LocalEngineId,
+  language: 'it' | 'en',
+  strokes: ReadonlyArray<{ points: ReadonlyArray<{ x: number; y: number }> }>,
+): string {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let totalPts = 0;
+  for (const s of strokes) {
+    for (const p of s.points) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+      totalPts++;
+    }
+  }
+  if (!Number.isFinite(minX) || totalPts === 0) return '';
+  const w = Math.max(1, maxX - minX);
+  const h = Math.max(1, maxY - minY);
+  let hash = 0x811c9dc5;
+  const mix = (n: number) => {
+    hash ^= n & 0xff;
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= (n >>> 8) & 0xff;
+    hash = Math.imul(hash, 0x01000193);
+  };
+  mix(strokes.length);
+  mix(totalPts);
+  mix(Math.round((w / h) * 100));
+  for (const s of strokes) {
+    mix(0xffff);
+    const pts = s.points;
+    const step = Math.max(1, Math.floor(pts.length / 24));
+    for (let i = 0; i < pts.length; i += step) {
+      const p = pts[i];
+      mix(Math.round(((p.x - minX) / w) * 255));
+      mix(Math.round(((p.y - minY) / h) * 255));
+    }
+    const last = pts[pts.length - 1];
+    mix(Math.round(((last.x - minX) / w) * 255));
+    mix(Math.round(((last.y - minY) / h) * 255));
+  }
+  return `${engineId}:${language}:${strokes.length}:${totalPts}:${(hash >>> 0).toString(36)}`;
 }
 

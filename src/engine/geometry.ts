@@ -201,3 +201,91 @@ export function estimateReferenceXHeight(
   const est = computeRobustSmallAnchorXHeight(normalizedHeights);
   return est !== null ? Math.max(est, 16) : undefined;
 }
+
+export interface OcrRowCandidate {
+  clusterId: number;
+  bounds: [number, number, number, number];
+  isMath?: boolean;
+}
+
+/**
+ * Groups neighboring non-math clusters that share the same horizontal writing line
+ * into left-to-right batches so a single OCR pass amortizes prompt/encoder overhead.
+ */
+export function groupClustersIntoOcrRows<T extends OcrRowCandidate>(
+  items: readonly T[],
+  options?: { maxClustersPerRow?: number; maxRowSpanPx?: number },
+): T[][] {
+  if (items.length <= 1) return items.map((item) => [item]);
+  const maxClusters = options?.maxClustersPerRow ?? 6;
+  const maxRowSpan = options?.maxRowSpanPx ?? 1600;
+
+  const nonMath: T[] = [];
+  const standalone: T[][] = [];
+  for (const item of items) {
+    if (item.isMath || !Number.isFinite(item.bounds[0]) || !Number.isFinite(item.bounds[1])) {
+      standalone.push([item]);
+    } else {
+      nonMath.push(item);
+    }
+  }
+
+  // Sort primarily by vertical center, then left-to-right
+  const sorted = nonMath.slice().sort((a, b) => {
+    const aCy = 0.5 * (a.bounds[1] + a.bounds[3]);
+    const bCy = 0.5 * (b.bounds[1] + b.bounds[3]);
+    const minH = Math.max(18, Math.min(a.bounds[3] - a.bounds[1], b.bounds[3] - b.bounds[1]));
+    if (Math.abs(aCy - bCy) > minH * 0.48) return aCy - bCy;
+    return a.bounds[0] - b.bounds[0];
+  });
+
+  const rows: T[][] = [];
+  for (const item of sorted) {
+    const [ix0, iy0, ix1, iy1] = item.bounds;
+    const iH = Math.max(16, iy1 - iy0);
+    const iCy = 0.5 * (iy0 + iy1);
+
+    let placed = false;
+    for (const row of rows) {
+      if (row.length >= maxClusters) continue;
+      let rMinX = Infinity;
+      let rMinY = Infinity;
+      let rMaxX = -Infinity;
+      let rMaxY = -Infinity;
+      for (const m of row) {
+        rMinX = Math.min(rMinX, m.bounds[0]);
+        rMinY = Math.min(rMinY, m.bounds[1]);
+        rMaxX = Math.max(rMaxX, m.bounds[2]);
+        rMaxY = Math.max(rMaxY, m.bounds[3]);
+      }
+      const rH = Math.max(16, rMaxY - rMinY);
+      const rCy = 0.5 * (rMinY + rMaxY);
+      const minH = Math.min(iH, rH);
+      const maxH = Math.max(iH, rH);
+
+      const yOverlap = Math.min(rMaxY, iy1) - Math.max(rMinY, iy0);
+      const sameLine = yOverlap >= -minH * 0.15 || Math.abs(rCy - iCy) <= minH * 0.45;
+      if (!sameLine) continue;
+
+      const xGap = Math.max(ix0 - rMaxX, rMinX - ix1, 0);
+      const maxGap = Math.max(maxH * 3.8, 220);
+      const combinedSpan = Math.max(rMaxX, ix1) - Math.min(rMinX, ix0);
+      if (xGap <= maxGap && combinedSpan <= maxRowSpan) {
+        row.push(item);
+        placed = true;
+        break;
+      }
+    }
+
+    if (!placed) {
+      rows.push([item]);
+    }
+  }
+
+  for (const row of rows) {
+    row.sort((a, b) => a.bounds[0] - b.bounds[0]);
+  }
+
+  return [...rows, ...standalone];
+}
+

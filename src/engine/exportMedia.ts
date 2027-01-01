@@ -1,9 +1,14 @@
 import { jsPDF } from 'jspdf';
+import { isUniformPressureStroke } from './boundsCache';
 import { boundingBox } from './geometry';
 import { sanitizeExportFilename } from './filename';
 import { isSafeBgDataUrl } from './limits';
-import { drawRibbonOnCanvas } from './ribbon';
-import { drawSmartNoteOnCanvas, estimateSmartNoteBounds, resolveNoteFontCss } from './smartNotes';
+import { buildRibbonContour, drawRibbonOnCanvas } from './ribbon';
+import {
+  drawSmartNoteOnCanvas,
+  estimateSmartNoteBounds,
+  resolveNoteFontCss,
+} from './smartNotes';
 import type {
   BeautifyStrength,
   CanvasBackground,
@@ -250,6 +255,7 @@ function renderPageToCanvas(
       {
         isHighlighter: true,
         compositeOp: background === 'dark' ? 'screen' : 'multiply',
+        lineStyle: s.lineStyle,
       },
     );
   }
@@ -346,6 +352,278 @@ export async function exportPageAsPng(
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export function parseColorToRgb(color: string, fallback: [number, number, number] = [17, 24, 39]): [number, number, number] {
+  const s = color.trim();
+  if (s.startsWith('#')) {
+    const hex = s.slice(1);
+    if (hex.length === 3) {
+      const r = parseInt(hex[0] + hex[0], 16);
+      const g = parseInt(hex[1] + hex[1], 16);
+      const b = parseInt(hex[2] + hex[2], 16);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
+    } else if (hex.length >= 6) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
+    }
+  }
+  const rgbMatch = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i);
+  if (rgbMatch) {
+    const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+    return [clamp(Number(rgbMatch[1])), clamp(Number(rgbMatch[2])), clamp(Number(rgbMatch[3]))];
+  }
+  return fallback;
+}
+
+function setDocOpacity(doc: jsPDF, opacity: number): void {
+  const safe = Math.max(0.02, Math.min(1, opacity));
+  try {
+    const GStateCtor = (doc as unknown as { GState?: new (opts: { opacity: number }) => unknown }).GState;
+    if (typeof GStateCtor === 'function') {
+      doc.setGState(new GStateCtor({ opacity: safe }) as Parameters<jsPDF['setGState']>[0]);
+    }
+  } catch {
+    // Graceful fallback if PDF renderer lacks GState
+  }
+}
+
+function toRelativeSegments(pts: ReadonlyArray<{ x: number; y: number }>): Array<[number, number]> {
+  const segs: Array<[number, number]> = [];
+  for (let i = 1; i < pts.length; i++) {
+    segs.push([pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y]);
+  }
+  return segs;
+}
+
+function resolveNotePdfFont(
+  noteStyle: NoteFontStyle,
+  isMath: boolean,
+): { family: 'helvetica' | 'times'; style: 'normal' | 'italic' | 'bold' | 'bolditalic'; scale: number } {
+  if (isMath) return { family: 'times', style: 'italic', scale: 1.02 };
+  if (noteStyle === 'cormorant') return { family: 'times', style: 'bolditalic', scale: 1.06 };
+  if (noteStyle === 'kalam') return { family: 'helvetica', style: 'normal', scale: 0.96 };
+  return { family: 'helvetica', style: 'italic', scale: 1.0 };
+}
+
+function detectImageFormat(dataUrl: string): 'PNG' | 'JPEG' | 'WEBP' {
+  const lower = dataUrl.slice(0, 40).toLowerCase();
+  if (lower.includes('image/png')) return 'PNG';
+  if (lower.includes('image/webp')) return 'WEBP';
+  return 'JPEG';
+}
+
+function renderVectorPageToPdf(
+  doc: jsPDF,
+  options: RenderPageOptions,
+  bounds: { minX: number; minY: number; maxX: number; maxY: number },
+  bgImg: HTMLImageElement | null,
+): void {
+  const { strokes, smartNotes, background, backgroundImage, noteStyle, strength, showOriginalInk } = options;
+  const worldW = bounds.maxX - bounds.minX;
+  const worldH = bounds.maxY - bounds.minY;
+  const centerX = -bounds.minX;
+  const centerY = -bounds.minY;
+
+  // 1. Vector background fill
+  const [bgR, bgG, bgB] = parseColorToRgb(getBackgroundHex(background), [252, 251, 247]);
+  setDocOpacity(doc, 1);
+  doc.setFillColor(bgR, bgG, bgB);
+  doc.rect(0, 0, worldW, worldH, 'F');
+
+  // 2. Vector paper patterns
+  if (background === 'dotted') {
+    doc.setFillColor(100, 116, 139);
+    setDocOpacity(doc, 0.28);
+    const step = 28;
+    for (let gx = 14; gx < worldW; gx += step) {
+      for (let gy = 14; gy < worldH; gy += step) {
+        doc.circle(gx, gy, 1.15, 'F');
+      }
+    }
+    setDocOpacity(doc, 1);
+  } else if (background === 'lined') {
+    const step = 34;
+    doc.setDrawColor(59, 130, 246);
+    doc.setLineWidth(0.9);
+    setDocOpacity(doc, 0.16);
+    for (let gy = 28; gy < worldH; gy += step) {
+      doc.line(0, gy, worldW, gy);
+    }
+    doc.setDrawColor(239, 68, 68);
+    setDocOpacity(doc, 0.22);
+    doc.line(54, 0, 54, worldH);
+    setDocOpacity(doc, 1);
+  } else if (background === 'graph') {
+    const step = 28;
+    doc.setDrawColor(100, 116, 139);
+    doc.setLineWidth(0.8);
+    setDocOpacity(doc, 0.17);
+    for (let gx = 0; gx < worldW; gx += step) {
+      doc.line(gx, 0, gx, worldH);
+    }
+    for (let gy = 0; gy < worldH; gy += step) {
+      doc.line(0, gy, worldW, gy);
+    }
+    setDocOpacity(doc, 1);
+  }
+
+  // 3. Optional imported background image/PDF raster page
+  if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0 && isSafeBgDataUrl(backgroundImage)) {
+    const fitScale = Math.min(920 / bgImg.naturalWidth, 680 / bgImg.naturalHeight, 1.5);
+    const drawW = bgImg.naturalWidth * fitScale;
+    const drawH = bgImg.naturalHeight * fitScale;
+    setDocOpacity(doc, background === 'dark' ? 0.9 : 0.96);
+    try {
+      doc.addImage(
+        backgroundImage,
+        detectImageFormat(backgroundImage),
+        centerX - drawW * 0.5,
+        centerY - drawH * 0.5,
+        drawW,
+        drawH,
+        undefined,
+        'FAST',
+      );
+    } catch {
+      // Ignore invalid embedded background images cleanly
+    }
+    setDocOpacity(doc, 1);
+  }
+
+  // 4. Vector highlighters (flat butt cap, round join, alpha transparency)
+  for (const s of strokes) {
+    if (s.deleted || s.tool !== 'highlighter' || s.displayPoints.length === 0) continue;
+    const [r, g, b] = parseColorToRgb(s.color, [253, 224, 71]);
+    const width = s.baseWidth >= 8 ? s.baseWidth : s.baseWidth * 4.5;
+    setDocOpacity(doc, s.opacity ?? 0.4);
+    doc.setDrawColor(r, g, b);
+    doc.setFillColor(r, g, b);
+    doc.setLineCap('butt');
+    doc.setLineJoin('round');
+    doc.setLineWidth(Math.max(4, width));
+    if (s.lineStyle === 'dashed') {
+      doc.setLineDashPattern([width * 1.4, width * 0.9], 0);
+    } else if (s.lineStyle === 'dotted') {
+      doc.setLineDashPattern([Math.max(1.5, width * 0.3), width * 0.8], 0);
+    } else {
+      doc.setLineDashPattern([], 0);
+    }
+    const pts = s.displayPoints.map((p) => ({ x: p.x + centerX, y: p.y + centerY }));
+    if (pts.length === 1) {
+      doc.rect(pts[0].x - width * 0.25, pts[0].y - width * 0.5, width * 0.5, width, 'F');
+    } else {
+      const segs = toRelativeSegments(pts);
+      if (segs.length > 0) doc.lines(segs, pts[0].x, pts[0].y, [1, 1], 'S', false);
+    }
+  }
+  doc.setLineDashPattern([], 0);
+  setDocOpacity(doc, 1);
+
+  const activeForte = !showOriginalInk && strength === 'strong';
+  const hiddenStrokeIds = new Set<number>();
+  const hiddenClusterIds = new Set<number>();
+  if (activeForte) {
+    for (const n of smartNotes) {
+      if (n.sourceStrokeIds.length > 0) {
+        hiddenClusterIds.add(n.clusterId);
+        for (const id of n.sourceStrokeIds) hiddenStrokeIds.add(id);
+      }
+    }
+  }
+
+  // 5. Vector pen & calligraphy strokes
+  for (const s of strokes) {
+    if (s.deleted || s.tool === 'highlighter' || s.displayPoints.length === 0) continue;
+    if (
+      activeForte &&
+      (hiddenStrokeIds.has(s.id) ||
+        (s.autoSpawned && s.clusterId !== undefined && hiddenClusterIds.has(s.clusterId)))
+    ) {
+      continue;
+    }
+    const [r, g, b] = parseColorToRgb(s.color, [17, 24, 39]);
+    doc.setDrawColor(r, g, b);
+    doc.setFillColor(r, g, b);
+
+    const pts = s.displayPoints;
+    if (pts.length === 1) {
+      const rad = Math.max(0.75, s.baseWidth * (pts[0].pressure || 0.5) * 0.5);
+      doc.circle(pts[0].x + centerX, pts[0].y + centerY, rad, 'F');
+      continue;
+    }
+
+    const lineStyle = s.lineStyle ?? 'solid';
+    const isUniform = lineStyle !== 'solid' || isUniformPressureStroke(pts, 0.045);
+
+    if (isUniform) {
+      let sumP = 0;
+      for (let i = 0; i < pts.length; i++) sumP += Number.isFinite(pts[i].pressure) ? pts[i].pressure : 0.5;
+      const avgP = sumP / pts.length;
+      const strokeW = Math.max(0.9, s.baseWidth * avgP);
+      doc.setLineCap('round');
+      doc.setLineJoin('round');
+      doc.setLineWidth(strokeW);
+      if (lineStyle === 'dashed') {
+        doc.setLineDashPattern([strokeW * 2.6, strokeW * 1.9], 0);
+      } else if (lineStyle === 'dotted') {
+        doc.setLineDashPattern([Math.max(0.8, strokeW * 0.25), strokeW * 1.9], 0);
+      } else {
+        doc.setLineDashPattern([], 0);
+      }
+      const shifted = pts.map((p) => ({ x: p.x + centerX, y: p.y + centerY }));
+      const segs = toRelativeSegments(shifted);
+      if (segs.length > 0) doc.lines(segs, shifted[0].x, shifted[0].y, [1, 1], 'S', false);
+      doc.setLineDashPattern([], 0);
+      continue;
+    }
+
+    // Variable-width calligraphy ribbon as a filled closed vector polygon
+    const contour = buildRibbonContour(pts, s.baseWidth, 1);
+    if (contour.left.length >= 2) {
+      const outline: Array<{ x: number; y: number }> = [];
+      for (let i = 0; i < contour.left.length; i++) {
+        outline.push({ x: contour.left[i].x + centerX, y: contour.left[i].y + centerY });
+      }
+      for (let i = contour.right.length - 1; i >= 0; i--) {
+        outline.push({ x: contour.right[i].x + centerX, y: contour.right[i].y + centerY });
+      }
+      const segs = toRelativeSegments(outline);
+      if (segs.length >= 2) {
+        doc.lines(segs, outline[0].x, outline[0].y, [1, 1], 'F', true);
+      }
+      const firstR = Math.max(0.45, s.baseWidth * (pts[0].pressure || 0.5) * 0.36);
+      const last = pts[pts.length - 1];
+      const lastR = Math.max(0.45, s.baseWidth * (last.pressure || 0.5) * 0.36);
+      doc.circle(pts[0].x + centerX, pts[0].y + centerY, firstR, 'F');
+      doc.circle(last.x + centerX, last.y + centerY, lastR, 'F');
+    }
+  }
+
+  // 6. Selectable vector SmartNote text nodes
+  for (const note of smartNotes) {
+    const isStandalone = note.sourceStrokeIds.length === 0;
+    if (!isStandalone && (showOriginalInk || strength !== 'strong')) continue;
+    const defaultColor = background === 'dark' ? '#f8fafc' : '#111827';
+    const [r, g, b] = parseColorToRgb(note.color || defaultColor, background === 'dark' ? [248, 250, 252] : [17, 24, 39]);
+    const pdfFont = resolveNotePdfFont(noteStyle, Boolean(note.isMath));
+    const fontSize = Math.max(8, note.fontSize * pdfFont.scale);
+    doc.setTextColor(r, g, b);
+    doc.setFont(pdfFont.family, pdfFont.style);
+    doc.setFontSize(fontSize);
+    setDocOpacity(doc, 1);
+    const angleDeg = Number.isFinite(note.angleRad) ? (-note.angleRad * 180) / Math.PI : 0;
+    const textX = note.x + centerX;
+    const textY = note.y + centerY + fontSize * 0.28;
+    const lines = note.text.split(/\r?\n/);
+    const lineHeight = fontSize * 1.18;
+    for (let li = 0; li < lines.length; li++) {
+      const ly = textY + li * lineHeight;
+      doc.text(lines[li], textX, ly, angleDeg !== 0 ? { angle: angleDeg } : undefined);
+    }
+  }
+}
+
 export async function exportPagesAsPdf(
   pages: ReadonlyArray<{
     strokes: readonly CanvasStroke[];
@@ -361,34 +639,23 @@ export async function exportPagesAsPdf(
   title: string,
 ): Promise<void> {
   if (pages.length === 0) return;
-  await ensureFontsReady(shared.noteStyle);
 
   let doc: jsPDF | null = null;
   for (let i = 0; i < pages.length; i++) {
     const bgImg = await loadHtmlImage(pages[i].backgroundImage);
-    const { canvas, effectiveScale } = renderPageToCanvas(
-      {
-        strokes: pages[i].strokes,
-        smartNotes: pages[i].smartNotes,
-        backgroundImage: pages[i].backgroundImage,
-        ...shared,
-        scale: 2,
-      },
+    const bounds = computePageBounds(
+      pages[i].strokes,
+      pages[i].smartNotes,
+      shared.noteStyle,
+      shared.strength,
+      shared.showOriginalInk,
       bgImg,
     );
-    const useJpeg = Boolean(bgImg);
-    const imgData = useJpeg
-      ? canvas.toDataURL('image/jpeg', 0.88)
-      : canvas.toDataURL('image/png');
-    const cw = canvas.width;
-    const ch = canvas.height;
-    canvas.width = 0;
-    canvas.height = 0;
-
-    const invScale = effectiveScale > 0 ? 1 / effectiveScale : 0.5;
-    const isLandscape = cw >= ch;
+    const worldW = Math.max(100, bounds.maxX - bounds.minX);
+    const worldH = Math.max(100, bounds.maxY - bounds.minY);
+    const isLandscape = worldW >= worldH;
     const orientation = isLandscape ? 'landscape' : 'portrait';
-    const format: [number, number] = [cw * invScale, ch * invScale];
+    const format: [number, number] = [worldW, worldH];
 
     if (!doc) {
       doc = new jsPDF({ orientation, unit: 'px', format, hotfixes: ['px_scaling'] });
@@ -396,9 +663,17 @@ export async function exportPagesAsPdf(
       doc.addPage(format, orientation);
     }
 
-    const pageW = doc.internal.pageSize.getWidth();
-    const pageH = doc.internal.pageSize.getHeight();
-    doc.addImage(imgData, useJpeg ? 'JPEG' : 'PNG', 0, 0, pageW, pageH, undefined, 'FAST');
+    renderVectorPageToPdf(
+      doc,
+      {
+        strokes: pages[i].strokes,
+        smartNotes: pages[i].smartNotes,
+        backgroundImage: pages[i].backgroundImage,
+        ...shared,
+      },
+      bounds,
+      bgImg,
+    );
   }
 
   if (doc) {

@@ -443,8 +443,8 @@ export default function App() {
   );
   if (!saveSchedulerRef.current) {
     saveSchedulerRef.current = createSaveScheduler<SavedLibraryV2>((persisted) => {
-      if (!idbReadyRef.current) return;
-      saveLibrarySelectiveToIdb(persisted, saveCacheRef.current).then((ok) => {
+      if (!idbReadyRef.current) return Promise.resolve(true);
+      return saveLibrarySelectiveToIdb(persisted, saveCacheRef.current).then((ok) => {
         if (ok) {
           quotaWarnedRef.current = false;
           try {
@@ -452,7 +452,7 @@ export default function App() {
           } catch {
             // Ignore private-mode storage removal errors
           }
-          return;
+          return true;
         }
         try {
           // Omit backgroundImage in localStorage fallback to avoid blowing the ~5 MB quota
@@ -484,6 +484,7 @@ export default function App() {
           } else if (!droppedBg) {
             quotaWarnedRef.current = false;
           }
+          return true;
         } catch {
           if (!quotaWarnedRef.current) {
             quotaWarnedRef.current = true;
@@ -492,6 +493,7 @@ export default function App() {
               persistent: true,
             });
           }
+          return false;
         }
       });
     }, 350);
@@ -516,17 +518,28 @@ export default function App() {
       if (!idbReadyRef.current) return;
       saveSchedulerRef.current?.flush();
     };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!idbReadyRef.current) return;
+      const scheduler = saveSchedulerRef.current;
+      if (!scheduler) return;
+      const hadPending = scheduler.hasUncommitted();
+      scheduler.flush();
+      if (hadPending && scheduler.hasUncommitted()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         flushNow();
       }
     };
     window.addEventListener('pagehide', flushNow);
-    window.addEventListener('beforeunload', flushNow);
+    window.addEventListener('beforeunload', onBeforeUnload);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('pagehide', flushNow);
-      window.removeEventListener('beforeunload', flushNow);
+      window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       saveSchedulerRef.current?.dispose();
     };

@@ -7,7 +7,7 @@ const RAW_WORDS =
   'accidente acciaio accordo acque adatto addio affare affatto affermare affrontare agenda agenzia ' +
   'aggiungere agile agire aglio agosto aiuto aiutare albero alberi alcuna alcuno alcuni alcune allegria ' +
   'allievo allievi allora alto alta alti alte altezza alzare amare amaro ambiente amico amica amici amiche ' +
-  'ammettere ampio analisi analizzare analogia anch andiamo andato andata andati andate ' +
+  'ammettere ampio analisi analizzare analogia andiamo andato andata andati andate ' +
   'angelo angolo anima animale animali animo annoiare antico antica antichi antiche anzi aperto aperta ' +
   'appena appare apparire appartamento appartenere appello appendere appeso applaudire applicare ' +
   'appoggiare appuntamento apposta apprendere apprezzare aprire aprile arco argento argomento ' +
@@ -23,7 +23,7 @@ const RAW_WORDS =
   'blocco blu bocca bolletta borsa bosco bottiglia bottone braccio braccia bravo brava bravi brave ' +
   'breve brillare brivido bruciare bruno brutto brutta brutti brutte buca buco buio buono buona buoni buone buon ' +
   'buongiorno buonasera buonanotte burro busta buttare ' +
-  'cabina caccia cacciare cadere caffè caffé calcio calcolare calcolo caldo calda caldi calde ' +
+  'cabina caccia cacciare cadere caffè dà sè calcio calcolare calcolo caldo calda caldi calde ' +
   'calma calmo calore calza calze cambiare cambio camera camere camicia camminare cammino ' +
   'campagna campana campione campo campi canale cancello cancellare candela cane cani cantare canto ' +
   'capace capacità capelli capello capire capitale capitare capitolo capo cappello cappotto ' +
@@ -73,7 +73,7 @@ const RAW_WORDS =
   'entrata entro entusiasmo epoca equazione equilibrio equipaggio erba erede eredità eroe ' +
   'errore errori esame esami esatto esatta esattamente esaurire escludere eseguire esempio esempi ' +
   'esercito esercizi esercizio esibire esigere esistere esistenza esito espandere esperienza ' +
-  'esperto spiegare esplodere esporre esportare espressione esprimere essenza essenziale essere ' +
+  'esperto esplodere esporre esportare espressione esprimere essenza essenziale essere ' +
   'esseri essi esso essa est estate estero esterno estremo età eterno etica etichetta europa ' +
   'europeo evento evitare evocare evoluzione extra ' +
   'fa fabbrica faccia facce facile facili facilmente facoltà facciamo fanno faccio ' +
@@ -461,7 +461,7 @@ export function decodeWordFromCandidates(
   extraWords?: ReadonlySet<string>,
 ): string[] {
   const n = slotCandidates.length;
-  if (n < 2 || n > 16) return [...rawBest];
+  if (n < 2 || n > 28) return [...rawBest];
 
   // Keep only candidate letters close enough to the shape winner so we never hallucinate unrelated words
   const prunedPerSlot: OfflineGlyphGuess[][] = slotCandidates.map((cands, idx) => {

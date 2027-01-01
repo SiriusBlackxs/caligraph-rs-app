@@ -38,6 +38,16 @@ export interface SavedLibraryV2 {
 
 const VALID_BACKGROUNDS = new Set<CanvasBackground>(['dark', 'paper', 'dotted', 'lined', 'graph']);
 const VALID_MODES = new Set<DrawMode>(['calligraphy', 'freehand']);
+const VALID_SHAPE_KINDS = new Set(['line', 'arrow', 'rect', 'ellipse']);
+const VALID_GLYPH_ROLES = new Set([
+  'x_height',
+  'ascender',
+  'descender',
+  'cap',
+  'operator',
+  'accent_dot',
+  'diagram',
+]);
 const VALID_STRENGTHS = new Set<BeautifyStrength>(['weak', 'strong']);
 const VALID_NOTE_STYLES = new Set<NoteFontStyle>(['caveat', 'kalam', 'cormorant']);
 
@@ -125,19 +135,9 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
     if (item.isShape !== undefined && typeof item.isShape !== 'boolean') {
       continue;
     }
-    const validShapeKinds = new Set(['line', 'arrow', 'rect', 'ellipse']);
-    if (item.shapeKind !== undefined && !validShapeKinds.has(item.shapeKind)) {
+    if (item.shapeKind !== undefined && !VALID_SHAPE_KINDS.has(item.shapeKind)) {
       continue;
     }
-    const validGlyphRoles = new Set([
-      'x_height',
-      'ascender',
-      'descender',
-      'cap',
-      'operator',
-      'accent_dot',
-      'diagram',
-    ]);
     let cleanHint: CanvasStroke['semanticHint'];
     if (item.semanticHint !== undefined) {
       const h = item.semanticHint;
@@ -147,7 +147,7 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
         typeof h.id === 'number' &&
         Number.isFinite(h.id) &&
         typeof h.role === 'string' &&
-        validGlyphRoles.has(h.role)
+        VALID_GLYPH_ROLES.has(h.role)
       ) {
         cleanHint = {
           id: h.id,

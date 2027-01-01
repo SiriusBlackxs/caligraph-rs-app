@@ -100,7 +100,23 @@ pub struct CaligraphApp {
 
 impl CaligraphApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let ai_bridge = spawn_unix_socket_bridge("/tmp/caligraph-ai.sock");
+        let default_sock = std::env::var("CALIGRAPH_AI_SOCK").unwrap_or_else(|_| {
+            if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+                format!("{dir}/caligraph-ai.sock")
+            } else {
+                #[cfg(unix)]
+                let uid_suffix = {
+                    use std::os::unix::fs::MetadataExt;
+                    std::fs::metadata("/proc/self")
+                        .map(|m| m.uid().to_string())
+                        .unwrap_or_else(|_| std::env::var("USER").unwrap_or_else(|_| "user".into()))
+                };
+                #[cfg(not(unix))]
+                let uid_suffix = std::env::var("USER").unwrap_or_else(|_| "user".into());
+                format!("/tmp/caligraph-ai-{uid_suffix}.sock")
+            }
+        });
+        let ai_bridge = spawn_unix_socket_bridge(&default_sock);
         let ai_rx = Some(ai_bridge.rx.clone());
         let settle_delay_ms = 1500;
         let worker = AsyncClusterWorker::spawn(settle_delay_ms, Some(ai_bridge));
@@ -628,11 +644,20 @@ impl CaligraphApp {
             .save_file()
         {
             if let Ok(bytes) = encode_xopp_gzip(&export_strokes, self.background) {
-                let _ = fs::write(&path, bytes);
-                self.status_toast = Some((
-                    format!("Esportato: {}", path.display()),
-                    Instant::now(),
-                ));
+                match fs::write(&path, bytes) {
+                    Ok(()) => {
+                        self.status_toast = Some((
+                            format!("Esportato: {}", path.display()),
+                            Instant::now(),
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_toast = Some((
+                            format!("Errore esportazione: {err}"),
+                            Instant::now(),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -642,8 +667,15 @@ impl eframe::App for CaligraphApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
 
-        // Keep repainting smoothly while async cluster timer may fire
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // Smooth 60 FPS only during active interaction; gentle 200ms poll when idle
+        let is_active = self.is_drawing
+            || self.is_erasing
+            || self.shape_drag.is_some()
+            || self.select_marquee.is_some()
+            || self.move_drag.is_some()
+            || self.status_toast.is_some();
+        let wait_ms = if is_active { 16 } else { 200 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms));
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {

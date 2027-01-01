@@ -44,9 +44,26 @@ ALLOWED_ROLES = {
 
 
 def stroke_bounds(pts):
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
+    valid = [
+        p
+        for p in pts
+        if isinstance(p, (list, tuple))
+        and len(p) >= 2
+        and isinstance(p[0], (int, float))
+        and isinstance(p[1], (int, float))
+    ]
+    if not valid:
+        return 0.0, 0.0, 0.0, 0.0
+    xs = [p[0] for p in valid]
+    ys = [p[1] for p in valid]
     return min(xs), min(ys), max(xs), max(ys)
+
+
+def sanitize_recognized_text(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw).strip()[:240]
+    return cleaned or None
 
 
 def fallback_geometric_analysis(payload):
@@ -192,14 +209,15 @@ def query_gemini(payload):
             parsed = json.loads(text)
             return {
                 "cluster_id": payload.get("cluster_id", 0),
-                "recognized_text": parsed.get("recognized_text"),
+                "recognized_text": sanitize_recognized_text(parsed.get("recognized_text")),
                 "latex": None,
                 "confidence": 0.92,
                 "stroke_corrections": sanitize_corrections(
                     parsed.get("stroke_corrections", []), valid_ids
                 ),
             }
-    except (urllib.error.URLError, KeyError, json.JSONDecodeError, TimeoutError):
+    except (urllib.error.URLError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
+        print(f"[caligraph-ai-daemon] Gemini fallback: {exc}", file=sys.stderr)
         return fallback_geometric_analysis(payload)
 
 
@@ -209,7 +227,11 @@ def main():
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        srv.bind(SOCK_PATH)
+        old_umask = os.umask(0o077)
+        try:
+            srv.bind(SOCK_PATH)
+        finally:
+            os.umask(old_umask)
         os.chmod(SOCK_PATH, 0o600)
         srv.listen(8)
         print(f"[caligraph-ai-daemon] Listening on {SOCK_PATH} (0600)", flush=True)

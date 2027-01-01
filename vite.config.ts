@@ -67,43 +67,43 @@ export default defineConfig(() => {
           runtimeCaching: [
             {
               urlPattern: /\/ort\/ort-wasm-simd-threaded(?:\.(?:asyncify|jspi))?\.(?:mjs|wasm)(?:\?.*)?$/i,
-              handler: 'CacheFirst',
+              handler: 'StaleWhileRevalidate',
               options: {
                 cacheName: 'ort-wasm-runtime-cache',
                 expiration: {
                   maxEntries: 8,
-                  maxAgeSeconds: 60 * 60 * 24 * 90,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
             {
               urlPattern: /\/assets\/(?:pdf\.worker\.min|localOcr\.worker|exportMedia|html2canvas|RustSourcesView).*\.(?:js|mjs)$/i,
-              handler: 'CacheFirst',
+              handler: 'StaleWhileRevalidate',
               options: {
                 cacheName: 'lazy-app-chunks-cache',
                 expiration: {
                   maxEntries: 12,
-                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-              handler: 'CacheFirst',
+              handler: 'StaleWhileRevalidate',
               options: {
                 cacheName: 'google-fonts-cache',
                 expiration: {
                   maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
@@ -114,10 +114,10 @@ export default defineConfig(() => {
                 cacheName: 'gstatic-fonts-cache',
                 expiration: {
                   maxEntries: 20,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                  maxAgeSeconds: 60 * 60 * 24 * 180,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
@@ -147,6 +147,20 @@ export default defineConfig(() => {
           if (fs.existsSync(internalUploadsDir)) {
             fs.rmSync(internalUploadsDir, { recursive: true, force: true });
           }
+        },
+      },
+      {
+        name: 'block-internal-uploads-dev',
+        apply: 'serve',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            if (req.url?.startsWith('/assets/aistudio/')) {
+              res.statusCode = 404;
+              res.end('Not Found');
+              return;
+            }
+            next();
+          });
         },
       },
     ],

@@ -127,12 +127,26 @@ pub fn encode_xopp_gzip(strokes: &[ExportStroke], bg: CanvasBackground) -> io::R
     encoder.finish()
 }
 
+const MAX_XOPP_XML_BYTES: u64 = 32 * 1024 * 1024;
+
 pub fn decode_xopp_bytes(bytes: &[u8]) -> io::Result<String> {
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut xml = String::new();
-        decoder.read_to_string(&mut xml)?;
-        Ok(xml)
+        let mut decoder = GzDecoder::new(bytes).take(MAX_XOPP_XML_BYTES + 1);
+        let mut buf = Vec::new();
+        decoder.read_to_end(&mut buf)?;
+        if (buf.len() as u64) > MAX_XOPP_XML_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "File .xopp decompresso troppo grande (limite 32 MB).",
+            ));
+        }
+        String::from_utf8(buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    } else if (bytes.len() as u64) > MAX_XOPP_XML_BYTES {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "File .xopp troppo grande (limite 32 MB).",
+        ))
     } else {
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }

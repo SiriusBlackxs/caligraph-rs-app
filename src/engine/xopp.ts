@@ -150,6 +150,7 @@ function buildXoppPageXml(
       s.displayPoints.length > 0 &&
       !(
         hideReplaced &&
+        s.tool !== 'highlighter' &&
         (replacedStrokeIds.has(s.id) ||
           (s.autoSpawned && s.clusterId !== undefined && replacedClusterIds.has(s.clusterId)))
       ),

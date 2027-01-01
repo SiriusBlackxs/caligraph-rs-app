@@ -2079,7 +2079,7 @@ function beautifyClusterInternal(
             const gapAB = b.bx0 - a.bx1;
             const gapBC = c.bx0 - b.bx1;
             const yOvAB = Math.min(a.by1, b.by1) - Math.max(a.by0, b.by0);
-            const yOvBC = Math.min(b.by1, c.by1) - Math.max(b.by0, b.by0);
+            const yOvBC = Math.min(b.by1, c.by1) - Math.max(b.by0, c.by0);
             const combW = Math.max(a.bx1, b.bx1, c.bx1) - a.bx0;
             const combH = Math.max(a.by1, b.by1, c.by1) - Math.min(a.by0, b.by0);
             if (

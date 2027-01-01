@@ -46,6 +46,7 @@ const CSP_DIRECTIVES = [
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
+  "form-action 'self'",
 ].join("; ");
 
 const ALLOWED_HOSTS = new Set(
@@ -128,8 +129,11 @@ async function startServer() {
   ): Promise<string> {
     const cacheKey = `${fileName}.${stat.size}.${Math.floor(stat.mtimeMs)}.gz`;
     const cachePath = path.join(ORT_GZIP_CACHE_DIR, cacheKey);
-    if (fs.existsSync(cachePath)) {
+    try {
+      await fs.promises.access(cachePath, fs.constants.R_OK);
       return cachePath;
+    } catch {
+      // Cache miss -> compress asynchronously below
     }
     const existing = inFlightGzip.get(cacheKey);
     if (existing) return existing;
@@ -163,7 +167,7 @@ async function startServer() {
     }
     const resolvedOrtDir = path.resolve(ORT_DIST_DIR);
     const targetPath = path.resolve(resolvedOrtDir, fileName);
-    if (!targetPath.startsWith(resolvedOrtDir + path.sep) || !fs.existsSync(targetPath)) {
+    if (!targetPath.startsWith(resolvedOrtDir + path.sep)) {
       res.status(404).end();
       return;
     }
@@ -177,13 +181,17 @@ async function startServer() {
     const acceptEncoding = req.get("accept-encoding") ?? "";
     const wantsGzip = /\bgzip\b/i.test(acceptEncoding);
     const etag = `"ort-${stat.size}-${Math.floor(stat.mtimeMs)}${wantsGzip ? "-gz" : ""}"`;
+    const hasVersionTag = typeof req.query.v === "string" && req.query.v.trim().length > 0;
 
     res.setHeader(
       "Content-Type",
       fileName.endsWith(".wasm") ? "application/wasm" : "text/javascript; charset=utf-8",
     );
     res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
-    res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+    res.setHeader(
+      "Cache-Control",
+      hasVersionTag ? "public, max-age=31536000, immutable" : "public, max-age=0, must-revalidate",
+    );
     res.setHeader("Vary", "Accept-Encoding");
     res.setHeader("ETag", etag);
 
@@ -255,10 +263,15 @@ async function startServer() {
         .split(",")[0]
         .trim()
         .toLowerCase();
+      const hostPortMatch = /^([a-zA-Z0-9.-]+)(?::(\d{1,5}))?$/.exec(rawHost);
+      const validPort =
+        !hostPortMatch?.[2] ||
+        (Number(hostPortMatch[2]) >= 1 && Number(hostPortMatch[2]) <= 65535);
       if (
         rawHost &&
+        hostPortMatch &&
+        validPort &&
         ALLOWED_HOSTS.has(rawHost.toLowerCase()) &&
-        /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) &&
         (rawProto === "http" || rawProto === "https")
       ) {
         return `${rawProto}://${rawHost}`;
@@ -266,15 +279,22 @@ async function startServer() {
       return "";
     };
 
+    const renderedIndexCache = new Map<string, string>();
     const renderIndexWithOrigin = (req: express.Request): string => {
       if (!rawIndexHtml) return "";
       const origin = resolveSafeOrigin(req);
       if (!origin) return rawIndexHtml;
+      const cached = renderedIndexCache.get(origin);
+      if (cached !== undefined) return cached;
       const safeOrigin = escapeHtmlAttr(origin);
       const canonicalTag = `    <link rel="canonical" href="${safeOrigin}/" />\n    <meta property="og:url" content="${safeOrigin}/" />`;
-      return rawIndexHtml
+      const rendered = rawIndexHtml
         .replace(/content="\/og-image\.jpg"/g, () => `content="${safeOrigin}/og-image.jpg"`)
         .replace("</head>", () => `${canonicalTag}\n  </head>`);
+      if (renderedIndexCache.size < 32) {
+        renderedIndexCache.set(origin, rendered);
+      }
+      return rendered;
     };
 
     const sendHtml = (req: express.Request, res: express.Response) => {
@@ -314,9 +334,16 @@ async function startServer() {
       }),
     );
 
+    const STATIC_ASSET_EXT_RE =
+      /\.(?:js|mjs|css|map|wasm|onnx|png|jpe?g|svg|gif|ico|webp|woff2?|ttf|json|webmanifest|txt)$/i;
+
     app.get("*", (req, res) => {
       if (req.path.startsWith("/api/")) {
         res.status(404).json({ error: "Endpoint API non trovato." });
+        return;
+      }
+      if (STATIC_ASSET_EXT_RE.test(req.path)) {
+        res.status(404).type("text").send("Not Found");
         return;
       }
       sendHtml(req, res);

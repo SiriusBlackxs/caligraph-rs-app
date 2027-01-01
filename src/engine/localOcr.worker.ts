@@ -12,19 +12,27 @@ import {
   env,
 } from '@huggingface/transformers';
 import {
+  InferenceSession,
+  Tensor as OrtTensor,
+  env as ortEnv,
+} from 'onnxruntime-web';
+import {
   encodeVisionInputs,
   expandImagePlaceholderTokens,
   type OcrPixelImage,
 } from './visionEncode';
 import { isNaNLogitCorruption } from './latexFormat';
 import {
+  PPOCR_LATIN_FILES,
   RECOGNITION_ENGINE_MAP,
   applyGeneratedOnlyLoopGuard,
   buildOrtWasmPaths,
+  buildPpOcrVocab,
   collectValidCachedModelUrls,
   computeOrtNumThreads,
   createTokenStreamCounter,
   decodeBase64DataUrl,
+  decodeCtcGreedy,
   findCachedDtypeForEngine,
   formatOrtDiagnosticSnippet,
   formatRecognizePhaseLabel,
@@ -62,6 +70,7 @@ interface RecognizeMessage {
   requestId: number;
   engineId: LocalEngineId;
   language: 'it' | 'en';
+  maxNewTokens?: number;
   pixels?: PixelPayload;
   imageDataUrl?: string;
 }
@@ -105,14 +114,18 @@ interface LoadedModel {
   modelId: string;
   dtype: 'fp16' | 'q4' | 'q4f16';
   device: 'webgpu' | 'wasm';
-  processor: Awaited<ReturnType<typeof AutoProcessor.from_pretrained>>;
+  processor?: Awaited<ReturnType<typeof AutoProcessor.from_pretrained>>;
   tokenizer?: Awaited<ReturnType<typeof AutoTokenizer.from_pretrained>>;
-  model: {
+  model?: {
     generate: (args: Record<string, unknown>) => Promise<unknown>;
     dispose?: () => Promise<unknown>;
     generation_config?: { eos_token_id?: unknown };
     config?: { eos_token_id?: unknown; text_config?: { eos_token_id?: unknown } };
   };
+  ppocrSession?: InferenceSession;
+  ppocrVocab?: string[];
+  ppocrInputName?: string;
+  ppocrOutputName?: string;
 }
 
 class GeneratedOnlyLoopGuardProcessor extends LogitsProcessor {
@@ -262,21 +275,28 @@ function configureWasmRuntime(mode: 'webgpu' | 'wasm') {
     | undefined;
   if (!onnxEnv?.wasm) return;
   const canThread = typeof self !== 'undefined' && Boolean(self.crossOriginIsolated);
-  // WebGPU runs model compute on GPU shaders; keeping WASM at 1 thread avoids spawning
-  // idle pthread pools and contention during GPU session initialization.
-  onnxEnv.wasm.numThreads =
+  const numThreads =
     mode === 'webgpu'
       ? 1
       : computeOrtNumThreads(
           canThread,
           typeof self !== 'undefined' ? self.navigator?.hardwareConcurrency : undefined,
         );
-  const ortVer = onnxEnv.versions?.web;
+  // WebGPU runs model compute on GPU shaders; keeping WASM at 1 thread avoids spawning
+  // idle pthread pools and contention during GPU session initialization.
+  onnxEnv.wasm.numThreads = numThreads;
+  ortEnv.wasm.proxy = false;
+  ortEnv.wasm.simd = true;
+  ortEnv.wasm.numThreads = numThreads;
+
+  const ortVer = onnxEnv.versions?.web ?? ortEnv.versions?.web;
   if (!ortVer) return;
   const origin =
     typeof self !== 'undefined' && self.location?.origin ? self.location.origin : '';
   const useJspi = mode === 'webgpu' && supportsWasmJspi();
-  onnxEnv.wasm.wasmPaths = buildOrtWasmPaths(mode, ortVer, origin, useJspi);
+  const wasmPaths = buildOrtWasmPaths(mode, ortVer, origin, useJspi);
+  onnxEnv.wasm.wasmPaths = wasmPaths;
+  ortEnv.wasm.wasmPaths = wasmPaths;
 }
 
 async function configureEnvironment() {
@@ -382,7 +402,9 @@ async function disposeLoadedModel() {
   if (!current) return;
   loadedModel = null;
   try {
-    if (typeof current.model.dispose === 'function') {
+    if (current.ppocrSession) {
+      await current.ppocrSession.release();
+    } else if (current.model && typeof current.model.dispose === 'function') {
       await current.model.dispose();
     }
   } catch {
@@ -681,11 +703,13 @@ async function handleLoad(msg: LoadMessage) {
     throw new Error(`Modello non configurato per ${meta.label}.`);
   }
 
-  // Already loaded on the right backend
+  // Already loaded on the right backend (also verify dtype if not PP-OCRv5)
+  const expectedDevice = preferCpu ? 'wasm' : workerMode;
   if (
     loadedModel &&
     loadedModel.engineId === engineId &&
-    loadedModel.device === workerMode
+    loadedModel.device === expectedDevice &&
+    (engineId === 'ppocr' || expectedDevice === 'webgpu' || loadedModel.dtype === getEngineDtype(engineId, false))
   ) {
     const isCached = await isModelCached(engineId, loadedModel.dtype);
     post({ type: 'loaded', requestId, engineId, device: loadedModel.device, isCached }, sessionId);
@@ -725,6 +749,169 @@ async function handleLoad(msg: LoadMessage) {
 
   configureWasmRuntime(targetDevice);
 
+  if (engineId === 'ppocr') {
+    const ppTargetDevice: 'wasm' = 'wasm';
+    configureWasmRuntime(ppTargetDevice);
+    const cache =
+      cacheSupported && typeof caches !== 'undefined'
+        ? await caches.open('transformers-cache').catch(() => null)
+        : null;
+
+    const loadCachedBytes = async (
+      url: string,
+      contentType: string,
+      expectedBytes: number,
+      emitProgress: boolean,
+    ): Promise<Uint8Array> => {
+      if (cache) {
+        try {
+          const hit = await cache.match(url);
+          if (hit && hit.ok) {
+            const ct = (hit.headers.get('content-type') ?? '').toLowerCase();
+            if (!ct.startsWith('text/html')) {
+              const cachedBuf = new Uint8Array(await hit.arrayBuffer());
+              if (cachedBuf.byteLength >= (emitProgress ? 1024 : 16)) {
+                return cachedBuf;
+              }
+            }
+          }
+        } catch {
+          // Proceed to network fetch
+        }
+      }
+
+      if (emitProgress) {
+        post(
+          {
+            type: 'progress',
+            requestId,
+            engineId,
+            progress: 5,
+            statusText: 'Preparazione download…',
+          },
+          sessionId,
+        );
+      }
+
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Download fallito (HTTP ${res.status}).`);
+      }
+      const totalHeader = Number.parseInt(res.headers.get('content-length') ?? '', 10);
+      const total = Number.isFinite(totalHeader) && totalHeader > 0 ? totalHeader : expectedBytes;
+
+      let bytes: Uint8Array;
+      if (emitProgress && res.body) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let loaded = 0;
+        let lastEmit = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+            loaded += value.byteLength;
+            const now = Date.now();
+            if (now - lastEmit >= 100) {
+              lastEmit = now;
+              const pct = Math.min(96, Math.round((loaded / Math.max(1, total)) * 100));
+              const loadedMb = (loaded / 1_000_000).toFixed(1).replace('.', ',');
+              const totalMb = (total / 1_000_000).toFixed(1).replace('.', ',');
+              post(
+                {
+                  type: 'progress',
+                  requestId,
+                  engineId,
+                  progress: pct,
+                  statusText: `Download… ${loadedMb}/${totalMb} MB`,
+                },
+                sessionId,
+              );
+            }
+          }
+        }
+        bytes = new Uint8Array(loaded);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      } else {
+        bytes = new Uint8Array(await res.arrayBuffer());
+      }
+
+      if (bytes.byteLength < (emitProgress ? 1024 : 16)) {
+        throw new Error('File del modello incompleto.');
+      }
+
+      if (cache) {
+        try {
+          await cache.put(
+            url,
+            new Response(bytes.slice().buffer as ArrayBuffer, {
+              status: 200,
+              headers: {
+                'content-type': contentType,
+                'content-length': String(bytes.byteLength),
+              },
+            }),
+          );
+        } catch {
+          // Best-effort cache write (e.g. private browsing quota)
+        }
+      }
+
+      return bytes;
+    };
+
+    const [modelBytes, dictBytes] = await Promise.all([
+      loadCachedBytes(
+        PPOCR_LATIN_FILES.modelUrl,
+        'application/octet-stream',
+        PPOCR_LATIN_FILES.expectedBytes,
+        true,
+      ),
+      loadCachedBytes(PPOCR_LATIN_FILES.dictUrl, 'text/plain; charset=utf-8', 1634, false),
+    ]);
+
+    post(
+      {
+        type: 'progress',
+        requestId,
+        engineId,
+        progress: 98,
+        statusText: 'Avvio motore…',
+      },
+      sessionId,
+    );
+
+    const dictText = new TextDecoder('utf-8').decode(dictBytes);
+    const vocab = buildPpOcrVocab(dictText);
+    const session = await InferenceSession.create(modelBytes, {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all',
+    });
+
+    const inputName = session.inputNames[0] ?? PPOCR_LATIN_FILES.inputName;
+    const outputName = session.outputNames[0] ?? PPOCR_LATIN_FILES.outputName;
+
+    loadedModel = {
+      engineId,
+      modelId,
+      dtype: 'q4',
+      device: ppTargetDevice,
+      ppocrSession: session,
+      ppocrVocab: vocab,
+      ppocrInputName: inputName,
+      ppocrOutputName: outputName,
+    };
+
+    const isCached = await isModelCached(engineId, 'q4');
+    post({ type: 'loaded', requestId, engineId, device: ppTargetDevice, isCached }, sessionId);
+    return;
+  }
+
   const tracker = createProgressTracker(
     sessionId,
     engineId,
@@ -734,15 +921,17 @@ async function handleLoad(msg: LoadMessage) {
   let timedOut = false;
 
   const loadWork = (async () => {
-    const processor = await AutoProcessor.from_pretrained(modelId, {
-      progress_callback: tracker.callback as never,
-    });
     const isEncDec = engineId === 'texteller';
-    const tokenizer = isEncDec
-      ? await AutoTokenizer.from_pretrained(modelId, {
-          progress_callback: tracker.callback as never,
-        })
-      : undefined;
+    const [processor, tokenizer] = await Promise.all([
+      AutoProcessor.from_pretrained(modelId, {
+        progress_callback: tracker.callback as never,
+      }),
+      isEncDec
+        ? AutoTokenizer.from_pretrained(modelId, {
+            progress_callback: tracker.callback as never,
+          })
+        : Promise.resolve(undefined),
+    ]);
     normalizeImageProcessorConfig(
       (processor as { image_processor?: Record<string, unknown> }).image_processor,
       engineId,
@@ -779,6 +968,7 @@ async function handleLoad(msg: LoadMessage) {
       } catch {
         // Best-effort cleanup
       }
+      throw new Error(`L'avvio di ${meta.label} è stato interrotto dopo il timeout.`);
     }
     return {
       processor,
@@ -831,7 +1021,11 @@ async function handleRecognize(msg: RecognizeMessage) {
 
   const meta = RECOGNITION_ENGINE_MAP[engineId];
   const isMathOnly = Boolean(meta.isMathOnly);
-  const maxNewTokens = meta.maxNewTokens ?? 96;
+  const metaMaxTokens = meta.maxNewTokens ?? 96;
+  const maxNewTokens =
+    typeof msg.maxNewTokens === 'number' && Number.isFinite(msg.maxNewTokens)
+      ? Math.max(8, Math.min(metaMaxTokens, Math.round(msg.maxNewTokens)))
+      : metaMaxTokens;
   const isEncDec = engineId === 'texteller';
   const t0 = Date.now();
 
@@ -876,18 +1070,72 @@ async function handleRecognize(msg: RecognizeMessage) {
       prevalidatedInkRatio: msg.pixels?.inkRatio,
     });
     const encMs = Date.now() - tEnc0;
+    if (encoded.kind === 'ppocr') {
+      const ppSession = entry.ppocrSession;
+      const ppVocab = entry.ppocrVocab;
+      if (!ppSession || !ppVocab) {
+        throw new Error('PP-OCRv5 non è ancora pronto.');
+      }
+      emitPhase('generate', 0);
+      const inputName = entry.ppocrInputName ?? PPOCR_LATIN_FILES.inputName;
+      const outputName = entry.ppocrOutputName ?? PPOCR_LATIN_FILES.outputName;
+      const inputTensor = new OrtTensor('float32', encoded.pixelValues, encoded.pixelDims);
+      const tInf0 = Date.now();
+      let outputs: InferenceSession.OnnxValueMapType | null = null;
+      try {
+        outputs = await ppSession.run({ [inputName]: inputTensor });
+        const outTensor = outputs[outputName];
+        if (!outTensor) {
+          throw new Error('Output PP-OCRv5 mancante.');
+        }
+        const dims = outTensor.dims;
+        const seqLen = Number(dims[1] ?? 0);
+        const numClasses = Number(dims[2] ?? 0);
+        const probs = outTensor.data as Float32Array;
+        emitPhase('decode', 0);
+        const decoded = decodeCtcGreedy(probs, seqLen, numClasses, ppVocab);
+        console.info(
+          `[localOcr worker] ppocr ${encoded.width}x${encoded.height} in ${Date.now() - tInf0}ms (enc ${encMs}ms, conf ${decoded.confidence.toFixed(2)})`,
+        );
+        if (cancelledIds.delete(requestId)) {
+          post({ type: 'recognized', requestId, engineId, text: '', elapsedMs: Date.now() - t0, cancelled: true }, sessionId);
+          return;
+        }
+        post(
+          {
+            type: 'recognized',
+            requestId,
+            engineId,
+            text: decoded.text,
+            elapsedMs: Date.now() - t0,
+          },
+          sessionId,
+        );
+        return;
+      } finally {
+        disposeTensorSafe(inputTensor);
+        if (outputs) {
+          for (const val of Object.values(outputs)) {
+            disposeTensorSafe(val);
+          }
+        }
+      }
+    }
+
     if (encoded.kind === 'texteller') {
       inputs = {
         pixel_values: new Tensor('float32', encoded.pixelValues, encoded.pixelDims),
       };
     } else if (encoded.kind === 'qwen35' || encoded.kind === 'lighton4b') {
+      const processor = entry.processor;
+      if (!processor) throw new Error('Processor del modello non disponibile.');
       const isLighton4b = encoded.kind === 'lighton4b';
       const label = isLighton4b ? 'LightOnOCR-3 4B' : 'Qwen3.5-2B';
       const rawPrompt = getCachedRawPrompt(
-        entry.processor as object,
+        processor as object,
         isLighton4b ? 'lighton4b' : `qwen35:${language}`,
         () => {
-          const applyTemplate = entry.processor.apply_chat_template as unknown as (
+          const applyTemplate = processor.apply_chat_template as unknown as (
             msgs: unknown,
             opts: Record<string, unknown>,
           ) => unknown;
@@ -901,7 +1149,7 @@ async function handleRecognize(msg: RecognizeMessage) {
                 },
               ];
           return applyTemplate.call(
-            entry.processor,
+            processor,
             [{ role: 'user', content }],
             {
               tokenize: false,
@@ -913,7 +1161,7 @@ async function handleRecognize(msg: RecognizeMessage) {
         `Impossibile costruire il prompt ${label}.`,
       );
       const procTokenizer = (
-        entry.processor as {
+        processor as {
           tokenizer?: (text: string[]) => Record<string, unknown>;
         }
       ).tokenizer;
@@ -921,7 +1169,7 @@ async function handleRecognize(msg: RecognizeMessage) {
         throw new Error('Tokenizer del modello non disponibile.');
       }
       const textInputs = getCachedTextInputs(
-        entry.processor as object,
+        processor as object,
         procTokenizer,
         `${encoded.kind}:${isLighton4b ? 'fixed' : language}:${encoded.numImageTokens}`,
         () => expandImagePlaceholderTokens(encoded.kind, rawPrompt, encoded.numImageTokens),
@@ -932,11 +1180,13 @@ async function handleRecognize(msg: RecognizeMessage) {
         image_grid_thw: new Tensor('int64', encoded.imageGridThw, encoded.imageGridThwDims),
       };
     } else if (encoded.kind === 'lfm') {
+      const processor = entry.processor;
+      if (!processor) throw new Error('Processor del modello non disponibile.');
       const rawPrompt = getCachedRawPrompt(
-        entry.processor as object,
+        processor as object,
         `lfm:${language}`,
         () =>
-          entry.processor.apply_chat_template(
+          processor.apply_chat_template(
             [
               {
                 role: 'user',
@@ -957,7 +1207,7 @@ async function handleRecognize(msg: RecognizeMessage) {
         'Impossibile costruire il prompt del modello.',
       );
       const procTokenizer = (
-        entry.processor as {
+        processor as {
           tokenizer?: (text: string[]) => Record<string, unknown>;
         }
       ).tokenizer;
@@ -965,7 +1215,7 @@ async function handleRecognize(msg: RecognizeMessage) {
         throw new Error('Tokenizer del modello non disponibile.');
       }
       const textInputs = getCachedTextInputs(
-        entry.processor as object,
+        processor as object,
         procTokenizer,
         `lfm:${language}:${encoded.numImageTokens}`,
         () => expandImagePlaceholderTokens('lfm', rawPrompt, encoded.numImageTokens),
@@ -999,11 +1249,15 @@ async function handleRecognize(msg: RecognizeMessage) {
     const promptLength = isEncDec
       ? 0
       : ((inputs as { input_ids?: { dims?: number[] } }).input_ids?.dims?.[1] ?? 0);
+    const model = entry.model;
+    if (!model) {
+      throw new Error(`${RECOGNITION_ENGINE_MAP[engineId].label} non è ancora pronto.`);
+    }
     const eosIds = mergeEosTokenIds(
       engineId,
-      entry.model.generation_config?.eos_token_id,
-      entry.model.config?.eos_token_id,
-      entry.model.config?.text_config?.eos_token_id,
+      model.generation_config?.eos_token_id,
+      model.config?.eos_token_id,
+      model.config?.text_config?.eos_token_id,
       entry.tokenizer?.eos_token_id,
       (entry.processor as { tokenizer?: { eos_token_id?: unknown } })?.tokenizer?.eos_token_id,
     );
@@ -1045,7 +1299,7 @@ async function handleRecognize(msg: RecognizeMessage) {
     );
 
     console.info(`[localOcr worker] ${engineId} generate start (${entry.device}, max=${maxNewTokens})`);
-    generated = await entry.model.generate({
+    generated = await model.generate({
       ...inputs,
       max_new_tokens: maxNewTokens,
       do_sample: false,
@@ -1085,6 +1339,9 @@ async function handleRecognize(msg: RecognizeMessage) {
         ? sliceable.slice(null, [promptLength, null])
         : generated;
     const decoder = isEncDec && entry.tokenizer ? entry.tokenizer : entry.processor;
+    if (!decoder) {
+      throw new Error('Decoder del modello non disponibile.');
+    }
     const decoded = decoder.batch_decode(trimmed as never, { skip_special_tokens: true });
     const text = Array.isArray(decoded) ? String(decoded[0] ?? '') : '';
 
@@ -1167,9 +1424,6 @@ async function handleRecognize(msg: RecognizeMessage) {
 self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
   const msg = event.data;
   if (!msg || typeof msg.type !== 'string') return;
-  if (typeof msg.sessionId === 'number') {
-    activeSessionId = msg.sessionId;
-  }
 
   if (msg.type === 'ping') {
     post({ type: 'pong', pingId: msg.pingId }, msg.sessionId);
@@ -1188,7 +1442,24 @@ self.addEventListener('message', (event: MessageEvent<WorkerInbound>) => {
     return;
   }
 
-  if (!isValidLocalEngineId(msg.engineId)) return;
+  if (typeof msg.sessionId === 'number' && msg.sessionId >= activeSessionId) {
+    activeSessionId = msg.sessionId;
+  }
+
+  if (!isValidLocalEngineId(msg.engineId)) {
+    if ('requestId' in msg && typeof msg.requestId === 'number') {
+      post(
+        {
+          type: 'error',
+          requestId: msg.requestId,
+          engineId: msg.engineId,
+          error: 'Motore di riconoscimento non valido.',
+        },
+        msg.sessionId,
+      );
+    }
+    return;
+  }
 
   if (msg.type === 'unload') {
     if (activeStoppingCriteria && loadedModel?.engineId === msg.engineId) {

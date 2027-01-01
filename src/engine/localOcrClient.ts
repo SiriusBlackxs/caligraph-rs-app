@@ -17,6 +17,7 @@ import {
   isValidLocalEngineId,
   isWebGpuSupported,
   resolveDefaultPreferCpu,
+  shouldProbeWebGpuOnPlatform,
   urlMatchesModelId,
   type LocalEngineId,
   type LocalEngineState,
@@ -25,6 +26,8 @@ import {
 import type { StrokePoint } from './types';
 import {
   computeVisionCanvasLayout,
+  planHorizontalOcrChunks,
+  stitchOverlappingOcrChunks,
   validatePixelImage,
   type OcrPixelImage,
 } from './visionEncode';
@@ -42,7 +45,7 @@ export interface OcrCanvasLayout {
 }
 
 export const LOCAL_RECOGNITION_TIMEOUT_MS = 45_000;
-const CANCEL_ABORT_GRACE_MS = 10_000;
+const CANCEL_ABORT_GRACE_MS = 4_000;
 const LOAD_IDLE_TIMEOUT_MS = 90_000;
 const LOAD_INIT_WEBGPU_TIMEOUT_MS = 45_000;
 
@@ -79,6 +82,8 @@ interface RecognizeJob {
   phase: RecognizePhase;
   tokens: number;
   isMathOnly: boolean;
+  clusterId?: number;
+  maxNewTokens?: number;
   timeoutId: ReturnType<typeof setTimeout> | null;
   resolve: (value: { text: string; elapsedMs: number }) => void;
   reject: (err: Error) => void;
@@ -100,9 +105,13 @@ function cleanupLegacyLightOnStorage(): void {
 }
 
 function readEnginePreferCpu(engineId: LocalEngineId): boolean {
+  if (engineId === 'ppocr') return true;
   cleanupLegacyLightOnStorage();
   return resolveDefaultPreferCpu(
     readStorageItem(`${ENGINE_PREFER_CPU_STORAGE_PREFIX}${engineId}`),
+    undefined,
+    undefined,
+    readSessionWebGpuProbe(),
   );
 }
 
@@ -148,26 +157,181 @@ async function clearModelCacheOnMainThread(engineId: LocalEngineId): Promise<voi
   }
 }
 
+const WEBGPU_PROBE_SESSION_KEY = 'caligraph.webgpuProbe.v1';
+const WEBGPU_PROBE_TIMEOUT_MS = 2500;
+let cachedProbeResult: 'gpu' | 'cpu' | null = null;
 let webGpuAdapterPromise: Promise<boolean> | null = null;
+
+function readSessionWebGpuProbe(): 'gpu' | 'cpu' | null {
+  if (cachedProbeResult) return cachedProbeResult;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const val = sessionStorage.getItem(WEBGPU_PROBE_SESSION_KEY);
+      if (val === 'gpu' || val === 'cpu') {
+        cachedProbeResult = val;
+        return val;
+      }
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+  return null;
+}
+
+function writeSessionWebGpuProbe(result: 'gpu' | 'cpu'): void {
+  cachedProbeResult = result;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(WEBGPU_PROBE_SESSION_KEY, result);
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
+interface MinimalGpuDevice {
+  lost?: Promise<{ reason?: string; message?: string }>;
+  createBuffer?: (desc: { size: number; usage: number }) => {
+    destroy?: () => void;
+    mapAsync?: (mode: number) => Promise<void>;
+    getMappedRange?: () => ArrayBuffer;
+    unmap?: () => void;
+  };
+  createShaderModule?: (desc: { code: string }) => unknown;
+  createComputePipeline?: (desc: unknown) => {
+    getBindGroupLayout: (idx: number) => unknown;
+  };
+  createBindGroup?: (desc: unknown) => unknown;
+  createCommandEncoder?: () => {
+    beginComputePass: () => {
+      setPipeline: (p: unknown) => void;
+      setBindGroup: (idx: number, bg: unknown) => void;
+      dispatchWorkgroups: (x: number) => void;
+      end: () => void;
+    };
+    copyBufferToBuffer: (
+      src: unknown,
+      srcOffset: number,
+      dst: unknown,
+      dstOffset: number,
+      size: number,
+    ) => void;
+    finish: () => unknown;
+  };
+  queue?: {
+    submit: (cmds: unknown[]) => void;
+  };
+  destroy?: () => void;
+}
+
+/**
+ * Runs a fast, self-contained 1-invocation WGSL compute micro-shader with a short
+ * timeout so experimental platforms (e.g. desktop Linux) auto-enable WebGPU when
+ * the hardware driver truly works, and fall back cleanly to CPU WASM otherwise.
+ */
 function hasUsableWebGpuAdapter(): Promise<boolean> {
   if (!isWebGpuSupported()) return Promise.resolve(false);
+  const existing = readSessionWebGpuProbe();
+  if (existing !== null) return Promise.resolve(existing === 'gpu');
   if (!webGpuAdapterPromise) {
     webGpuAdapterPromise = (async () => {
-      try {
+      let device: MinimalGpuDevice | null = null;
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      const runProbe = async (): Promise<boolean> => {
         const gpu = (
-          navigator as Navigator & {
-            gpu?: { requestAdapter?: () => Promise<unknown | null> };
+          navigator as unknown as {
+            gpu?: {
+              requestAdapter?: () => Promise<unknown | null>;
+            };
           }
         ).gpu;
         const adapter = (await gpu?.requestAdapter?.()) as
-          | { isFallbackAdapter?: boolean; info?: { isFallbackAdapter?: boolean } }
+          | {
+              isFallbackAdapter?: boolean;
+              info?: { isFallbackAdapter?: boolean };
+              requestDevice?: () => Promise<unknown>;
+            }
           | null
           | undefined;
         if (!adapter) return false;
         if (adapter.isFallbackAdapter || adapter.info?.isFallbackAdapter) return false;
-        return true;
+        if (typeof adapter.requestDevice !== 'function') return true;
+        device = (await adapter.requestDevice()) as MinimalGpuDevice | null;
+        if (
+          !device ||
+          typeof device.createBuffer !== 'function' ||
+          typeof device.createShaderModule !== 'function' ||
+          typeof device.createComputePipeline !== 'function' ||
+          typeof device.createBindGroup !== 'function' ||
+          typeof device.createCommandEncoder !== 'function' ||
+          !device.queue
+        ) {
+          return Boolean(device);
+        }
+        let deviceLost = false;
+        device.lost?.then(() => {
+          deviceLost = true;
+        }).catch(() => {
+          deviceLost = true;
+        });
+
+        const STORAGE = 0x0080;
+        const COPY_SRC = 0x0004;
+        const COPY_DST = 0x0008;
+        const MAP_READ = 0x0001;
+
+        const outBuf = device.createBuffer({ size: 4, usage: STORAGE | COPY_SRC });
+        const stageBuf = device.createBuffer({ size: 4, usage: MAP_READ | COPY_DST });
+        try {
+          const module = device.createShaderModule({
+            code: '@group(0) @binding(0) var<storage, read_write> out: array<u32>; @compute @workgroup_size(1) fn main() { out[0] = 42u; }',
+          });
+          const pipeline = device.createComputePipeline({
+            layout: 'auto',
+            compute: { module, entryPoint: 'main' },
+          });
+          const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: outBuf } }],
+          });
+          const encoder = device.createCommandEncoder();
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, bindGroup);
+          pass.dispatchWorkgroups(1);
+          pass.end();
+          encoder.copyBufferToBuffer(outBuf, 0, stageBuf, 0, 4);
+          device.queue.submit([encoder.finish()]);
+          if (typeof stageBuf.mapAsync !== 'function' || typeof stageBuf.getMappedRange !== 'function') {
+            return !deviceLost;
+          }
+          await stageBuf.mapAsync(1 /* MAP_READ */);
+          const result = new Uint32Array(stageBuf.getMappedRange())[0];
+          stageBuf.unmap?.();
+          return !deviceLost && result === 42;
+        } finally {
+          outBuf.destroy?.();
+          stageBuf.destroy?.();
+        }
+      };
+
+      try {
+        const timeoutPromise = new Promise<boolean>((resolve) => {
+          timerId = setTimeout(() => resolve(false), WEBGPU_PROBE_TIMEOUT_MS);
+        });
+        const ok = await Promise.race([runProbe(), timeoutPromise]);
+        writeSessionWebGpuProbe(ok ? 'gpu' : 'cpu');
+        return ok;
       } catch {
+        writeSessionWebGpuProbe('cpu');
         return false;
+      } finally {
+        if (timerId !== null) clearTimeout(timerId);
+        try {
+          (device as MinimalGpuDevice | null)?.destroy?.();
+        } catch {
+          // Ignore driver teardown errors
+        }
       }
     })();
   }
@@ -192,6 +356,7 @@ function makeDefaultStateForEngine(engineId: LocalEngineId): LocalEngineState {
 
 function createInitialStates(): LocalEngineStates {
   return {
+    ppocr: makeDefaultStateForEngine('ppocr'),
     lfm: makeDefaultStateForEngine('lfm'),
     qwen35: makeDefaultStateForEngine('qwen35'),
     lighton4b: makeDefaultStateForEngine('lighton4b'),
@@ -201,6 +366,7 @@ function createInitialStates(): LocalEngineStates {
 
 function cloneStates(src: LocalEngineStates): LocalEngineStates {
   return {
+    ppocr: { ...src.ppocr },
     lfm: { ...src.lfm },
     qwen35: { ...src.qwen35 },
     lighton4b: { ...src.lighton4b },
@@ -282,7 +448,7 @@ function syncHeartbeat() {
       if (states[cur.engineId].statusText !== nextText) {
         updateEngineState(cur.engineId, { statusText: nextText });
       }
-    }, 1000);
+    }, 2000);
   } else if (!shouldRun && heartbeatTimer !== null) {
     globalThis.clearInterval(heartbeatTimer);
     heartbeatTimer = null;
@@ -449,15 +615,10 @@ function startRecognizeTimeout(job: RecognizeJob, session: WorkerSession) {
     syncHeartbeat();
 
     // Async WebGPU hangs still answer ping/pong, so always recycle the wedged worker
-    // and switch automatically to stable CPU mode instead of leaving activeRecognize stuck.
+    // and switch automatically to stable CPU mode, retrying the active job on CPU.
     if (session.mode === 'webgpu') {
-      settleRecognizeReject(
-        job,
-        new Error(
-          `Timeout WebGPU (${RECOGNITION_ENGINE_MAP[job.engineId].label}, ${phaseLabel}): passaggio automatico a CPU stabile.`,
-        ),
-      );
-      triggerCpuFallback(job.engineId, 'gpu_timeout', null, null);
+      activeRecognize = null;
+      triggerCpuFallback(job.engineId, 'gpu_timeout', null, job);
       return;
     }
 
@@ -522,6 +683,7 @@ function sendRecognizeToWorker(job: RecognizeJob, session: WorkerSession) {
           requestId: job.requestId,
           engineId: job.engineId,
           language: job.language,
+          ...(job.maxNewTokens !== undefined ? { maxNewTokens: job.maxNewTokens } : {}),
           pixels: {
             width,
             height,
@@ -538,6 +700,7 @@ function sendRecognizeToWorker(job: RecognizeJob, session: WorkerSession) {
         requestId: job.requestId,
         engineId: job.engineId,
         language: job.language,
+        ...(job.maxNewTokens !== undefined ? { maxNewTokens: job.maxNewTokens } : {}),
         imageDataUrl: job.imageDataUrl,
       });
     }
@@ -677,15 +840,16 @@ function triggerCpuFallback(
       if (originLoad) {
         originLoad.reject(err);
       }
+      const remaining: RecognizeJob[] = [];
       while (recognizeQueue.length > 0) {
         const q = recognizeQueue.shift()!;
         if (q.engineId === engineId) {
           settleRecognizeReject(q, err);
         } else {
-          recognizeQueue.unshift(q);
-          break;
+          remaining.push(q);
         }
       }
+      recognizeQueue.push(...remaining);
       syncHeartbeat();
     },
   };
@@ -1017,7 +1181,8 @@ async function probeCachedEnginesOnce() {
       }
     }
   } catch {
-    // Cache API may be unavailable in private/sandboxed contexts
+    // Allow retry if Cache API threw a transient error
+    cacheProbed = false;
   }
 }
 
@@ -1062,9 +1227,19 @@ export async function loadLocalEngine(
   if (states[engineId].status === 'unsupported') {
     throw new Error(states[engineId].error || 'Motore non supportato su questo dispositivo.');
   }
+  const rawStoredPref = readStorageItem(`${ENGINE_PREFER_CPU_STORAGE_PREFIX}${engineId}`);
+  const shouldAutoProbeLinux =
+    options?.preferCpu === undefined &&
+    sessionPreferCpu[engineId] === undefined &&
+    isWebGpuSupported() &&
+    shouldProbeWebGpuOnPlatform(rawStoredPref) &&
+    readSessionWebGpuProbe() === null;
+
   const preferCpu =
     !isWebGpuSupported() ||
-    (options?.preferCpu ?? sessionPreferCpu[engineId] ?? readEnginePreferCpu(engineId));
+    (shouldAutoProbeLinux
+      ? false
+      : (options?.preferCpu ?? sessionPreferCpu[engineId] ?? readEnginePreferCpu(engineId)));
   if (options?.preferCpu !== undefined) {
     sessionPreferCpu[engineId] = options.preferCpu;
     writeEnginePreferCpu(engineId, options.preferCpu);
@@ -1076,6 +1251,7 @@ export async function loadLocalEngine(
     if (options?.preferCpu === undefined || inFlightLoadPromise.preferCpu === preferCpu) {
       return inFlightLoadPromise.promise;
     }
+    loadGenerations[engineId] = (loadGenerations[engineId] ?? 0) + 1;
     terminateSession('Cambio modalità GPU/CPU durante il caricamento.');
     inFlightLoadPromise = null;
   }
@@ -1220,12 +1396,14 @@ export async function deactivateLocalEngine(engineId: LocalEngineId): Promise<vo
 }
 
 export async function unloadLocalEngine(engineId: LocalEngineId): Promise<void> {
-  loadGenerations[engineId] = (loadGenerations[engineId] ?? 0) + 1;
+  const unloadGen = (loadGenerations[engineId] ?? 0) + 1;
+  loadGenerations[engineId] = unloadGen;
   const session = workerSession;
   if (session && (session.loadedEngineId === engineId || states[engineId].status === 'loading')) {
     terminateSession('Caricamento annullato.');
   }
   await clearModelCacheOnMainThread(engineId);
+  if (loadGenerations[engineId] !== unloadGen) return;
   updateEngineState(engineId, makeDefaultStateForEngine(engineId));
 }
 
@@ -1419,6 +1597,7 @@ export async function recognizeWithLocalEngine(
   language: 'it' | 'en',
   signal?: AbortSignal,
   maxExpectedChars?: number,
+  options?: { clusterId?: number; maxNewTokens?: number },
 ): Promise<{
   text: string;
   rawText: string;
@@ -1453,6 +1632,8 @@ export async function recognizeWithLocalEngine(
       phase: 'image',
       tokens: 0,
       isMathOnly: isMathModel,
+      ...(options?.clusterId !== undefined ? { clusterId: options.clusterId } : {}),
+      ...(options?.maxNewTokens !== undefined ? { maxNewTokens: options.maxNewTokens } : {}),
       timeoutId: null,
       resolve,
       reject,
@@ -1508,6 +1689,20 @@ export async function recognizeWithLocalEngine(
     job.onAbort = onAbort;
     signal?.addEventListener('abort', onAbort, { once: true });
 
+    // Coalesce stale pending snapshots for the same clusterId so rapid strokes don't pile up
+    if (job.clusterId !== undefined) {
+      for (let i = recognizeQueue.length - 1; i >= 0; i--) {
+        const queued = recognizeQueue[i];
+        if (queued.engineId === job.engineId && queued.clusterId === job.clusterId) {
+          recognizeQueue.splice(i, 1);
+          queued.cancelled = true;
+          const supersededErr = new Error('Snapshot sostituito da un tratto più recente.');
+          supersededErr.name = 'AbortError';
+          settleRecognizeReject(queued, supersededErr);
+        }
+      }
+    }
+
     recognizeQueue.push(job);
     if (activeRecognize) {
       updateEngineState(activeRecognize.engineId, {
@@ -1532,5 +1727,84 @@ export async function recognizeWithLocalEngine(
     elapsedMs: res.elapsedMs ?? 0,
     isMathModel,
     ...(truncatedByLength ? { truncatedByLength: true } : {}),
+  };
+}
+
+/**
+ * Recognizes handwritten strokes with automatic horizontal overlap splitting
+ * when a wide line would otherwise lose vertical resolution (accents, i/j dots, descenders).
+ */
+export async function recognizeStrokesWithOverlapSplit(
+  engineId: LocalEngineId,
+  strokes: ReadonlyArray<{ points: readonly StrokePoint[] }>,
+  language: 'it' | 'en',
+  signal?: AbortSignal,
+  maxExpectedChars?: number,
+  options?: { clusterId?: number; maxNewTokens?: number },
+): Promise<{
+  text: string;
+  rawText: string;
+  elapsedMs: number;
+  isMathModel: boolean;
+  truncatedByLength?: boolean;
+  chunkCount: number;
+} | null> {
+  const device = getLocalEngineDevice(engineId);
+  const chunks = planHorizontalOcrChunks(strokes, engineId, device);
+  if (chunks.length <= 1) {
+    const pixelImage = renderStrokesForOcrPixels(strokes, engineId);
+    if (!pixelImage) return null;
+    const res = await recognizeWithLocalEngine(
+      engineId,
+      pixelImage,
+      language,
+      signal,
+      maxExpectedChars,
+      options,
+    );
+    return { ...res, chunkCount: 1 };
+  }
+
+  let totalElapsedMs = 0;
+  let isMathModel = Boolean(RECOGNITION_ENGINE_MAP[engineId].isMathOnly);
+  const chunkTexts: string[] = [];
+  const rawTexts: string[] = [];
+  let truncatedByLength = false;
+
+  for (let i = 0; i < chunks.length; i++) {
+    if (signal?.aborted) {
+      const abortErr = new Error('Richiesta annullata.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    const pixelImage = renderStrokesForOcrPixels(chunks[i], engineId);
+    if (!pixelImage) continue;
+    const chunkMaxChars =
+      typeof maxExpectedChars === 'number'
+        ? Math.max(48, Math.ceil((maxExpectedChars * 1.15) / chunks.length))
+        : undefined;
+    const chunkRes = await recognizeWithLocalEngine(
+      engineId,
+      pixelImage,
+      language,
+      signal,
+      chunkMaxChars,
+      options,
+    );
+    totalElapsedMs += chunkRes.elapsedMs;
+    isMathModel = chunkRes.isMathModel;
+    if (chunkRes.truncatedByLength) truncatedByLength = true;
+    if (chunkRes.text) chunkTexts.push(chunkRes.text);
+    if (chunkRes.rawText) rawTexts.push(chunkRes.rawText);
+  }
+
+  const stitched = stitchOverlappingOcrChunks(chunkTexts);
+  return {
+    text: stitched,
+    rawText: rawTexts.join(' | '),
+    elapsedMs: totalElapsedMs,
+    isMathModel,
+    ...(truncatedByLength ? { truncatedByLength: true } : {}),
+    chunkCount: chunks.length,
   };
 }

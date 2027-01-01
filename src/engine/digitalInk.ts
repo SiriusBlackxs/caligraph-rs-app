@@ -445,7 +445,7 @@ export function sanitizePlainText(raw: string): string {
     .trim();
 }
 
-const KNOWN_MIXED_CASE_RE = /^(?:LaTeX|TeX|iOS|macOS|iPadOS|tvOS|watchOS|eBPF|YouTube|LinkedIn|GitHub|WordPress|OpenAI|PostgreSQL|MySQL|GraphQL|JavaScript|TypeScript|FastAPI|PyTorch|TensorFlow)$/;
+const KNOWN_MIXED_CASE_RE = /^(?:LaTeX|TeX|iOS|macOS|iPadOS|tvOS|watchOS|eBPF|YouTube|LinkedIn|GitHub|WordPress|OpenAI|PostgreSQL|MySQL|GraphQL|JavaScript|TypeScript|FastAPI|PyTorch|TensorFlow|kHz|MHz|GHz|THz|dBm|dBA|dBV|mAh|kWh|MWh|mWs|NaCl|pH|mRNA|tRNA|cDNA|eV|keV|MeV|GeV|kPa|hPa|MPa|GPa|mL|dL|cL|kB|MB|GB|TB|KiB|MiB|GiB|mHz|mbar|mmHg|kOhm|MOhm)$/;
 const LEADING_SINGLE_PREFIX_CAMEL_RE = /^(?:i|e)[A-Z][a-zA-Z]{2,}$/;
 const MC_MAC_NAME_RE = /^(?:Mc|Mac)[A-Z][a-z]{2,}$/;
 const CLEAN_CAMEL_CASE_RE = /^\p{Lu}\p{Ll}+\p{Lu}\p{Ll}+$/u;

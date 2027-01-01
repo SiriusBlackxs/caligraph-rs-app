@@ -15,6 +15,9 @@ import historyRs from '../../rust-crate/caligraph-rs/src/history.rs?raw';
 import aiBridgeRs from '../../rust-crate/caligraph-rs/src/ai_bridge.rs?raw';
 import shapesRs from '../../rust-crate/caligraph-rs/src/shapes.rs?raw';
 import xoppRs from '../../rust-crate/caligraph-rs/src/xopp.rs?raw';
+import realSamplesTxt from '../../rust-crate/caligraph-rs/src/real_handwriting_samples.txt?raw';
+import otherSamplesTxt from '../../rust-crate/caligraph-rs/src/other_writer_samples.txt?raw';
+import otherUpperSamplesTxt from '../../rust-crate/caligraph-rs/src/other_writer_uppercase_samples.txt?raw';
 import aiDaemonPy from '../../rust-crate/caligraph-rs/ai-daemon/gemini_socket_bridge.py?raw';
 
 interface RustSourceFile {
@@ -48,5 +51,8 @@ export function buildRustCrateZip(): Uint8Array {
   for (const file of RUST_SOURCE_FILES) {
     entries[`caligraph-rs/${file.path}`] = strToU8(file.content);
   }
+  entries['caligraph-rs/src/real_handwriting_samples.txt'] = strToU8(realSamplesTxt);
+  entries['caligraph-rs/src/other_writer_samples.txt'] = strToU8(otherSamplesTxt);
+  entries['caligraph-rs/src/other_writer_uppercase_samples.txt'] = strToU8(otherUpperSamplesTxt);
   return zipSync(entries);
 }

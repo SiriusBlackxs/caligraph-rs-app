@@ -72,7 +72,17 @@ export interface Qwen35VisionEncoded {
   inkRatio: number;
 }
 
+export interface PpOcrVisionEncoded {
+  kind: 'ppocr';
+  width: number;
+  height: number;
+  pixelValues: Float32Array;
+  pixelDims: [1, 3, number, number];
+  inkRatio: number;
+}
+
 export type VisionEncodedInputs =
+  | PpOcrVisionEncoded
   | LfmVisionEncoded
   | Qwen35VisionEncoded
   | TextellerVisionEncoded;
@@ -110,6 +120,17 @@ export const TEXTELLER_VISION_SPEC = {
   channels: 1,
   mean: 0.9545467,
   std: 0.15394445,
+} as const;
+
+// Verified directly against monkt/paddleocr-onnx languages/latin/rec.onnx inputMetadata
+// (actual graph expects height=48, dynamic width aligned to 8, despite config.json mentioning 32).
+export const PPOCR_VISION_SPEC = {
+  height: 48,
+  minWidth: 64,
+  maxWidth: 1280,
+  widthAlign: 8,
+  mean: [0.5, 0.5, 0.5] as const,
+  std: [0.5, 0.5, 0.5] as const,
 } as const;
 
 const INK_LUMINANCE_THRESHOLD = 235;
@@ -194,8 +215,10 @@ export function computeFactorAlignedSize(
   minPixels: number,
   maxPixels: number,
 ): [number, number] {
-  let w = Math.max(factor, Math.round(srcWidth));
-  let h = Math.max(factor, Math.round(srcHeight));
+  const safeSrcW = Number.isFinite(srcWidth) && srcWidth > 0 ? srcWidth : factor;
+  const safeSrcH = Number.isFinite(srcHeight) && srcHeight > 0 ? srcHeight : factor;
+  let w = Math.max(factor, Math.round(safeSrcW));
+  let h = Math.max(factor, Math.round(safeSrcH));
 
   const ratio = Math.max(w, h) / Math.min(w, h);
   if (ratio > MAX_ASPECT_RATIO) {
@@ -210,16 +233,17 @@ export function computeFactorAlignedSize(
     const beta = Math.sqrt((h * w) / maxPixels);
     hBar = Math.max(factor, Math.floor(h / beta / factor) * factor);
     wBar = Math.max(factor, Math.floor(w / beta / factor) * factor);
-    // Guarantee area <= maxPixels even after rounding edge cases
-    while (wBar * hBar > maxPixels && (wBar > factor || hBar > factor)) {
-      if (wBar >= hBar && wBar > factor) wBar -= factor;
-      else if (hBar > factor) hBar -= factor;
-      else break;
-    }
   } else if (wBar * hBar < minPixels) {
     const beta = Math.sqrt(minPixels / (h * w));
     hBar = Math.max(factor, Math.ceil((h * beta) / factor) * factor);
     wBar = Math.max(factor, Math.ceil((w * beta) / factor) * factor);
+  }
+
+  // Guarantee area <= maxPixels even after rounding when minPixels is close or equal to maxPixels
+  while (wBar * hBar > maxPixels && (wBar > factor || hBar > factor)) {
+    if (wBar >= hBar && wBar > factor) wBar -= factor;
+    else if (hBar > factor) hBar -= factor;
+    else break;
   }
 
   return [wBar, hBar];
@@ -229,7 +253,7 @@ export function computeFactorAlignedSize(
  * Computes the OCR canvas layout for rendering handwritten strokes directly on the
  * model's true patch grid:
  * - LFM2.5-VL: 32px grid (16px patch x 2x downsample)
- * - LightOnOCR-3: 28px grid (14px patch x 2x spatial merge)
+ * - Qwen3.5 / LightOnOCR-3: 32px grid (16px patch x 2x spatial merge)
  * - TexTeller 3: 448x448 square letterbox (preserves formula aspect ratio cleanly)
  */
 export function computeVisionCanvasLayout(
@@ -242,6 +266,27 @@ export function computeVisionCanvasLayout(
 ): VisionCanvasLayout {
   const safeSpanX = Math.max(rawSpanX, 1);
   const safeSpanY = Math.max(rawSpanY, 1);
+
+  if (engineId === 'ppocr') {
+    // Oversample 2x vertically (96px -> bilinearly downsampled to 48px) for crisp
+    // anti-aliased Italian accents, i/j dots, and thin cursive stems.
+    const outH = PPOCR_VISION_SPEC.height * 2;
+    const padY = 14;
+    const padX = 20;
+    const maxCanvasW = Math.min(2048, PPOCR_VISION_SPEC.maxWidth * 2);
+    const scale = Math.max(0.08, Math.min(3.0, (outH - padY * 2) / safeSpanY));
+    const drawW = safeSpanX * scale;
+    const rawOutW = Math.ceil((drawW + padX * 2) / 16) * 16;
+    const outW = Math.max(PPOCR_VISION_SPEC.minWidth * 2, Math.min(maxCanvasW, rawOutW));
+    const fitScale =
+      drawW + padX * 2 > maxCanvasW
+        ? Math.max(0.05, Math.min(scale, (maxCanvasW - padX * 2) / safeSpanX))
+        : scale;
+    const offsetX = Math.max(padX * 0.5, (outW - safeSpanX * fitScale) * 0.5);
+    const offsetY = Math.max(0, (outH - safeSpanY * fitScale) * 0.5);
+    const strokeWidth = Math.max(3.2, Math.min(6.0, safeSpanY * fitScale * 0.052));
+    return { outW, outH, scale: fitScale, offsetX, offsetY, strokeWidth, patchGrid: 8 };
+  }
 
   if (engineId === 'texteller') {
     const size = TEXTELLER_VISION_SPEC.size;
@@ -733,6 +778,56 @@ export function encodeTextellerVisionInputs(
 }
 
 /**
+ * Encodes an RGBA stroke image into a [1, 3, 48, alignedW] float32 CHW tensor
+ * normalized to [-1, 1] for PaddleOCR PP-OCRv5 Latin mobile recognition.
+ * Preserves aspect ratio and right-pads unused columns with pure white (+1.0).
+ */
+export function encodePpOcrVisionInputs(
+  img: OcrPixelImage,
+  inkRatio: number,
+): PpOcrVisionEncoded {
+  const { height: targetH, minWidth, maxWidth, widthAlign, mean, std } = PPOCR_VISION_SPEC;
+  const scaledW = Math.max(8, Math.round((img.width / img.height) * targetH));
+  const contentW = Math.min(maxWidth, scaledW);
+  const alignedW = Math.max(
+    minWidth,
+    Math.min(maxWidth, Math.ceil(contentW / widthAlign) * widthAlign),
+  );
+  const rgb = resizeRgbaToRgb(img, contentW, targetH);
+  const chwContent = rgbBytesToNormalizedChw(rgb, contentW, targetH, mean, std);
+
+  let pixelValues: Float32Array;
+  if (contentW === alignedW) {
+    pixelValues = chwContent;
+  } else {
+    pixelValues = new Float32Array(3 * targetH * alignedW);
+    pixelValues.fill(1.0); // (255/255 - 0.5) / 0.5 = +1.0 white paper padding
+    for (let c = 0; c < 3; c++) {
+      const srcBase = c * targetH * contentW;
+      const dstBase = c * targetH * alignedW;
+      for (let y = 0; y < targetH; y++) {
+        const srcRow = srcBase + y * contentW;
+        const dstRow = dstBase + y * alignedW;
+        pixelValues.set(chwContent.subarray(srcRow, srcRow + contentW), dstRow);
+      }
+    }
+  }
+
+  if (hasNonFiniteValues(pixelValues)) {
+    throw new Error('Valori non validi (NaN/Infinity) generati dalla codifica visione PP-OCRv5.');
+  }
+
+  return {
+    kind: 'ppocr',
+    width: alignedW,
+    height: targetH,
+    pixelValues,
+    pixelDims: [1, 3, targetH, alignedW],
+    inkRatio,
+  };
+}
+
+/**
  * Pure-JS vision encoder entry point for all local OCR engines.
  * Validates pixels, resizes cleanly without OffscreenCanvas or hidden ONNX ops,
  * normalizes, packs patches, and verifies finite values before model inference.
@@ -745,6 +840,20 @@ export function encodeVisionInputs(
   const prevalidated = options?.prevalidatedInkRatio ?? img.inkRatio;
   let inkRatio: number;
   if (typeof prevalidated === 'number' && Number.isFinite(prevalidated) && prevalidated > 0) {
+    // Skip only the full luminance scan — still enforce structural dimensions & buffer length
+    if (
+      !img ||
+      !Number.isInteger(img.width) ||
+      !Number.isInteger(img.height) ||
+      img.width <= 0 ||
+      img.height <= 0 ||
+      img.width > 4096 ||
+      img.height > 4096 ||
+      !(img.data instanceof Uint8ClampedArray) ||
+      img.data.length !== img.width * img.height * 4
+    ) {
+      throw new Error('Dimensioni o formato immagine non validi per la codifica visione.');
+    }
     inkRatio = prevalidated;
   } else {
     const check = validatePixelImage(img);
@@ -752,6 +861,9 @@ export function encodeVisionInputs(
       throw new Error(check.reason ?? 'Immagine non valida per la codifica visione.');
     }
     inkRatio = check.inkRatio;
+  }
+  if (engineId === 'ppocr') {
+    return encodePpOcrVisionInputs(img, inkRatio);
   }
   if (engineId === 'lfm') {
     return encodeLfmVisionInputs(img, inkRatio, options?.device);
@@ -789,3 +901,147 @@ export function expandImagePlaceholderTokens(
     `${imageStartToken}${imageToken.repeat(count)}${imageEndToken}`,
   );
 }
+
+export interface HorizontalChunkStroke {
+  points: ReadonlyArray<{ x: number; y: number }>;
+}
+
+/**
+ * Splits overly wide handwritten lines into overlapping horizontal strips when a
+ * single-pass resize would crush vertical glyph height (erasing Italian accents,
+ * i/j dots, and descenders) — especially on WASM where image tokens are tightly capped.
+ * Formulas (TexTeller) are never split so 2D math structure stays intact.
+ */
+export function planHorizontalOcrChunks<T extends HorizontalChunkStroke>(
+  strokes: readonly T[],
+  engineId?: LocalEngineId,
+  device?: 'webgpu' | 'wasm',
+  maxWidth = 1024,
+  maxHeight = 384,
+): T[][] {
+  if (strokes.length < 2 || engineId === 'texteller' || engineId === 'ppocr') {
+    return [strokes.slice()];
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const xRanges: Array<{ x0: number; x1: number; stroke: T }> = [];
+
+  for (const s of strokes) {
+    if (s.points.length === 0) continue;
+    let bx0 = Infinity;
+    let by0 = Infinity;
+    let bx1 = -Infinity;
+    let by1 = -Infinity;
+    for (const p of s.points) {
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      if (p.x < bx0) bx0 = p.x;
+      if (p.y < by0) by0 = p.y;
+      if (p.x > bx1) bx1 = p.x;
+      if (p.y > by1) by1 = p.y;
+    }
+    if (!Number.isFinite(bx0)) continue;
+    minX = Math.min(minX, bx0);
+    minY = Math.min(minY, by0);
+    maxX = Math.max(maxX, bx1);
+    maxY = Math.max(maxY, by1);
+    xRanges.push({ x0: bx0, x1: bx1, stroke: s });
+  }
+
+  if (xRanges.length < 2 || !Number.isFinite(minX)) {
+    return [strokes.slice()];
+  }
+
+  const spanX = Math.max(maxX - minX, 1);
+  const spanY = Math.max(maxY - minY, 1);
+  const aspect = spanX / spanY;
+  const layout = computeVisionCanvasLayout(spanX, spanY, engineId, maxWidth, maxHeight, device);
+  const renderedGlyphH = spanY * layout.scale;
+
+  const isWasm = device === 'wasm';
+  const minAspectToSplit = isWasm ? 3.8 : 6.2;
+  const minReadableGlyphPx = isWasm ? 68 : 48;
+
+  if (aspect < minAspectToSplit || renderedGlyphH >= minReadableGlyphPx) {
+    return [strokes.slice()];
+  }
+
+  const targetAspectPerChunk = isWasm ? 2.8 : 4.6;
+  const numChunks = Math.min(4, Math.max(2, Math.ceil(aspect / targetAspectPerChunk)));
+  const windowW = spanX / numChunks;
+  const overlap = Math.min(Math.max(spanY * 0.55, 22), windowW * 0.22);
+
+  const chunks: T[][] = [];
+  let prevSig = '';
+
+  for (let i = 0; i < numChunks; i++) {
+    const winStart = minX + i * windowW - (i === 0 ? 0 : overlap * 0.5);
+    const winEnd = minX + (i + 1) * windowW + (i === numChunks - 1 ? 0 : overlap * 0.5);
+    const members: T[] = [];
+    const sigParts: number[] = [];
+    for (let j = 0; j < xRanges.length; j++) {
+      const r = xRanges[j];
+      if (r.x1 >= winStart && r.x0 <= winEnd) {
+        members.push(r.stroke);
+        sigParts.push(j);
+      }
+    }
+    if (members.length === 0) continue;
+    const sig = sigParts.join(',');
+    if (sig === prevSig) continue;
+    prevSig = sig;
+    chunks.push(members);
+  }
+
+  return chunks.length >= 2 ? chunks : [strokes.slice()];
+}
+
+function normalizeOverlapToken(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/^[^a-zàèéìòù0-9]+|[^a-zàèéìòù0-9]+$/gi, '');
+}
+
+/**
+ * Merges consecutive overlapping horizontal OCR chunk transcripts while
+ * deduplicating repeated boundary words/phrases cleanly.
+ */
+export function stitchOverlappingOcrChunks(chunkTexts: readonly string[]): string {
+  const cleaned = chunkTexts.map((t) => t.trim()).filter((t) => t.length > 0);
+  if (cleaned.length === 0) return '';
+  if (cleaned.length === 1) return cleaned[0];
+
+  const mergedTokens = cleaned[0].split(/\s+/);
+
+  for (let c = 1; c < cleaned.length; c++) {
+    const nextTokens = cleaned[c].split(/\s+/);
+    if (nextTokens.length === 0) continue;
+    const maxK = Math.min(4, mergedTokens.length, nextTokens.length);
+    let overlapK = 0;
+
+    for (let k = maxK; k >= 1; k--) {
+      let matched = true;
+      for (let i = 0; i < k; i++) {
+        const a = normalizeOverlapToken(mergedTokens[mergedTokens.length - k + i]);
+        const b = normalizeOverlapToken(nextTokens[i]);
+        if (!a || !b || a !== b) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        overlapK = k;
+        break;
+      }
+    }
+
+    for (let i = overlapK; i < nextTokens.length; i++) {
+      mergedTokens.push(nextTokens[i]);
+    }
+  }
+
+  return mergedTokens.join(' ').trim();
+}
+
