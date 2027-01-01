@@ -12,22 +12,28 @@ import {
   applyGeneratedOnlyLoopGuard,
   buildOrtWasmPaths,
   createTokenStreamCounter,
+  decodeBase64DataUrl,
   detectDegenerateTokenLoop,
   findCachedDtypeForEngine,
   formatOrtDiagnosticSnippet,
   formatRecognizeStatusText,
   getEngineDtype,
   getEngineEosTokenIds,
-  getQwenPrompt,
+  getEngineRecognizeTimeoutMs,
+  getLfmPrompt,
   hasAnyCachedWeightForDtype,
   isCacheResponseLikelyValid,
+  isEngineNotReadyError,
+  isExperimentalWebGpuPlatform,
   isLocalRecognitionEngine,
   isModelDtypeCachedComplete,
   isValidLocalEngineId,
   mergeEosTokenIds,
   normalizeImageProcessorConfig,
   parseRecognitionEngineId,
+  resolveDefaultPreferCpu,
   resolveFallbackNotice,
+  shouldApplyInternalUnload,
   shouldTerminateUnresponsiveWorker,
   urlMatchesModelId,
 } from './recognitionEngines';
@@ -45,6 +51,19 @@ import {
   LOCAL_RECOGNITION_TIMEOUT_MS,
   computeOcrCanvasLayout,
 } from './localOcrClient';
+import {
+  LFM_VISION_SPEC,
+  LFM3_VISION_SPEC,
+  LIGHTON3_VISION_SPEC,
+  TEXTELLER_VISION_SPEC,
+  computeVisionCanvasLayout,
+  encodeVisionInputs,
+  expandImagePlaceholderTokens,
+  hasNonFiniteValues,
+  resizeRgbaToRgb,
+  validatePixelImage,
+  type OcrPixelImage,
+} from './visionEncode';
 import { sanitizeWebHint } from './webHandwriting';
 import { decodeWordFromCandidates, isKnownLexiconWord } from './lexicon';
 import { applyPersonalLexiconCorrection } from './personalLexicon';
@@ -76,6 +95,8 @@ test('cleanLocalModelOutput strips wrappers and converts LaTeX from math models'
   assert.equal(cleanLocalModelOutput('"a" "b"', false), '"a" "b"');
   assert.equal(cleanLocalModelOutput('"', false), '');
   assert.equal(cleanLocalModelOutput('Trascrizione: perché è bello', false), 'perché è bello');
+  assert.equal(latexToReadableMath('\\[\\[x^{2}+1\\]'), 'x² + 1');
+  assert.equal(cleanLocalModelOutput('\\[\\[x^{2}+1\\]', true), 'x² + 1');
   assert.equal(cleanLocalModelOutput('$$3x^{2} + 5x = 8x$$', true), '3x² + 5x = 8x');
   assert.equal(cleanLocalModelOutput('```latex\n\\frac{1}{2}\n```', true), '1/2');
   assert.equal(cleanLocalModelOutput('<think>\n\n</think>\n\nCiao perché è così', false), 'Ciao perché è così');
@@ -83,7 +104,7 @@ test('cleanLocalModelOutput strips wrappers and converts LaTeX from math models'
   assert.equal(cleanLocalModelOutput('<|im_start|>3x+2<|im_end|></s>', false), '3x+2');
 });
 
-test('cleanLocalModelOutput rejects LightOnOCR-3 figure captions, repetition loops, and noise', () => {
+test('cleanLocalModelOutput rejects VLM figure captions, repetition loops, and noise', () => {
   const hallucination =
     '<figure> Type: Other The image shows a hand gesture, likely a hand gesture or a stylized hand. It appears to be a simple 3D';
   assert.equal(isSuspiciousOcrOutput(hallucination), true);
@@ -119,58 +140,86 @@ test('cleanLocalModelOutput rejects LightOnOCR-3 figure captions, repetition loo
 });
 
 test('recognitionEngines exposes valid free engine metadata and safe fallbacks', () => {
-  assert.equal(RECOGNITION_ENGINES.length, 4);
+  assert.equal(RECOGNITION_ENGINES.length, 5);
   assert.equal(
-    RECOGNITION_ENGINES.find((e) => e.id === 'lighton')?.modelId,
+    RECOGNITION_ENGINES.find((e) => e.id === 'lfm')?.modelId,
+    'onnx-community/LFM2.5-VL-450M-ONNX',
+  );
+  assert.equal(
+    RECOGNITION_ENGINES.find((e) => e.id === 'lfm3')?.modelId,
+    'onnx-community/LFM3-VL-2B-ONNX',
+  );
+  assert.equal(
+    RECOGNITION_ENGINES.find((e) => e.id === 'lighton3')?.modelId,
     'tpendragon/LightOnOCR-3-1B-ONNX',
   );
   assert.equal(
-    RECOGNITION_ENGINES.find((e) => e.id === 'glm')?.modelId,
-    'onnx-community/GLM-OCR-ONNX',
+    RECOGNITION_ENGINES.find((e) => e.id === 'texteller')?.modelId,
+    'onnx-community/TexTeller3-ONNX',
   );
-  assert.equal(
-    RECOGNITION_ENGINES.find((e) => e.id === 'qwen')?.modelId,
-    'onnx-community/Qwen3.5-4B-ONNX-OPT',
-  );
-  assert.equal(parseRecognitionEngineId('lighton'), 'lighton');
-  assert.equal(parseRecognitionEngineId('glm'), 'glm');
-  assert.equal(parseRecognitionEngineId('qwen'), 'qwen');
-  assert.equal(parseRecognitionEngineId('trocr'), 'auto');
+  assert.equal(parseRecognitionEngineId('lfm'), 'lfm');
+  assert.equal(parseRecognitionEngineId('lfm3'), 'lfm3');
+  assert.equal(parseRecognitionEngineId('lighton3'), 'lighton3');
+  assert.equal(parseRecognitionEngineId('texteller'), 'texteller');
+  // Legacy / older ID migration
+  assert.equal(parseRecognitionEngineId('qwen'), 'lfm');
+  assert.equal(parseRecognitionEngineId('lighton'), 'lighton3');
+  assert.equal(parseRecognitionEngineId('trocr'), 'lighton3');
+  assert.equal(parseRecognitionEngineId('glm'), 'texteller');
   assert.equal(parseRecognitionEngineId('texify'), 'auto');
   assert.equal(parseRecognitionEngineId('invalid'), 'auto');
   assert.equal(isLocalRecognitionEngine('auto'), true);
-  assert.equal(isLocalRecognitionEngine('lighton'), true);
-  assert.equal(isLocalRecognitionEngine('glm'), true);
-  assert.equal(isLocalRecognitionEngine('qwen'), true);
-  assert.equal(getEngineDtype('qwen', true), 'q4f16');
-  assert.equal(getEngineDtype('qwen', false), 'q4');
-  assert.equal(getEngineDtype('lighton', true), 'q4');
-  assert.equal(getEngineDtype('glm', true), 'fp16');
-  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lighton')?.expectedWeightFiles, 6);
-  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lighton')?.requiresWebGpu, false);
-  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'glm')?.expectedWeightFiles, 6);
-  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'qwen')?.expectedWeightFiles, 7);
-  assert.match(getQwenPrompt('it'), /italiani/i);
-  assert.match(getQwenPrompt('en'), /handwritten/i);
+  assert.equal(isLocalRecognitionEngine('lfm'), true);
+  assert.equal(isLocalRecognitionEngine('lfm3'), true);
+  assert.equal(isLocalRecognitionEngine('lighton3'), true);
+  assert.equal(isLocalRecognitionEngine('texteller'), true);
+  assert.equal(getEngineDtype('lfm', true), 'q4f16');
+  assert.equal(getEngineDtype('lfm', false), 'q4');
+  assert.equal(getEngineDtype('lfm3', true), 'q4f16');
+  assert.equal(getEngineDtype('lfm3', false), 'q4');
+  assert.equal(getEngineDtype('lighton3', true), 'q4');
+  assert.equal(getEngineDtype('lighton3', false), 'q4');
+  assert.equal(getEngineDtype('texteller', true), 'q4f16');
+  assert.equal(getEngineDtype('texteller', false), 'q4');
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lfm')?.expectedWeightFiles, 6);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lfm')?.requiresWebGpu, false);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lfm3')?.expectedWeightFiles, 6);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lfm3')?.requiresWebGpu, false);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lighton3')?.expectedWeightFiles, 6);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'lighton3')?.requiresWebGpu, false);
+  assert.equal(getEngineRecognizeTimeoutMs('lfm3'), 90_000);
+  assert.equal(getEngineRecognizeTimeoutMs('lighton3'), 65_000);
+  assert.equal(getEngineRecognizeTimeoutMs('lfm'), 45_000);
+  assert.equal(getEngineRecognizeTimeoutMs('texteller'), 45_000);
+  assert.deepEqual(getEngineEosTokenIds('lfm3'), [124900]);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'texteller')?.expectedWeightFiles, 2);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'texteller')?.isMathOnly, true);
+  assert.equal(RECOGNITION_ENGINES.find((e) => e.id === 'texteller')?.requiresWebGpu, false);
+  assert.match(getLfmPrompt('it'), /trascrivi/i);
+  assert.match(getLfmPrompt('en'), /transcribe/i);
 
   assert.equal(
     resolveFallbackNotice('auto', { status: 'idle', progress: 0, statusText: '' }),
     null,
   );
   assert.match(
-    resolveFallbackNotice('glm', { status: 'idle', progress: 0, statusText: '' }) ?? '',
+    resolveFallbackNotice('texteller', { status: 'idle', progress: 0, statusText: '' }) ?? '',
     /uso Browser locale/,
   );
   assert.match(
-    resolveFallbackNotice('qwen', { status: 'loading', progress: 42.3, statusText: '' }) ?? '',
+    resolveFallbackNotice('lighton3', { status: 'loading', progress: 42.3, statusText: '' }) ?? '',
     /42%/,
   );
+  assert.match(
+    resolveFallbackNotice('lfm3', { status: 'loading', progress: 18, statusText: '' }) ?? '',
+    /LFM3-VL 2B.*18%/,
+  );
   assert.equal(
-    resolveFallbackNotice('lighton', { status: 'ready', progress: 100, statusText: '' }),
+    resolveFallbackNotice('lfm', { status: 'ready', progress: 100, statusText: '' }),
     null,
   );
   assert.match(
-    resolveFallbackNotice('glm', { status: 'cached', progress: 0, statusText: '' }) ?? '',
+    resolveFallbackNotice('texteller', { status: 'cached', progress: 0, statusText: '' }) ?? '',
     /disattivato.*uso Browser locale/i,
   );
 });
@@ -201,109 +250,116 @@ test('findPreviousLineContext skips math formulas and garbled OCR words to avoid
 });
 
 test('model ID matching and cache completeness reject prefix collisions, partial downloads, and mixed dtypes', () => {
-  assert.equal(isValidLocalEngineId('lighton'), true);
-  assert.equal(isValidLocalEngineId('glm'), true);
-  assert.equal(isValidLocalEngineId('qwen'), true);
+  assert.equal(isValidLocalEngineId('lfm'), true);
+  assert.equal(isValidLocalEngineId('lfm3'), true);
+  assert.equal(isValidLocalEngineId('lighton3'), true);
+  assert.equal(isValidLocalEngineId('texteller'), true);
+  assert.equal(isValidLocalEngineId('trocr'), false);
+  assert.equal(isValidLocalEngineId('qwen'), false);
+  assert.equal(isValidLocalEngineId('lighton'), false);
+  assert.equal(isValidLocalEngineId('glm'), false);
   assert.equal(isValidLocalEngineId('auto'), false);
   assert.equal(isValidLocalEngineId('toString'), false);
 
   assert.equal(
     urlMatchesModelId(
-      'https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/main/onnx/vision_encoder_q4f16.onnx',
-      'onnx-community/Qwen3.5-4B-ONNX-OPT',
+      'https://huggingface.co/onnx-community/Qwen3.5-0.8B-ONNX-OPT/resolve/main/onnx/vision_encoder_q4f16.onnx',
+      'onnx-community/Qwen3.5-0.8B-ONNX-OPT',
     ),
     true,
   );
   // Must not collide with sibling repo sharing a prefix
   assert.equal(
     urlMatchesModelId(
-      'https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/main/onnx/vision_encoder_q4f16.onnx',
-      'onnx-community/Qwen3.5-4B-ONNX',
+      'https://huggingface.co/onnx-community/Qwen3.5-0.8B-ONNX-OPT/resolve/main/onnx/vision_encoder_q4f16.onnx',
+      'onnx-community/Qwen3.5-0.8B-ONNX',
     ),
     false,
   );
   // Handles percent-encoded path separators safely
   assert.equal(
     urlMatchesModelId(
-      'https://huggingface.co/tpendragon%2FLightOnOCR-3-1B-ONNX/resolve/main/onnx/vision_encoder_q4.onnx',
-      'tpendragon/LightOnOCR-3-1B-ONNX',
+      'https://huggingface.co/onnx-community%2FLFM2.5-VL-450M-ONNX/resolve/main/onnx/vision_encoder_q4.onnx',
+      'onnx-community/LFM2.5-VL-450M-ONNX',
     ),
     true,
   );
 
-  const lightonBase = 'https://huggingface.co/tpendragon/LightOnOCR-3-1B-ONNX/resolve/main/onnx/';
-  const lightonFull = [
-    `${lightonBase}vision_encoder_q4.onnx`,
-    `${lightonBase}vision_encoder_q4.onnx_data`,
-    `${lightonBase}embed_tokens_q4.onnx`,
-    `${lightonBase}embed_tokens_q4.onnx_data`,
-    `${lightonBase}decoder_model_merged_q4.onnx`,
-    `${lightonBase}decoder_model_merged_q4.onnx_data`,
+  const lfmBase = 'https://huggingface.co/onnx-community/LFM2.5-VL-450M-ONNX/resolve/main/onnx/';
+  const lfmFull = [
+    `${lfmBase}vision_encoder_q4.onnx`,
+    `${lfmBase}vision_encoder_q4.onnx_data`,
+    `${lfmBase}embed_tokens_q4.onnx`,
+    `${lfmBase}embed_tokens_q4.onnx_data`,
+    `${lfmBase}decoder_model_merged_q4.onnx`,
+    `${lfmBase}decoder_model_merged_q4.onnx_data`,
   ];
-  assert.equal(findCachedDtypeForEngine(lightonFull, 'lighton'), 'q4');
+  assert.equal(findCachedDtypeForEngine(lfmFull, 'lfm'), 'q4');
   // Partial download (missing huge decoder data chunk) must NOT be identified as cached
-  assert.equal(findCachedDtypeForEngine(lightonFull.slice(0, 5), 'lighton'), null);
-  assert.equal(isModelDtypeCachedComplete([lightonFull[0]], 'lighton', 'q4'), false);
+  assert.equal(findCachedDtypeForEngine(lfmFull.slice(0, 5), 'lfm'), null);
+  assert.equal(isModelDtypeCachedComplete([lfmFull[0]], 'lfm', 'q4'), false);
 
-  const glmBase = 'https://huggingface.co/onnx-community/GLM-OCR-ONNX/resolve/main/onnx/';
-  const glmFp16 = [
-    `${glmBase}vision_encoder_fp16.onnx`,
-    `${glmBase}vision_encoder_fp16.onnx_data`,
-    `${glmBase}embed_tokens_fp16.onnx`,
-    `${glmBase}embed_tokens_fp16.onnx_data`,
-    `${glmBase}decoder_model_merged_fp16.onnx`,
-    `${glmBase}decoder_model_merged_fp16.onnx_data`,
+  // TexTeller3-ONNX uses 2-file encoder-decoder layout without .onnx_data shards
+  const texBase = 'https://huggingface.co/onnx-community/TexTeller3-ONNX/resolve/main/onnx/';
+  const texQ4f16 = [
+    `${texBase}encoder_model_q4f16.onnx`,
+    `${texBase}decoder_model_merged_q4f16.onnx`,
   ];
-  assert.equal(findCachedDtypeForEngine(glmFp16, 'glm'), 'fp16');
-  const glmQ4 = glmFp16.map((u) => u.replace('_fp16.', '_q4.'));
-  assert.equal(findCachedDtypeForEngine(glmQ4, 'glm'), null);
+  assert.equal(findCachedDtypeForEngine(texQ4f16, 'texteller'), 'q4f16');
+  assert.equal(findCachedDtypeForEngine(texQ4f16.slice(0, 1), 'texteller'), null);
+  const texQ4 = texQ4f16.map((u) => u.replace('_q4f16.', '_q4.'));
+  assert.equal(findCachedDtypeForEngine(texQ4, 'texteller'), 'q4');
+  assert.equal(findCachedDtypeForEngine(texQ4, 'texteller', 'q4f16'), null);
+  // Mixed dtypes must NOT pass completeness
+  assert.equal(findCachedDtypeForEngine([texQ4f16[0], texQ4[1]], 'texteller'), null);
 
-  const qwenBase = 'https://huggingface.co/onnx-community/Qwen3.5-4B-ONNX-OPT/resolve/main/onnx/';
-  const qwenQ4f16 = [
-    `${qwenBase}vision_encoder_q4f16.onnx`,
-    `${qwenBase}vision_encoder_q4f16.onnx_data`,
-    `${qwenBase}embed_tokens_q4f16.onnx`,
-    `${qwenBase}embed_tokens_q4f16.onnx_data`,
-    `${qwenBase}decoder_model_merged_q4f16.onnx`,
-    `${qwenBase}decoder_model_merged_q4f16.onnx_data`,
-    `${qwenBase}decoder_model_merged_q4f16.onnx_data_1`,
+  // LightOnOCR-3-1B-ONNX uses 6-file VLM layout with q4 quantization only
+  const loBase = 'https://huggingface.co/tpendragon/LightOnOCR-3-1B-ONNX/resolve/main/onnx/';
+  const loQ4 = [
+    `${loBase}vision_encoder_q4.onnx`,
+    `${loBase}vision_encoder_q4.onnx_data`,
+    `${loBase}embed_tokens_q4.onnx`,
+    `${loBase}embed_tokens_q4.onnx_data`,
+    `${loBase}decoder_model_merged_q4.onnx`,
+    `${loBase}decoder_model_merged_q4.onnx_data`,
   ];
-  assert.equal(findCachedDtypeForEngine(qwenQ4f16, 'qwen'), 'q4f16');
-  assert.equal(findCachedDtypeForEngine(qwenQ4f16, 'qwen', 'q4'), null);
-  const qwenQ4 = qwenQ4f16.map((u) => u.replace('_q4f16.', '_q4.'));
-  assert.equal(findCachedDtypeForEngine(qwenQ4, 'qwen'), 'q4');
-  assert.equal(findCachedDtypeForEngine(qwenQ4, 'qwen', 'q4f16'), null);
-  // Mixed q4 + q4f16 leftovers must NOT pass completeness
-  const qwenMixed = [...qwenQ4f16.slice(0, 4), ...qwenQ4.slice(4)];
-  assert.equal(findCachedDtypeForEngine(qwenMixed, 'qwen'), null);
+  assert.equal(findCachedDtypeForEngine(loQ4, 'lighton3'), 'q4');
+  assert.equal(findCachedDtypeForEngine(loQ4.slice(0, 5), 'lighton3'), null);
+  assert.equal(findCachedDtypeForEngine(loQ4, 'lighton3', 'q4f16'), null);
 
   // Partial cache detection matches only the specified dtype
-  assert.equal(hasAnyCachedWeightForDtype([lightonFull[0]], 'lighton', 'q4'), true);
-  assert.equal(hasAnyCachedWeightForDtype([lightonFull[0]], 'lighton', 'fp16'), false);
-  assert.equal(hasAnyCachedWeightForDtype([qwenQ4f16[0]], 'qwen', 'q4f16'), true);
-  assert.equal(hasAnyCachedWeightForDtype([qwenQ4f16[0]], 'qwen', 'q4'), false);
+  assert.equal(hasAnyCachedWeightForDtype([lfmFull[0]], 'lfm', 'q4'), true);
+  assert.equal(hasAnyCachedWeightForDtype([lfmFull[0]], 'lfm', 'fp16'), false);
+  assert.equal(hasAnyCachedWeightForDtype([texQ4f16[0]], 'texteller', 'q4f16'), true);
+  assert.equal(hasAnyCachedWeightForDtype([texQ4f16[0]], 'texteller', 'q4'), false);
+  assert.equal(hasAnyCachedWeightForDtype([loQ4[0]], 'lighton3', 'q4'), true);
+  assert.equal(hasAnyCachedWeightForDtype([loQ4[0]], 'lighton3', 'q4f16'), false);
 });
 
-test('computeOcrCanvasLayout aligns to 28px patches and keeps strokes crisp without merging close letters', () => {
+test('computeOcrCanvasLayout aligns to 32px patches and keeps strokes crisp without merging close letters', () => {
+  const lfmMinPixels =
+    LFM_VISION_SPEC.minImageTokens * LFM_VISION_SPEC.factor * LFM_VISION_SPEC.factor;
   // Large zoomed-out "CIAO" drawn at ~34% zoom (550x240 world units)
   const zoomedOut = computeOcrCanvasLayout(550, 240);
-  assert.equal(zoomedOut.outW % 28, 0);
-  assert.equal(zoomedOut.outH % 28, 0);
-  assert.ok(zoomedOut.outH <= 252, `Expected compact OCR height, got ${zoomedOut.outH}`);
-  assert.ok(zoomedOut.strokeWidth >= 3.2 && zoomedOut.strokeWidth <= 4.0, `Expected crisp non-merging ink, got ${zoomedOut.strokeWidth}`);
+  assert.equal(zoomedOut.outW % 32, 0);
+  assert.equal(zoomedOut.outH % 32, 0);
+  assert.ok(zoomedOut.outH <= 256, `Expected compact OCR height, got ${zoomedOut.outH}`);
+  assert.ok(zoomedOut.outW * zoomedOut.outH >= lfmMinPixels);
+  assert.ok(zoomedOut.strokeWidth >= 3.2 && zoomedOut.strokeWidth <= 4.2, `Expected crisp non-merging ink, got ${zoomedOut.strokeWidth}`);
 
   // Normal 100%-zoom word
   const normal = computeOcrCanvasLayout(160, 48);
-  assert.equal(normal.outW % 28, 0);
-  assert.equal(normal.outH % 28, 0);
-  assert.ok(normal.strokeWidth >= 3.2 && normal.strokeWidth <= 4.0);
+  assert.equal(normal.outW % 32, 0);
+  assert.equal(normal.outH % 32, 0);
+  assert.ok(normal.outW * normal.outH >= lfmMinPixels);
+  assert.ok(normal.strokeWidth >= 3.2 && normal.strokeWidth <= 4.2);
 
   // Wide cursive line stays capped within maxWidth with readable fine stroke thickness
   const wide = computeOcrCanvasLayout(1400, 70);
-  assert.equal(wide.outW % 28, 0);
-  assert.equal(wide.outH % 28, 0);
-  assert.ok(wide.outW <= 1008);
-  assert.ok(wide.strokeWidth >= 2.2 && wide.strokeWidth <= 3.0);
+  assert.equal(wide.outW % 32, 0);
+  assert.equal(wide.outH % 32, 0);
+  assert.ok(wide.outW <= 1024);
+  assert.ok(wide.strokeWidth >= 2.2 && wide.strokeWidth <= 3.2);
 });
 
 test('audit fixes: LaTeX boundaries, think-block stripping, brand names, dates/units, web hint noise', () => {
@@ -655,8 +711,8 @@ test('monito fixes: timeout, LaTeX depth/times, lexicon fuzzy, diacritic ö, era
 });
 
 test('isCacheResponseLikelyValid rejects HTTP errors, HTML error pages, and truncated ONNX shards', () => {
-  const dataUrl = 'https://huggingface.co/tpendragon/LightOnOCR-3-1B-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx_data';
-  const graphUrl = 'https://huggingface.co/tpendragon/LightOnOCR-3-1B-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx';
+  const dataUrl = 'https://huggingface.co/onnx-community/LFM2.5-VL-450M-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx_data';
+  const graphUrl = 'https://huggingface.co/onnx-community/LFM2.5-VL-450M-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx';
 
   // Valid binary weight responses
   assert.equal(isCacheResponseLikelyValid(dataUrl, 200, 'application/octet-stream', '4096'), true);
@@ -698,10 +754,10 @@ test('versioned ORT paths, per-model EOS token IDs, and scrubbed ORT diagnostic 
     'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.asyncify.wasm',
   );
 
-  // Explicit EOS token IDs match generation_config.json for all 3 VLMs
-  assert.deepEqual(getEngineEosTokenIds('lighton'), [151645, 151643]);
-  assert.deepEqual(getEngineEosTokenIds('glm'), [59246, 59253]);
-  assert.deepEqual(getEngineEosTokenIds('qwen'), [248046, 248044]);
+  // Explicit EOS token IDs match generation_config.json for all 3 local engines
+  assert.deepEqual(getEngineEosTokenIds('lfm'), [7]);
+  assert.deepEqual(getEngineEosTokenIds('lighton3'), [151645, 151643]);
+  assert.deepEqual(getEngineEosTokenIds('texteller'), [2]);
 
   // Scrubs internal paths & URLs while keeping actionable kernel/reason text
   const rawOrt =
@@ -779,11 +835,11 @@ test('detectDegenerateTokenLoop catches NaN collapses and short repeating cycles
 
 test('mergeEosTokenIds unions explicit and metadata stop tokens safely', () => {
   assert.deepEqual(
-    mergeEosTokenIds('lighton', [151645, 151644], 151643n, -1, null, 'bad', 151646),
-    [151645, 151643, 151644, 151646],
+    mergeEosTokenIds('lfm', [7, 8], 9n, -1, null, 'bad', 10),
+    [7, 8, 9, 10],
   );
-  assert.deepEqual(mergeEosTokenIds('glm', undefined, 59254), [59246, 59253, 59254]);
-  assert.deepEqual(mergeEosTokenIds('qwen', [248046, 248044, 248045]), [248046, 248044, 248045]);
+  assert.deepEqual(mergeEosTokenIds('texteller', undefined, 3), [2, 3]);
+  assert.deepEqual(mergeEosTokenIds('lighton3', [151645, 0]), [151645, 151643, 0]);
 });
 
 test('applyGeneratedOnlyLoopGuard skips prompt/EOS, breaks loops, and detects NaN logits immediately', () => {
@@ -843,40 +899,22 @@ test('detectDegenerateTokenLoop catches longer 9-20 token repeating phrase/LaTeX
   });
 });
 
-test('normalizeImageProcessorConfig restores missing do_normalize and bicubic resample', () => {
-  // Mirrors GLM-OCR-ONNX preprocessor_config.json (missing do_normalize & resample)
-  const glmProcessor = {
+test('normalizeImageProcessorConfig restores missing do_normalize without overriding explicit flags', () => {
+  const lfmProcessor = {
     do_normalize: undefined as boolean | undefined,
     do_rescale: true,
     do_convert_rgb: true,
     resample: 2,
-    image_mean: [0.48145466, 0.4578275, 0.40821073],
-    image_std: [0.26862954, 0.26130258, 0.27577711],
-    config: { do_rescale: true },
-  };
-  assert.deepEqual(normalizeImageProcessorConfig(glmProcessor, 'glm'), {
-    patchedNormalize: true,
-    patchedResample: true,
-  });
-  assert.equal(glmProcessor.do_normalize, true);
-  assert.equal(glmProcessor.resample, 3);
-  assert.equal((glmProcessor.config as Record<string, unknown>).do_normalize, true);
-  assert.equal((glmProcessor.config as Record<string, unknown>).resample, 3);
-
-  // Mirrors Qwen3.5-4B-ONNX-OPT preprocessor_config.json
-  const qwenProcessor = {
-    do_normalize: undefined as boolean | undefined,
-    resample: 2,
     image_mean: [0.5, 0.5, 0.5],
     image_std: [0.5, 0.5, 0.5],
-    config: {},
+    config: { do_rescale: true },
   };
-  assert.deepEqual(normalizeImageProcessorConfig(qwenProcessor, 'qwen'), {
+  assert.deepEqual(normalizeImageProcessorConfig(lfmProcessor, 'lfm'), {
     patchedNormalize: true,
-    patchedResample: true,
+    patchedResample: false,
   });
-  assert.equal(qwenProcessor.do_normalize, true);
-  assert.equal(qwenProcessor.resample, 3);
+  assert.equal(lfmProcessor.do_normalize, true);
+  assert.equal(lfmProcessor.resample, 2);
 
   // Never overrides explicit do_normalize: false or explicit config.resample: 2
   const explicitProcessor = {
@@ -886,7 +924,7 @@ test('normalizeImageProcessorConfig restores missing do_normalize and bicubic re
     image_std: [0.5, 0.5, 0.5],
     config: { do_normalize: false, resample: 2 },
   };
-  assert.deepEqual(normalizeImageProcessorConfig(explicitProcessor, 'lighton'), {
+  assert.deepEqual(normalizeImageProcessorConfig(explicitProcessor, 'texteller'), {
     patchedNormalize: false,
     patchedResample: false,
   });
@@ -894,14 +932,33 @@ test('normalizeImageProcessorConfig restores missing do_normalize and bicubic re
   assert.equal(explicitProcessor.resample, 2);
 
   // Safely handles null/undefined or missing mean/std
-  assert.deepEqual(normalizeImageProcessorConfig(null, 'glm'), {
+  assert.deepEqual(normalizeImageProcessorConfig(null, 'lighton3'), {
     patchedNormalize: false,
     patchedResample: false,
   });
+  // Grayscale (1-channel) TexTeller 3 processor must NOT get do_convert_rgb forced to true
+  const grayProcessor: {
+    do_normalize?: boolean;
+    do_convert_rgb?: boolean;
+    image_mean: number[];
+    image_std: number[];
+    config: Record<string, unknown>;
+  } = {
+    do_normalize: undefined,
+    do_convert_rgb: undefined,
+    image_mean: [0.5],
+    image_std: [0.5],
+    config: {},
+  };
+  assert.deepEqual(normalizeImageProcessorConfig(grayProcessor, 'texteller'), {
+    patchedNormalize: true,
+    patchedResample: false,
+  });
+  assert.equal(grayProcessor.do_convert_rgb, undefined);
   const noStats = { do_normalize: undefined as boolean | undefined, config: {} };
-  assert.deepEqual(normalizeImageProcessorConfig(noStats, 'glm'), {
+  assert.deepEqual(normalizeImageProcessorConfig(noStats, 'lighton3'), {
     patchedNormalize: false,
-    patchedResample: true,
+    patchedResample: false,
   });
   assert.equal(noStats.do_normalize, undefined);
 
@@ -913,10 +970,198 @@ test('normalizeImageProcessorConfig restores missing do_normalize and bicubic re
     image_std: [0.5, 0.5, 0.5],
     config: {},
   });
-  assert.deepEqual(normalizeImageProcessorConfig(callableProcessor, 'qwen'), {
+  assert.deepEqual(normalizeImageProcessorConfig(callableProcessor, 'lighton3'), {
     patchedNormalize: true,
-    patchedResample: true,
+    patchedResample: false,
   });
   assert.equal(callableProcessor.do_normalize, true);
-  assert.equal(callableProcessor.resample, 3);
 });
+
+test('local OCR protocol helpers: direct base64 decode, internal unload guard, and not-ready detection', () => {
+  // Valid PNG base64 data URL decodes directly without fetch()
+  const tinyPngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const decoded = decodeBase64DataUrl(`data:image/png;base64,${tinyPngB64}`);
+  assert.ok(decoded !== null);
+  assert.equal(decoded.mimeType, 'image/png');
+  assert.deepEqual(Array.from(decoded.bytes.slice(0, 4)), [0x89, 0x50, 0x4e, 0x47]);
+
+  // Rejects non-image, non-base64, empty, and malformed payloads
+  assert.equal(decodeBase64DataUrl('https://example.com/a.png'), null);
+  assert.equal(decodeBase64DataUrl('data:text/plain;base64,SGVsbG8='), null);
+  assert.equal(decodeBase64DataUrl('data:image/png,raw'), null);
+  assert.equal(decodeBase64DataUrl('data:image/png;base64,'), null);
+  assert.equal(decodeBase64DataUrl('data:image/png;base64,!!!invalid!!!'), null);
+
+  // Internal eviction applies when emitted by the active worker slot, ignores stale old worker
+  assert.equal(shouldApplyInternalUnload('webgpu', 'webgpu'), true);
+  assert.equal(shouldApplyInternalUnload('wasm', 'wasm'), true);
+  assert.equal(shouldApplyInternalUnload(undefined, 'webgpu'), true);
+  assert.equal(shouldApplyInternalUnload('wasm', 'webgpu'), false);
+  assert.equal(shouldApplyInternalUnload('webgpu', 'wasm'), false);
+
+  // Detects Italian not-ready errors from worker/client regardless of engine label or casing
+  assert.equal(isEngineNotReadyError('Qwen3.5 0.8B non è ancora pronto.'), true);
+  assert.equal(isEngineNotReadyError('LFM2.5-VL NON È ANCORA PRONTO.'), true);
+  assert.equal(isEngineNotReadyError('Timeout riconoscimento locale (TexTeller 3).'), false);
+});
+
+function makeSyntheticInkImage(width: number, height: number): OcrPixelImage {
+  const data = new Uint8ClampedArray(width * height * 4).fill(255);
+  const x0 = Math.floor(width * 0.25);
+  const x1 = Math.floor(width * 0.75);
+  const y0 = Math.floor(height * 0.4);
+  const y1 = Math.floor(height * 0.6);
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * width + x) * 4;
+      data[i] = 17;
+      data[i + 1] = 17;
+      data[i + 2] = 17;
+      data[i + 3] = 255;
+    }
+  }
+  return { width, height, data };
+}
+
+test('visionEncode validates pixel buffers, builds exact LFM/LightOnOCR-3/TexTeller tensors, and strips orphan </think>', () => {
+  // Blank white canvas rejected cleanly before wasting model inference
+  const blank: OcrPixelImage = {
+    width: 64,
+    height: 64,
+    data: new Uint8ClampedArray(64 * 64 * 4).fill(255),
+  };
+  assert.equal(validatePixelImage(blank).valid, false);
+  assert.throws(() => encodeVisionInputs('lfm', blank));
+  assert.throws(() => encodeVisionInputs('lighton3', blank));
+
+  // Malformed buffer rejected
+  assert.equal(
+    validatePixelImage({ width: 32, height: 32, data: new Uint8ClampedArray(10) }).valid,
+    false,
+  );
+
+  // Valid synthetic ink image
+  const img = makeSyntheticInkImage(320, 224);
+  assert.equal(validatePixelImage(img).valid, true);
+
+  // Pure-JS alpha compositing onto white paper
+  const translucent: OcrPixelImage = {
+    width: 2,
+    height: 1,
+    data: new Uint8ClampedArray([0, 0, 0, 0, 0, 0, 0, 255]),
+  };
+  const rgb = resizeRgbaToRgb(translucent, 2, 1);
+  assert.deepEqual(Array.from(rgb), [255, 255, 255, 0, 0, 0]);
+
+  // LightOnOCR-3 factor-28 RGB CHW + image_sizes + CLIP normalization
+  const loLayout = computeVisionCanvasLayout(300, 100, 'lighton3');
+  assert.equal(loLayout.outW % LIGHTON3_VISION_SPEC.factor, 0);
+  assert.equal(loLayout.outH % LIGHTON3_VISION_SPEC.factor, 0);
+  const lo = encodeVisionInputs('lighton3', img);
+  assert.equal(lo.kind, 'lighton3');
+  assert.deepEqual(lo.pixelDims, [1, 3, lo.height, lo.width]);
+  assert.equal(lo.width % 28, 0);
+  assert.equal(lo.height % 28, 0);
+  assert.deepEqual(Array.from(lo.imageSizes), [BigInt(lo.height), BigInt(lo.width)]);
+  assert.equal(lo.numImageTokens, (lo.height / 28) * (lo.width / 28));
+  assert.equal(hasNonFiniteValues(lo.pixelValues), false);
+  const expectedWhiteR = (1.0 - LIGHTON3_VISION_SPEC.mean[0]) / LIGHTON3_VISION_SPEC.std[0];
+  assert.ok(Math.abs(lo.pixelValues[0] - expectedWhiteR) < 1e-4);
+  assert.equal(
+    expandImagePlaceholderTokens('lighton3', 'user<|image_pad|>end', 3),
+    'user<|image_pad|><|image_pad|><|image_pad|>end',
+  );
+
+  // LFM2.5-VL dynamic active patches, mask, and spatial_shapes
+  const lfm = encodeVisionInputs('lfm', img);
+  assert.equal(lfm.kind, 'lfm');
+  const ph = Number(lfm.spatialShapes[0]);
+  const pw = Number(lfm.spatialShapes[1]);
+  const activePatches = Math.min(LFM_VISION_SPEC.maxNumPatches, ph * pw);
+  assert.ok(activePatches < LFM_VISION_SPEC.maxNumPatches);
+  assert.deepEqual(lfm.pixelDims, [1, activePatches, 768]);
+  assert.deepEqual(lfm.pixelAttentionMaskDims, [1, activePatches]);
+  assert.deepEqual(lfm.spatialShapesDims, [1, 2]);
+  assert.equal(hasNonFiniteValues(lfm.pixelValues), false);
+  assert.equal(lfm.pixelAttentionMask[0], 1n);
+  assert.equal(lfm.pixelAttentionMask[activePatches - 1], 1n);
+  assert.equal(lfm.numImageTokens, (ph / 2) * (pw / 2));
+  assert.equal(
+    expandImagePlaceholderTokens('lfm', 'user <image> text', 4),
+    `user ${LFM_VISION_SPEC.imageStartToken}${LFM_VISION_SPEC.imageToken.repeat(4)}${LFM_VISION_SPEC.imageEndToken} text`,
+  );
+
+  // LFM3-VL 2B Qwen2VL-style temporal patches, image_grid_thw, and <|image|> expansion
+  const lfm3Layout = computeVisionCanvasLayout(300, 100, 'lfm3');
+  assert.equal(lfm3Layout.outW % LFM3_VISION_SPEC.factor, 0);
+  assert.equal(lfm3Layout.outH % LFM3_VISION_SPEC.factor, 0);
+  const lfm3 = encodeVisionInputs('lfm3', img);
+  assert.equal(lfm3.kind, 'lfm3');
+  assert.equal(lfm3.width % 32, 0);
+  assert.equal(lfm3.height % 32, 0);
+  const lfm3Gh = Number(lfm3.imageGridThw[1]);
+  const lfm3Gw = Number(lfm3.imageGridThw[2]);
+  assert.equal(lfm3.imageGridThw[0], 1n);
+  assert.equal(lfm3Gh, lfm3.height / 16);
+  assert.equal(lfm3Gw, lfm3.width / 16);
+  assert.deepEqual(lfm3.pixelDims, [lfm3Gh * lfm3Gw, 1536]);
+  assert.deepEqual(lfm3.imageGridThwDims, [1, 3]);
+  assert.equal(lfm3.numImageTokens, (lfm3Gh * lfm3Gw) / 4);
+  assert.equal(hasNonFiniteValues(lfm3.pixelValues), false);
+  assert.equal(
+    expandImagePlaceholderTokens('lfm3', 'user<|vision_start|><|image|><|vision_end|>', 3),
+    'user<|vision_start|><|image|><|image|><|image|><|vision_end|>',
+  );
+  assert.throws(() => encodeVisionInputs('lfm3', blank));
+
+  // TexTeller 3 single-channel 448x448 letterbox & normalization
+  const ttLayout = computeVisionCanvasLayout(600, 120, 'texteller');
+  assert.equal(ttLayout.outW, TEXTELLER_VISION_SPEC.size);
+  assert.equal(ttLayout.outH, TEXTELLER_VISION_SPEC.size);
+  assert.ok(ttLayout.offsetY > ttLayout.offsetX); // wide formula centered vertically
+  const tt = encodeVisionInputs('texteller', img);
+  assert.equal(tt.kind, 'texteller');
+  assert.deepEqual(tt.pixelDims, [1, 1, 448, 448]);
+  assert.equal(hasNonFiniteValues(tt.pixelValues), false);
+  const expectedWhite = (1.0 - TEXTELLER_VISION_SPEC.mean) / TEXTELLER_VISION_SPEC.std;
+  assert.ok(Math.abs(tt.pixelValues[0] - expectedWhite) < 1e-4);
+
+  // Orphan </think> tag emitted by Qwen3.5 with enable_thinking=false is stripped cleanly
+  assert.equal(cleanLocalModelOutput('HI\n</think>\n\nHI', false), 'HI');
+  assert.equal(cleanLocalModelOutput('Ciao</think>', false), 'Ciao');
+  assert.equal(describeEmptyOcrResult('</think>'), 'output vuoto dal modello');
+});
+
+test('experimental Linux desktop WebGPU defaults safely to CPU while preserving explicit user choice', () => {
+  const linuxChromeUa =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
+  const winChromeUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
+  const macChromeUa =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
+  const androidUa =
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36';
+  const crosUa =
+    'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
+
+  assert.equal(isExperimentalWebGpuPlatform(linuxChromeUa, 'Linux'), true);
+  assert.equal(isExperimentalWebGpuPlatform(winChromeUa, 'Windows'), false);
+  assert.equal(isExperimentalWebGpuPlatform(macChromeUa, 'macOS'), false);
+  assert.equal(isExperimentalWebGpuPlatform(androidUa, 'Android'), false);
+  assert.equal(isExperimentalWebGpuPlatform(crosUa, 'Chrome OS'), false);
+  assert.equal(isExperimentalWebGpuPlatform('', ''), false);
+
+  // Unset defaults to CPU only on desktop Linux
+  assert.equal(resolveDefaultPreferCpu(null, linuxChromeUa, 'Linux'), true);
+  assert.equal(resolveDefaultPreferCpu(undefined, winChromeUa, 'Windows'), false);
+  assert.equal(resolveDefaultPreferCpu(null, macChromeUa, 'macOS'), false);
+
+  // Explicit user toggles always win on every platform
+  assert.equal(resolveDefaultPreferCpu('0', linuxChromeUa, 'Linux'), false);
+  assert.equal(resolveDefaultPreferCpu('1', winChromeUa, 'Windows'), true);
+  assert.equal(resolveDefaultPreferCpu('1', linuxChromeUa, 'Linux'), true);
+});
+
+
+

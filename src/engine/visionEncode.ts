@@ -1,0 +1,783 @@
+import type { LocalEngineId } from './recognitionEngines';
+
+/**
+ * Raw RGBA pixel buffer produced on the main thread from handwritten strokes
+ * and transferred to the OCR worker without base64, Blob, fetch, or OffscreenCanvas.
+ */
+export interface OcrPixelImage {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}
+
+export interface VisionCanvasLayout {
+  outW: number;
+  outH: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  strokeWidth: number;
+  patchGrid: number;
+}
+
+export interface PixelValidationResult {
+  valid: boolean;
+  reason?: string;
+  inkRatio: number;
+  inkPixels: number;
+  totalPixels: number;
+}
+
+export interface TextellerVisionEncoded {
+  kind: 'texteller';
+  width: number;
+  height: number;
+  pixelValues: Float32Array;
+  pixelDims: [1, 1, number, number];
+  inkRatio: number;
+}
+
+export interface LfmVisionEncoded {
+  kind: 'lfm';
+  width: number;
+  height: number;
+  pixelValues: Float32Array;
+  pixelDims: [1, number, number];
+  pixelAttentionMask: BigInt64Array;
+  pixelAttentionMaskDims: [1, number];
+  spatialShapes: BigInt64Array;
+  spatialShapesDims: [1, 2];
+  numImageTokens: number;
+  inkRatio: number;
+}
+
+export interface Lfm3VisionEncoded {
+  kind: 'lfm3';
+  width: number;
+  height: number;
+  pixelValues: Float32Array;
+  pixelDims: [number, number];
+  imageGridThw: BigInt64Array;
+  imageGridThwDims: [1, 3];
+  numImageTokens: number;
+  inkRatio: number;
+}
+
+export interface Lighton3VisionEncoded {
+  kind: 'lighton3';
+  width: number;
+  height: number;
+  pixelValues: Float32Array;
+  pixelDims: [1, 3, number, number];
+  imageSizes: BigInt64Array;
+  imageSizesDims: [1, 2];
+  numImageTokens: number;
+  inkRatio: number;
+}
+
+export type VisionEncodedInputs =
+  | LfmVisionEncoded
+  | Lfm3VisionEncoded
+  | Lighton3VisionEncoded
+  | TextellerVisionEncoded;
+
+// Model vision specifications verified against official Hugging Face preprocessor_config.json
+export const LFM_VISION_SPEC = {
+  patchSize: 16,
+  downsampleFactor: 2,
+  factor: 32, // patchSize * downsampleFactor
+  tileSize: 512,
+  maxNumPatches: 1024, // (512 / 16)^2
+  minImageTokens: 64,
+  maxImageTokens: 96, // crisp on words/lines while avoiding slow prefills on single-threaded WASM
+  mean: [0.5, 0.5, 0.5] as const,
+  std: [0.5, 0.5, 0.5] as const,
+  imageToken: '<image>',
+  imageStartToken: '<|image_start|>',
+  imageEndToken: '<|image_end|>',
+} as const;
+
+export const LFM3_VISION_SPEC = {
+  patchSize: 16,
+  spatialMergeSize: 2,
+  temporalPatchSize: 2,
+  factor: 32, // patchSize * spatialMergeSize
+  minImageTokens: 64, // 256x256 = 65,536 px (official shortest_edge)
+  maxImageTokens: 128, // crisp on Italian accents, cursive, and formulas
+  mean: [0.5, 0.5, 0.5] as const,
+  std: [0.5, 0.5, 0.5] as const,
+  imageToken: '<|image|>',
+} as const;
+
+export const LIGHTON3_VISION_SPEC = {
+  patchSize: 14,
+  spatialMergeSize: 2,
+  factor: 28, // patchSize * spatialMergeSize
+  minImageTokens: 24,
+  maxImageTokens: 64, // crisp on words/accents/formulas while staying responsive on CPU WASM
+  mean: [0.48145466, 0.4578275, 0.40821073] as const,
+  std: [0.26862954, 0.26130258, 0.27577711] as const,
+  imageToken: '<|image_pad|>',
+} as const;
+
+export const TEXTELLER_VISION_SPEC = {
+  size: 448,
+  channels: 1,
+  mean: 0.9545467,
+  std: 0.15394445,
+} as const;
+
+const INK_LUMINANCE_THRESHOLD = 235;
+const MAX_ASPECT_RATIO = 16;
+
+function clampByte(v: number): number {
+  if (v <= 0) return 0;
+  if (v >= 255) return 255;
+  return v;
+}
+
+/**
+ * Validates that an RGBA pixel buffer is structurally intact and contains
+ * actual handwritten ink (rejects empty/all-white or corrupted canvases).
+ */
+export function validatePixelImage(img: OcrPixelImage | null | undefined): PixelValidationResult {
+  if (!img || typeof img !== 'object') {
+    return { valid: false, reason: 'Buffer immagine mancante.', inkRatio: 0, inkPixels: 0, totalPixels: 0 };
+  }
+  const { width, height, data } = img;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return { valid: false, reason: 'Dimensioni immagine non valide.', inkRatio: 0, inkPixels: 0, totalPixels: 0 };
+  }
+  if (width > 4096 || height > 4096) {
+    return { valid: false, reason: 'Immagine troppo grande per il riconoscimento locale.', inkRatio: 0, inkPixels: 0, totalPixels: 0 };
+  }
+  const totalPixels = width * height;
+  const expectedLen = totalPixels * 4;
+  if (!(data instanceof Uint8ClampedArray) || data.length !== expectedLen) {
+    return {
+      valid: false,
+      reason: 'Formato pixel RGBA non valido.',
+      inkRatio: 0,
+      inkPixels: 0,
+      totalPixels,
+    };
+  }
+
+  let inkPixels = 0;
+  for (let i = 0; i < expectedLen; i += 4) {
+    const a = data[i + 3];
+    if (a < 16) continue;
+    const lum = 0.2989 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    if (lum < INK_LUMINANCE_THRESHOLD) {
+      inkPixels++;
+    }
+  }
+  const inkRatio = totalPixels > 0 ? inkPixels / totalPixels : 0;
+  if (inkPixels === 0) {
+    return {
+      valid: false,
+      reason: 'Nessun tratto visibile nell’immagine inviata al modello.',
+      inkRatio: 0,
+      inkPixels: 0,
+      totalPixels,
+    };
+  }
+  return { valid: true, inkRatio, inkPixels, totalPixels };
+}
+
+/**
+ * Checks that every float in a tensor payload is finite (no NaN or Infinity).
+ */
+export function hasNonFiniteValues(values: Float32Array): boolean {
+  for (let i = 0; i < values.length; i++) {
+    if (!Number.isFinite(values[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes an aspect-preserving target size divisible by `factor` whose area
+ * stays within `[minPixels, maxPixels]`, matching Qwen2VL / LFM2.5-VL smart_resize
+ * while keeping extreme aspect ratios bounded for fast browser vision encoding.
+ */
+export function computeFactorAlignedSize(
+  srcWidth: number,
+  srcHeight: number,
+  factor: number,
+  minPixels: number,
+  maxPixels: number,
+): [number, number] {
+  let w = Math.max(factor, Math.round(srcWidth));
+  let h = Math.max(factor, Math.round(srcHeight));
+
+  const ratio = Math.max(w, h) / Math.min(w, h);
+  if (ratio > MAX_ASPECT_RATIO) {
+    if (w >= h) h = Math.max(factor, Math.round(w / MAX_ASPECT_RATIO));
+    else w = Math.max(factor, Math.round(h / MAX_ASPECT_RATIO));
+  }
+
+  let wBar = Math.max(factor, Math.round(w / factor) * factor);
+  let hBar = Math.max(factor, Math.round(h / factor) * factor);
+
+  if (wBar * hBar > maxPixels) {
+    const beta = Math.sqrt((h * w) / maxPixels);
+    hBar = Math.max(factor, Math.floor(h / beta / factor) * factor);
+    wBar = Math.max(factor, Math.floor(w / beta / factor) * factor);
+    // Guarantee area <= maxPixels even after rounding edge cases
+    while (wBar * hBar > maxPixels && (wBar > factor || hBar > factor)) {
+      if (wBar >= hBar && wBar > factor) wBar -= factor;
+      else if (hBar > factor) hBar -= factor;
+      else break;
+    }
+  } else if (wBar * hBar < minPixels) {
+    const beta = Math.sqrt(minPixels / (h * w));
+    hBar = Math.max(factor, Math.ceil((h * beta) / factor) * factor);
+    wBar = Math.max(factor, Math.ceil((w * beta) / factor) * factor);
+  }
+
+  return [wBar, hBar];
+}
+
+/**
+ * Computes the OCR canvas layout for rendering handwritten strokes directly on the
+ * model's true patch grid:
+ * - LFM2.5-VL: 32px grid (16px patch x 2x downsample)
+ * - LightOnOCR-3: 28px grid (14px patch x 2x spatial merge)
+ * - TexTeller 3: 448x448 square letterbox (preserves formula aspect ratio cleanly)
+ */
+export function computeVisionCanvasLayout(
+  rawSpanX: number,
+  rawSpanY: number,
+  engineId?: LocalEngineId,
+  maxWidth = 1024,
+  maxHeight = 384,
+): VisionCanvasLayout {
+  const safeSpanX = Math.max(rawSpanX, 1);
+  const safeSpanY = Math.max(rawSpanY, 1);
+
+  if (engineId === 'texteller') {
+    const size = TEXTELLER_VISION_SPEC.size;
+    const pad = 40;
+    const usable = size - pad * 2;
+    const scale = Math.max(0.05, Math.min(3.0, Math.min(usable / safeSpanX, usable / safeSpanY)));
+    const drawW = safeSpanX * scale;
+    const drawH = safeSpanY * scale;
+    const offsetX = (size - drawW) * 0.5;
+    const offsetY = (size - drawH) * 0.5;
+    const strokeWidth = Math.max(2.6, Math.min(4.8, Math.max(3.0, drawH * 0.036)));
+    return {
+      outW: size,
+      outH: size,
+      scale,
+      offsetX,
+      offsetY,
+      strokeWidth,
+      patchGrid: 16,
+    };
+  }
+
+  if (engineId === 'lighton3') {
+    const grid = LIGHTON3_VISION_SPEC.factor;
+    const f2 = grid * grid;
+    const minPixels = LIGHTON3_VISION_SPEC.minImageTokens * f2;
+    const maxPixels = LIGHTON3_VISION_SPEC.maxImageTokens * f2;
+    const spanX = Math.max(safeSpanX, 20);
+    const spanY = Math.max(safeSpanY, 20);
+    const padRatio = 0.22;
+    const paddedW = spanX * (1 + padRatio * 2);
+    const paddedH = spanY * (1 + padRatio * 2);
+    const [outW, outH] = computeFactorAlignedSize(paddedW, paddedH, grid, minPixels, maxPixels);
+    const padX = Math.max(12, Math.round(outW * 0.1));
+    const padY = Math.max(10, Math.round(outH * 0.12));
+    const scale = Math.max(
+      0.05,
+      Math.min(3.0, Math.min((outW - padX * 2) / safeSpanX, (outH - padY * 2) / safeSpanY)),
+    );
+    const offsetX = Math.max(0, (outW - safeSpanX * scale) * 0.5);
+    const offsetY = Math.max(0, (outH - safeSpanY * scale) * 0.5);
+    const strokeWidth = Math.max(2.0, Math.min(3.8, Math.max(2.2, safeSpanY * scale * 0.036)));
+    return { outW, outH, scale, offsetX, offsetY, strokeWidth, patchGrid: grid };
+  }
+
+  if (engineId === 'lfm3') {
+    const grid = LFM3_VISION_SPEC.factor;
+    const f2 = grid * grid;
+    const minPixels = LFM3_VISION_SPEC.minImageTokens * f2;
+    const maxPixels = LFM3_VISION_SPEC.maxImageTokens * f2;
+    const spanX = Math.max(safeSpanX, 24);
+    const spanY = Math.max(safeSpanY, 24);
+    const padRatio = 0.22;
+    const paddedW = spanX * (1 + padRatio * 2);
+    const paddedH = spanY * (1 + padRatio * 2);
+    const [outW, outH] = computeFactorAlignedSize(paddedW, paddedH, grid, minPixels, maxPixels);
+    const padX = Math.max(16, Math.round(outW * 0.1));
+    const padY = Math.max(14, Math.round(outH * 0.12));
+    const scale = Math.max(
+      0.05,
+      Math.min(3.0, Math.min((outW - padX * 2) / safeSpanX, (outH - padY * 2) / safeSpanY)),
+    );
+    const offsetX = Math.max(0, (outW - safeSpanX * scale) * 0.5);
+    const offsetY = Math.max(0, (outH - safeSpanY * scale) * 0.5);
+    const strokeWidth = Math.max(2.2, Math.min(4.2, Math.max(2.6, safeSpanY * scale * 0.034)));
+    return { outW, outH, scale, offsetX, offsetY, strokeWidth, patchGrid: grid };
+  }
+
+  const grid = LFM_VISION_SPEC.factor;
+  const minPixels = LFM_VISION_SPEC.minImageTokens * grid * grid; // 65,536 px
+  const spanX = Math.max(safeSpanX, 24);
+  const spanY = Math.max(safeSpanY, 24);
+  const aspect = spanX / spanY;
+
+  const targetGlyphH = aspect >= 1.35 ? 140 : 180;
+  const estScale = Math.max(0.32, Math.min(2.6, targetGlyphH / spanY));
+  const estPadOut = Math.max(
+    30,
+    Math.min(56, Math.round(Math.min(spanX, spanY) * estScale * 0.3)),
+  );
+  const maxAllowedW = Math.max(160, Math.floor(maxWidth / grid) * grid);
+  const maxAllowedH = Math.max(128, Math.floor(maxHeight / grid) * grid);
+
+  const capScaleW = Math.max(0.01, (maxAllowedW - estPadOut * 2) / spanX);
+  const capScaleH = Math.max(0.01, (maxAllowedH - estPadOut * 2) / spanY);
+  const scale = Math.min(Math.max(0.28, Math.min(2.6, targetGlyphH / spanY)), capScaleW, capScaleH);
+
+  const preferredPad = Math.max(
+    30,
+    Math.min(56, Math.round(Math.min(spanX * scale, spanY * scale) * 0.3)),
+  );
+  const maxPadW = Math.max(0, Math.floor((maxAllowedW - safeSpanX * scale) * 0.5));
+  const maxPadH = Math.max(0, Math.floor((maxAllowedH - safeSpanY * scale) * 0.5));
+  const padOut = Math.min(preferredPad, maxPadW, maxPadH);
+
+  const align = (v: number, minV: number, maxV: number) =>
+    Math.max(minV, Math.min(maxV, Math.ceil(v / grid) * grid));
+
+  let outW = align(safeSpanX * scale + padOut * 2, 192, maxAllowedW);
+  let outH = align(safeSpanY * scale + padOut * 2, 160, maxAllowedH);
+
+  // Ensure LFM2.5-VL minimum area (65,536 px = 256x256 equivalent) so the
+  // worker rarely needs to upscale small words after rendering.
+  if (outW * outH < minPixels) {
+    if (outW >= outH) {
+      while (outW * outH < minPixels && outH < maxAllowedH) {
+        outH += grid;
+      }
+      while (outW * outH < minPixels && outW < maxAllowedW) {
+        outW += grid;
+      }
+    } else {
+      while (outW * outH < minPixels && outW < maxAllowedW) {
+        outW += grid;
+      }
+      while (outW * outH < minPixels && outH < maxAllowedH) {
+        outH += grid;
+      }
+    }
+  }
+
+  const offsetX = Math.max(0, (outW - safeSpanX * scale) * 0.5);
+  const offsetY = Math.max(0, (outH - safeSpanY * scale) * 0.5);
+  const strokeWidth = Math.max(2.2, Math.min(4.2, Math.max(2.6, safeSpanY * scale * 0.032)));
+
+  return { outW, outH, scale, offsetX, offsetY, strokeWidth, patchGrid: grid };
+}
+
+/**
+ * Pure-JS bilinear RGBA resizer that flattens alpha against pure white paper.
+ * Eliminates any reliance on OffscreenCanvas, ImageData, or hidden ONNX ops inside workers.
+ */
+export function resizeRgbaToRgb(
+  src: OcrPixelImage,
+  targetW: number,
+  targetH: number,
+): Uint8Array {
+  const { width: sw, height: sh, data } = src;
+  const out = new Uint8Array(targetW * targetH * 3);
+
+  // Fast exact-size path (alpha-composite onto white paper)
+  if (sw === targetW && sh === targetH) {
+    for (let p = 0, s = 0, d = 0; p < sw * sh; p++, s += 4, d += 3) {
+      const a = data[s + 3];
+      if (a >= 255) {
+        out[d] = data[s];
+        out[d + 1] = data[s + 1];
+        out[d + 2] = data[s + 2];
+      } else {
+        const af = a / 255;
+        const inv = 1 - af;
+        out[d] = clampByte(Math.round(data[s] * af + 255 * inv));
+        out[d + 1] = clampByte(Math.round(data[s + 1] * af + 255 * inv));
+        out[d + 2] = clampByte(Math.round(data[s + 2] * af + 255 * inv));
+      }
+    }
+    return out;
+  }
+
+  // Bilinear sampling with half-pixel center alignment
+  const xRatio = sw / targetW;
+  const yRatio = sh / targetH;
+  const maxX = sw - 1;
+  const maxY = sh - 1;
+
+  for (let ty = 0; ty < targetH; ty++) {
+    const sy = Math.max(0, Math.min(maxY, (ty + 0.5) * yRatio - 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(maxY, y0 + 1);
+    const wy = sy - y0;
+    const wy0 = 1 - wy;
+
+    for (let tx = 0; tx < targetW; tx++) {
+      const sx = Math.max(0, Math.min(maxX, (tx + 0.5) * xRatio - 0.5));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(maxX, x0 + 1);
+      const wx = sx - x0;
+      const wx0 = 1 - wx;
+
+      const i00 = (y0 * sw + x0) * 4;
+      const i10 = (y0 * sw + x1) * 4;
+      const i01 = (y1 * sw + x0) * 4;
+      const i11 = (y1 * sw + x1) * 4;
+
+      const w00 = wx0 * wy0;
+      const w10 = wx * wy0;
+      const w01 = wx0 * wy;
+      const w11 = wx * wy;
+
+      const d = (ty * targetW + tx) * 3;
+      for (let c = 0; c < 3; c++) {
+        const a00 = data[i00 + 3] / 255;
+        const a10 = data[i10 + 3] / 255;
+        const a01 = data[i01 + 3] / 255;
+        const a11 = data[i11 + 3] / 255;
+
+        const v00 = data[i00 + c] * a00 + 255 * (1 - a00);
+        const v10 = data[i10 + c] * a10 + 255 * (1 - a10);
+        const v01 = data[i01 + c] * a01 + 255 * (1 - a01);
+        const v11 = data[i11 + c] * a11 + 255 * (1 - a11);
+
+        out[d + c] = clampByte(Math.round(v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11));
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Pure-JS RGBA -> normalized RGB Float32 in CHW layout ([3, H, W]).
+ */
+function rgbBytesToNormalizedChw(
+  rgb: Uint8Array,
+  width: number,
+  height: number,
+  mean: readonly [number, number, number],
+  std: readonly [number, number, number],
+): Float32Array {
+  const hw = width * height;
+  const chw = new Float32Array(3 * hw);
+  const inv255 = 1 / 255;
+  const invStd0 = 1 / std[0];
+  const invStd1 = 1 / std[1];
+  const invStd2 = 1 / std[2];
+  for (let i = 0, p = 0; p < hw; p++, i += 3) {
+    chw[p] = (rgb[i] * inv255 - mean[0]) * invStd0;
+    chw[hw + p] = (rgb[i + 1] * inv255 - mean[1]) * invStd1;
+    chw[2 * hw + p] = (rgb[i + 2] * inv255 - mean[2]) * invStd2;
+  }
+  return chw;
+}
+
+/**
+ * Encodes an RGBA stroke image into a factor-28 aligned normalized RGB CHW tensor
+ * for LightOnOCR-3-1B-ONNX (PixtralImageProcessor CLIP mean/std, patch=14, merge=2).
+ */
+export function encodeLighton3VisionInputs(
+  img: OcrPixelImage,
+  inkRatio: number,
+): Lighton3VisionEncoded {
+  const { factor, minImageTokens, maxImageTokens, mean, std } = LIGHTON3_VISION_SPEC;
+  const f2 = factor * factor;
+  const [targetW, targetH] = computeFactorAlignedSize(
+    img.width,
+    img.height,
+    factor,
+    minImageTokens * f2,
+    maxImageTokens * f2,
+  );
+  const rgb = resizeRgbaToRgb(img, targetW, targetH);
+  const pixelValues = rgbBytesToNormalizedChw(rgb, targetW, targetH, mean, std);
+
+  if (hasNonFiniteValues(pixelValues)) {
+    throw new Error('Valori non validi (NaN/Infinity) generati dalla codifica visione LightOnOCR-3.');
+  }
+
+  const numImageTokens = (targetH / factor) * (targetW / factor);
+  return {
+    kind: 'lighton3',
+    width: targetW,
+    height: targetH,
+    pixelValues,
+    pixelDims: [1, 3, targetH, targetW],
+    imageSizes: BigInt64Array.from([BigInt(targetH), BigInt(targetW)]),
+    imageSizesDims: [1, 2],
+    numImageTokens,
+    inkRatio,
+  };
+}
+
+/**
+ * Encodes an RGBA stroke image into flattened temporal patches matching
+ * Lfm3VlImageProcessor / Qwen2VLImageProcessor bit-for-bit:
+ *   permute(0, 3, 6, 4, 7, 2, 1, 5, 8) -> [gh * gw, 3 * 2 * 16 * 16]
+ */
+export function encodeLfm3VisionInputs(
+  img: OcrPixelImage,
+  inkRatio: number,
+): Lfm3VisionEncoded {
+  const {
+    patchSize,
+    spatialMergeSize: merge,
+    temporalPatchSize: tp,
+    factor,
+    minImageTokens,
+    maxImageTokens,
+    mean,
+    std,
+  } = LFM3_VISION_SPEC;
+
+  const f2 = factor * factor;
+  const [targetW, targetH] = computeFactorAlignedSize(
+    img.width,
+    img.height,
+    factor,
+    minImageTokens * f2,
+    maxImageTokens * f2,
+  );
+  const rgb = resizeRgbaToRgb(img, targetW, targetH);
+  const chw = rgbBytesToNormalizedChw(rgb, targetW, targetH, mean, std);
+
+  const gh = targetH / patchSize;
+  const gw = targetW / patchSize;
+  const hw = targetH * targetW;
+  const patchDim = 3 * tp * patchSize * patchSize; // 1536
+  const numPatches = gh * gw;
+  const pixelValues = new Float32Array(numPatches * patchDim);
+
+  let off = 0;
+  const hmCount = gh / merge;
+  const wmCount = gw / merge;
+  for (let hm = 0; hm < hmCount; hm++) {
+    for (let wm = 0; wm < wmCount; wm++) {
+      for (let my = 0; my < merge; my++) {
+        const yBase = (hm * merge + my) * patchSize;
+        for (let mx = 0; mx < merge; mx++) {
+          const xBase = (wm * merge + mx) * patchSize;
+          for (let c = 0; c < 3; c++) {
+            const cOff = c * hw;
+            for (let t = 0; t < tp; t++) {
+              for (let py = 0; py < patchSize; py++) {
+                const rowOff = cOff + (yBase + py) * targetW + xBase;
+                for (let px = 0; px < patchSize; px++) {
+                  pixelValues[off++] = chw[rowOff + px];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (hasNonFiniteValues(pixelValues)) {
+    throw new Error('Valori non validi (NaN/Infinity) generati dalla codifica visione LFM3-VL.');
+  }
+
+  const numImageTokens = (gh * gw) / (merge * merge);
+  return {
+    kind: 'lfm3',
+    width: targetW,
+    height: targetH,
+    pixelValues,
+    pixelDims: [numPatches, patchDim],
+    imageGridThw: BigInt64Array.from([1n, BigInt(gh), BigInt(gw)]),
+    imageGridThwDims: [1, 3],
+    numImageTokens,
+    inkRatio,
+  };
+}
+
+/**
+ * Encodes an RGBA stroke image into exact padded patches for LFM2.5-VL-450M-ONNX,
+ * bypassing Lfm2VlImageProcessor's interpolate_4d() / TensorOpRegistry extra ONNX session.
+ */
+export function encodeLfmVisionInputs(
+  img: OcrPixelImage,
+  inkRatio: number,
+): LfmVisionEncoded {
+  const {
+    patchSize,
+    downsampleFactor,
+    factor,
+    maxNumPatches,
+    minImageTokens,
+    maxImageTokens,
+    mean,
+    std,
+  } = LFM_VISION_SPEC;
+
+  const f2 = factor * factor; // 1024
+  const [targetW, targetH] = computeFactorAlignedSize(
+    img.width,
+    img.height,
+    factor,
+    minImageTokens * f2,
+    maxImageTokens * f2,
+  );
+  const rgb = resizeRgbaToRgb(img, targetW, targetH);
+  const chw = rgbBytesToNormalizedChw(rgb, targetW, targetH, mean, std);
+
+  const ph = Math.floor(targetH / patchSize);
+  const pw = Math.floor(targetW / patchSize);
+  const activePatches = Math.max(1, Math.min(maxNumPatches, ph * pw));
+  const patchDim = patchSize * patchSize * 3; // 768
+  const hw = targetH * targetW;
+
+  // LFM2.5-VL vision_encoder ONNX accepts dynamic max_num_patches, so sending only
+  // active patches avoids running 12 SigLIP2 attention/MLP layers over zero-padding.
+  const pixelValues = new Float32Array(activePatches * patchDim);
+  const pixelAttentionMask = new BigInt64Array(activePatches);
+  pixelAttentionMask.fill(1n);
+
+  for (let py = 0; py < ph; py++) {
+    for (let px = 0; px < pw; px++) {
+      const patchIdx = py * pw + px;
+      if (patchIdx >= activePatches) break;
+      let off = patchIdx * patchDim;
+      for (let dy = 0; dy < patchSize; dy++) {
+        const row = (py * patchSize + dy) * targetW + px * patchSize;
+        for (let dx = 0; dx < patchSize; dx++) {
+          const p = row + dx;
+          pixelValues[off++] = chw[p];
+          pixelValues[off++] = chw[hw + p];
+          pixelValues[off++] = chw[2 * hw + p];
+        }
+      }
+    }
+  }
+
+  if (hasNonFiniteValues(pixelValues)) {
+    throw new Error('Valori non validi (NaN/Infinity) generati dalla codifica visione LFM.');
+  }
+
+  const ds = (s: number) => Math.ceil(Math.floor(s / patchSize) / downsampleFactor);
+  const numImageTokens = ds(targetH) * ds(targetW);
+
+  return {
+    kind: 'lfm',
+    width: targetW,
+    height: targetH,
+    pixelValues,
+    pixelDims: [1, activePatches, patchDim],
+    pixelAttentionMask,
+    pixelAttentionMaskDims: [1, activePatches],
+    spatialShapes: BigInt64Array.from([BigInt(ph), BigInt(pw)]),
+    spatialShapesDims: [1, 2],
+    numImageTokens,
+    inkRatio,
+  };
+}
+
+/**
+ * Encodes an RGBA stroke image into a single-channel normalized 448x448 float32 tensor
+ * for TexTeller 3, matching ViTFeatureExtractor (mean=0.9545467, std=0.15394445).
+ */
+export function encodeTextellerVisionInputs(
+  img: OcrPixelImage,
+  inkRatio: number,
+): TextellerVisionEncoded {
+  const { size, mean, std } = TEXTELLER_VISION_SPEC;
+  const inv255 = 1 / 255;
+  const invStd = 1 / std;
+  const rgb = resizeRgbaToRgb(img, size, size);
+  const pixelValues = new Float32Array(size * size);
+
+  for (let p = 0, s = 0; p < size * size; p++, s += 3) {
+    // Match RawImage.grayscale() rounding exactly
+    const gray = Math.round(0.2989 * rgb[s] + 0.587 * rgb[s + 1] + 0.114 * rgb[s + 2]);
+    pixelValues[p] = (gray * inv255 - mean) * invStd;
+  }
+
+  if (hasNonFiniteValues(pixelValues)) {
+    throw new Error('Valori non validi (NaN/Infinity) generati dalla codifica visione TexTeller.');
+  }
+
+  return {
+    kind: 'texteller',
+    width: size,
+    height: size,
+    pixelValues,
+    pixelDims: [1, 1, size, size],
+    inkRatio,
+  };
+}
+
+/**
+ * Pure-JS vision encoder entry point for all local OCR engines.
+ * Validates pixels, resizes cleanly without OffscreenCanvas or hidden ONNX ops,
+ * normalizes, packs patches, and verifies finite values before model inference.
+ */
+export function encodeVisionInputs(
+  engineId: LocalEngineId,
+  img: OcrPixelImage,
+): VisionEncodedInputs {
+  const check = validatePixelImage(img);
+  if (!check.valid) {
+    throw new Error(check.reason ?? 'Immagine non valida per la codifica visione.');
+  }
+  if (engineId === 'lfm') {
+    return encodeLfmVisionInputs(img, check.inkRatio);
+  }
+  if (engineId === 'lfm3') {
+    return encodeLfm3VisionInputs(img, check.inkRatio);
+  }
+  if (engineId === 'lighton3') {
+    return encodeLighton3VisionInputs(img, check.inkRatio);
+  }
+  return encodeTextellerVisionInputs(img, check.inkRatio);
+}
+
+/**
+ * Expands the single image placeholder token in a chat template prompt into the exact
+ * sequence expected by the VLM vision encoder's merged embeddings.
+ */
+export function expandImagePlaceholderTokens(
+  engineId: 'lfm' | 'lfm3' | 'lighton3',
+  prompt: string,
+  numImageTokens: number,
+): string {
+  const count = Math.max(1, Math.floor(numImageTokens));
+  if (engineId === 'lighton3') {
+    const token = LIGHTON3_VISION_SPEC.imageToken;
+    if (!prompt.includes(token)) {
+      throw new Error('Template prompt LightOnOCR-3 privo del token immagine.');
+    }
+    return prompt.replace(token, token.repeat(count));
+  }
+  if (engineId === 'lfm3') {
+    const token = LFM3_VISION_SPEC.imageToken;
+    if (!prompt.includes(token)) {
+      throw new Error('Template prompt LFM3-VL privo del token immagine.');
+    }
+    return prompt.replace(token, token.repeat(count));
+  }
+  const { imageToken, imageStartToken, imageEndToken } = LFM_VISION_SPEC;
+  if (!prompt.includes(imageToken)) {
+    throw new Error('Template prompt LFM privo del token immagine.');
+  }
+  return prompt.replace(
+    imageToken,
+    `${imageStartToken}${imageToken.repeat(count)}${imageEndToken}`,
+  );
+}

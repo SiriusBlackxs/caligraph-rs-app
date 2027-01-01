@@ -251,12 +251,12 @@ export function latexToReadableMath(raw: string, depth = 0): string {
   let s = raw.trim();
   if (!s) return '';
 
-  // Strip surrounding math delimiters ($...$, $$...$$, \(...\), \[...\])
+  // Strip surrounding math delimiters ($...$, $$...$$, \(...\), \[...\], incl. doubled \[ from TexTeller3)
   s = s
     .replace(/^\$\$([\s\S]*?)\$\$$/, '$1')
     .replace(/^\$([\s\S]*?)\$$/, '$1')
     .replace(/^\\\(([\s\S]*?)\\\)$/, '$1')
-    .replace(/^\\\[([\s\S]*?)\\\]$/, '$1')
+    .replace(/^(?:\\\[)+\s*([\s\S]*?)\s*(?:\\\])+$/, '$1')
     .replace(/\\(?:left|right|displaystyle|textstyle|quad|qquad)(?![a-zA-Z])/g, ' ')
     .replace(/\\[,;:!]/g, ' ');
 
@@ -375,6 +375,22 @@ export function isSuspiciousOcrOutput(raw: string): boolean {
   return false;
 }
 
+function stripThinkTags(raw: string): string {
+  let s = raw
+    .normalize('NFC')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '');
+  // Qwen3.5 with enable_thinking=false places <think>\n\n</think> in the prompt and
+  // occasionally echoes a stray closing </think> mid-output (e.g. "HI\n</think>\n\nHI").
+  const closeIdx = s.toLowerCase().lastIndexOf('</think>');
+  if (closeIdx >= 0) {
+    const after = s.slice(closeIdx + '</think>'.length).trim();
+    const before = s.slice(0, closeIdx).replace(/<\/?think>/gi, '').trim();
+    s = after || before;
+  }
+  return s;
+}
+
 /**
  * Strips quotes, prefixes, or markdown wrappers occasionally emitted by local VLMs,
  * and rejects figure-caption hallucinations or repetition loops.
@@ -384,11 +400,8 @@ export function cleanLocalModelOutput(
   isMathModel = false,
   maxExpectedChars?: number,
 ): string {
-  // Strip <think>...</think> reasoning blocks and special stop tokens BEFORE hallucination checks
-  const withoutThink = raw
-    .normalize('NFC')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<think>[\s\S]*$/gi, '')
+  // Strip <think>...</think> reasoning blocks, orphan </think>, and special stop tokens BEFORE hallucination checks
+  const withoutThink = stripThinkTags(raw)
     .replace(SPECIAL_TOKENS_RE, '')
     .replace(/<\/s>|<s>/gi, '');
 
@@ -480,9 +493,7 @@ export function isNaNLogitCorruption(raw: string): boolean {
  * VLM output was rejected or empty (without exposing huge text blobs).
  */
 export function describeEmptyOcrResult(raw: string): string {
-  const cleanedRaw = raw
-    .normalize('NFC')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+  const cleanedRaw = stripThinkTags(raw)
     .replace(/<\|(?:im_end|im_start|endoftext|end_of_text|end|begin_of_text|vision_pad|vision_end|image_pad)\|>/gi, '')
     .replace(/<\/s>|<s>/gi, '')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')

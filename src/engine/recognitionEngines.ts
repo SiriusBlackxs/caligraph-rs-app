@@ -1,7 +1,7 @@
-export type RecognitionEngineId = 'auto' | 'lighton' | 'glm' | 'qwen';
+export type RecognitionEngineId = 'auto' | 'lfm' | 'lfm3' | 'lighton3' | 'texteller';
 export type LocalEngineId = Exclude<RecognitionEngineId, 'auto'>;
 
-export const LOCAL_ENGINE_IDS = ['lighton', 'glm', 'qwen'] as const satisfies readonly LocalEngineId[];
+export const LOCAL_ENGINE_IDS = ['lfm', 'lfm3', 'lighton3', 'texteller'] as const satisfies readonly LocalEngineId[];
 
 export type LocalEngineStatus =
   | 'idle'
@@ -25,6 +25,7 @@ export interface RecognitionEngineMeta {
   isMathOnly?: boolean;
   maxNewTokens?: number;
   expectedWeightFiles?: number;
+  recognizeTimeoutMs?: number;
 }
 
 export interface LocalEngineState {
@@ -40,6 +41,7 @@ export interface LocalEngineState {
 export const RECOGNITION_ENGINE_STORAGE_KEY = 'caligraph.recognitionEngine.v1';
 export const LIGHTON_PREFER_CPU_STORAGE_KEY = 'caligraph.lightonPreferCpu.v1';
 export const LIGHTON_MANUAL_CPU_STORAGE_KEY = 'caligraph.lightonForceCpuManual.v1';
+export const ENGINE_PREFER_CPU_STORAGE_PREFIX = 'caligraph.forceCpuManual.v2.';
 
 export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
   {
@@ -50,65 +52,87 @@ export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
     isLocal: true,
   },
   {
-    id: 'lighton',
-    label: 'LightOn 3',
-    meta: '~720 MB · OCR',
-    description: 'LightOnOCR-3 1B (nov 2026) in Q4: OCR leggero e veloce (Pixtral + Qwen3).',
-    caveat: 'Usa WebGPU se stabile; se la GPU sbaglia o si resetta passa automaticamente alla modalità CPU (stabile) senza riscaricare nulla.',
+    id: 'lfm',
+    label: 'LFM2.5-VL',
+    meta: '~301 MB · IT + Mate',
+    description: 'Liquid AI LFM2.5-VL 450M ufficiale ONNX: leggero, veloce e verificato su italiano con accenti, inglese e formule.',
+    caveat: 'Su Linux parte in CPU stabile (con opzione "Prova GPU"); altrove usa WebGPU (Q4F16) con fallback automatico a CPU (Q4).',
+    isLocal: true,
+    requiresWebGpu: false,
+    modelId: 'onnx-community/LFM2.5-VL-450M-ONNX',
+    sizeLabel: '~301 MB',
+    maxNewTokens: 96,
+    expectedWeightFiles: 6,
+  },
+  {
+    id: 'lighton3',
+    label: 'LightOnOCR-3',
+    meta: '~755 MB · Top OCR',
+    description: 'LightOnOCR-3 1B (nov 2026, Apache 2.0): modello OCR dedicato e preciso per italiano, accenti, corsivo e formule LaTeX.',
+    caveat: 'Solo quantizzazione Q4 (compatibile CPU stabile e WebGPU). Più preciso ma più pesante di LFM2.5-VL.',
     isLocal: true,
     requiresWebGpu: false,
     modelId: 'tpendragon/LightOnOCR-3-1B-ONNX',
-    sizeLabel: '~720 MB',
-    maxNewTokens: 80,
+    sizeLabel: '~755 MB',
+    maxNewTokens: 96,
     expectedWeightFiles: 6,
+    recognizeTimeoutMs: 65_000,
   },
   {
-    id: 'glm',
-    label: 'GLM-OCR',
-    meta: '~2,1 GB · LaTeX',
-    description: 'GLM-OCR 0.9B (mar 2026) in FP16 su WebGPU: top per formule LaTeX complesse, frazioni e integrali.',
-    caveat: 'Richiede WebGPU (modalità formule). Converte il LaTeX riconosciuto in simboli leggibili.',
+    id: 'lfm3',
+    label: 'LFM3-VL 2B',
+    meta: '~1,24 GB · Flagship 2B',
+    description: 'Liquid AI LFM3-VL 2B (ott 2026): il modello locale più potente e completo per italiano, accenti, corsivo e formule complesse.',
+    caveat: 'Circa 1,24 GB su WebGPU (Q4F16) o ~1,42 GB su CPU (Q4). Su Linux parte in CPU stabile (con "Prova GPU"). Richiede ~2 GB di RAM libera.',
     isLocal: true,
-    requiresWebGpu: true,
-    modelId: 'onnx-community/GLM-OCR-ONNX',
-    sizeLabel: '~2,1 GB',
+    requiresWebGpu: false,
+    modelId: 'onnx-community/LFM3-VL-2B-ONNX',
+    sizeLabel: '~1,24 GB',
+    maxNewTokens: 96,
+    expectedWeightFiles: 6,
+    recognizeTimeoutMs: 90_000,
+  },
+  {
+    id: 'texteller',
+    label: 'TexTeller 3',
+    meta: '~193 MB · LaTeX',
+    description: 'TexTeller 3 ONNX dedicato alle formule: riconosce frazioni, potenze, radici e simboli LaTeX in pochi secondi.',
+    caveat: 'Leggerissimo (modalità formule). Funziona sia su WebGPU (Q4F16) che su CPU (Q4) e converte il LaTeX in simboli leggibili.',
+    isLocal: true,
+    requiresWebGpu: false,
+    modelId: 'onnx-community/TexTeller3-ONNX',
+    sizeLabel: '~193 MB',
     isMathOnly: true,
-    maxNewTokens: 192,
-    expectedWeightFiles: 6,
-  },
-  {
-    id: 'qwen',
-    label: 'Qwen3.5 4B',
-    meta: '~2,9 GB · IT + Mate',
-    description: 'Qwen3.5 4B visivo (ott 2026) in locale su WebGPU. Stato dell\'arte su italiano con accenti, corsivo e formule.',
-    caveat: 'Richiede WebGPU (Q4F16, fallback Q4 senza FP16) e PC o tablet moderno.',
-    isLocal: true,
-    requiresWebGpu: true,
-    modelId: 'onnx-community/Qwen3.5-4B-ONNX-OPT',
-    sizeLabel: '~2,9 GB',
     maxNewTokens: 128,
-    expectedWeightFiles: 7,
+    expectedWeightFiles: 2,
   },
 ] as const;
 
 export const RECOGNITION_ENGINE_MAP: Readonly<Record<RecognitionEngineId, RecognitionEngineMeta>> = {
   auto: RECOGNITION_ENGINES[0],
-  lighton: RECOGNITION_ENGINES[1],
-  glm: RECOGNITION_ENGINES[2],
-  qwen: RECOGNITION_ENGINES[3],
+  lfm: RECOGNITION_ENGINES[1],
+  lighton3: RECOGNITION_ENGINES[2],
+  lfm3: RECOGNITION_ENGINES[3],
+  texteller: RECOGNITION_ENGINES[4],
 };
 
 export const VALID_RECOGNITION_ENGINE_IDS = new Set<RecognitionEngineId>([
   'auto',
-  'lighton',
-  'glm',
-  'qwen',
+  'lfm',
+  'lfm3',
+  'lighton3',
+  'texteller',
 ]);
 
 export function parseRecognitionEngineId(raw: unknown): RecognitionEngineId {
-  if (typeof raw === 'string' && VALID_RECOGNITION_ENGINE_IDS.has(raw as RecognitionEngineId)) {
+  if (typeof raw !== 'string') return 'auto';
+  if (VALID_RECOGNITION_ENGINE_IDS.has(raw as RecognitionEngineId)) {
     return raw as RecognitionEngineId;
   }
+  // Migrate removed legacy/older engine IDs to verified replacements
+  if (raw === 'qwen') return 'lfm';
+  if (raw === 'lighton' || raw === 'trocr') return 'lighton3';
+  if (raw === 'glm') return 'texteller';
   return 'auto';
 }
 
@@ -122,9 +146,14 @@ export function isLocalRecognitionEngine(id: RecognitionEngineId): boolean {
   return RECOGNITION_ENGINE_MAP[id].isLocal;
 }
 
-const REQUIRED_ONNX_COMPONENTS = [
+const VLM_ONNX_COMPONENTS = [
   'vision_encoder',
   'embed_tokens',
+  'decoder_model_merged',
+] as const;
+
+const ENCODER_DECODER_ONNX_COMPONENTS = [
+  'encoder_model',
   'decoder_model_merged',
 ] as const;
 
@@ -147,8 +176,7 @@ export function urlMatchesModelId(url: string, modelId: string): boolean {
 export function getAllowedEngineDtypes(
   engineId: LocalEngineId,
 ): readonly ('fp16' | 'q4' | 'q4f16')[] {
-  if (engineId === 'lighton') return ['q4'];
-  if (engineId === 'glm') return ['fp16'];
+  if (engineId === 'lighton3') return ['q4'];
   return ['q4f16', 'q4'];
 }
 
@@ -162,9 +190,13 @@ function isWeightUrlForDtype(
   return lower.endsWith(`/${base}`) || lower.includes(`/${base}_data`);
 }
 
+function isEncoderDecoderEngine(engineId: LocalEngineId): boolean {
+  return engineId === 'texteller';
+}
+
 /**
- * Checks whether all ONNX graph + external weight chunks for a specific dtype
- * are actually present in Cache API URLs (rejects tiny partial downloads and
+ * Checks whether all ONNX graph (+ external weight chunks when used) for a
+ * specific dtype are present in Cache API URLs (rejects partial downloads and
  * mixed-dtype leftovers).
  */
 export function isModelDtypeCachedComplete(
@@ -175,7 +207,9 @@ export function isModelDtypeCachedComplete(
   const meta = RECOGNITION_ENGINE_MAP[engineId];
   const modelId = meta.modelId;
   if (!modelId) return false;
-  const expectedFiles = meta.expectedWeightFiles ?? 6;
+  const isEncDec = isEncoderDecoderEngine(engineId);
+  const components = isEncDec ? ENCODER_DECODER_ONNX_COMPONENTS : VLM_ONNX_COMPONENTS;
+  const expectedFiles = meta.expectedWeightFiles ?? (isEncDec ? 2 : 6);
   const matched = new Set<string>();
 
   for (const url of urls) {
@@ -192,7 +226,7 @@ export function isModelDtypeCachedComplete(
       continue;
     }
     const lower = decodedPath.toLowerCase();
-    for (const component of REQUIRED_ONNX_COMPONENTS) {
+    for (const component of components) {
       if (isWeightUrlForDtype(lower, component, dtype)) {
         matched.add(lower);
         break;
@@ -200,8 +234,9 @@ export function isModelDtypeCachedComplete(
     }
   }
 
-  if (matched.size < Math.min(expectedFiles, REQUIRED_ONNX_COMPONENTS.length * 2)) return false;
-  for (const component of REQUIRED_ONNX_COMPONENTS) {
+  const minFiles = isEncDec ? components.length : Math.min(expectedFiles, components.length * 2);
+  if (matched.size < minFiles) return false;
+  for (const component of components) {
     const graphSuffix = `/${component}_${dtype}.onnx`;
     const dataToken = `/${component}_${dtype}.onnx_data`;
     let hasGraph = false;
@@ -210,7 +245,7 @@ export function isModelDtypeCachedComplete(
       if (p.endsWith(graphSuffix)) hasGraph = true;
       if (p.includes(dataToken)) hasData = true;
     }
-    if (!hasGraph || !hasData) return false;
+    if (!hasGraph || (!isEncDec && !hasData)) return false;
   }
   return true;
 }
@@ -238,6 +273,9 @@ export function hasAnyCachedWeightForDtype(
 ): boolean {
   const modelId = RECOGNITION_ENGINE_MAP[engineId].modelId;
   if (!modelId) return false;
+  const components = isEncoderDecoderEngine(engineId)
+    ? ENCODER_DECODER_ONNX_COMPONENTS
+    : VLM_ONNX_COMPONENTS;
   for (const url of urls) {
     if (!urlMatchesModelId(url, modelId)) continue;
     let decodedPath: string;
@@ -252,7 +290,7 @@ export function hasAnyCachedWeightForDtype(
       continue;
     }
     const lower = decodedPath.toLowerCase();
-    for (const component of REQUIRED_ONNX_COMPONENTS) {
+    for (const component of components) {
       if (isWeightUrlForDtype(lower, component, dtype)) {
         return true;
       }
@@ -354,24 +392,62 @@ export function isWebGpuSupported(): boolean {
   return 'gpu' in navigator && Boolean((navigator as Navigator & { gpu?: unknown }).gpu);
 }
 
+/**
+ * Returns true on desktop Linux Chrome/Chromium where WebGPU is still marked
+ * experimental and Dawn/Vulkan driver hangs can freeze the entire browser tab.
+ * Mobile Android and ChromeOS are excluded.
+ */
+export function isExperimentalWebGpuPlatform(userAgent?: string, platform?: string): boolean {
+  const ua = (
+    userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '')
+  ).toLowerCase();
+  const plat = (
+    platform ??
+    (typeof navigator !== 'undefined'
+      ? ((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData
+          ?.platform ?? navigator.platform ?? '')
+      : '')
+  ).toLowerCase();
+  if (!ua && !plat) return false;
+  if (ua.includes('android') || ua.includes('cros') || plat.includes('android') || plat.includes('chrome os')) {
+    return false;
+  }
+  return plat.includes('linux') || ua.includes('linux') || ua.includes('x11');
+}
+
+/**
+ * Resolves whether a local engine should prefer stable CPU WASM execution:
+ * - '1' in localStorage: user explicitly forced CPU
+ * - '0' in localStorage: user explicitly opted into WebGPU ("Prova GPU")
+ * - unset: safely defaults to CPU on desktop Linux (experimental WebGPU)
+ */
+export function resolveDefaultPreferCpu(
+  rawStoredValue: string | null | undefined,
+  userAgent?: string,
+  platform?: string,
+): boolean {
+  if (rawStoredValue === '1') return true;
+  if (rawStoredValue === '0') return false;
+  return isExperimentalWebGpuPlatform(userAgent, platform);
+}
+
 export function getEngineDtype(
   engineId: LocalEngineId,
   hasWebGpu: boolean,
 ): 'fp16' | 'q4' | 'q4f16' {
-  if (engineId === 'lighton') {
-    return 'q4';
-  }
-  if (engineId === 'glm') {
-    return 'fp16';
-  }
+  if (engineId === 'lighton3') return 'q4';
   return hasWebGpu ? 'q4f16' : 'q4';
 }
 
-export function getQwenPrompt(language: 'it' | 'en'): string {
+export function getEngineRecognizeTimeoutMs(engineId: LocalEngineId, defaultMs = 45_000): number {
+  return RECOGNITION_ENGINE_MAP[engineId].recognizeTimeoutMs ?? defaultMs;
+}
+
+export function getLfmPrompt(language: 'it' | 'en'): string {
   if (language === 'en') {
-    return 'Transcribe only the exact handwritten text or math formula in this image. Keep accents, capitalization, and math symbols accurate. Output plain text only, with no explanations or quotes.';
+    return 'Transcribe only the exact text in this image. Output plain text only, with no explanations or quotes.';
   }
-  return 'Trascrivi solo il testo o la formula scritta a mano in questa immagine. Rispetta accenti italiani, maiuscole e simboli matematici. Rispondi solo con il testo nudo, senza spiegazioni né virgolette.';
+  return 'Trascrivi solo il testo presente in questa immagine. Rispondi solo con il testo nudo, senza spiegazioni né virgolette.';
 }
 
 /**
@@ -379,9 +455,10 @@ export function getQwenPrompt(language: 'it' | 'en'): string {
  * so greedy decoding stops cleanly even if generation_config metadata is missing.
  */
 export function getEngineEosTokenIds(engineId: LocalEngineId): readonly number[] {
-  if (engineId === 'lighton') return [151645, 151643];
-  if (engineId === 'glm') return [59246, 59253];
-  return [248046, 248044];
+  if (engineId === 'texteller') return [2];
+  if (engineId === 'lighton3') return [151645, 151643];
+  if (engineId === 'lfm3') return [124900];
+  return [7];
 }
 
 export interface ImageProcessorLike {
@@ -401,18 +478,14 @@ export interface ImageProcessorLike {
 
 /**
  * Patches missing image_processor flags when a Hugging Face repo omits keys
- * from preprocessor_config.json that are explicitly enabled in processor_config.json.
- * In particular, onnx-community/GLM-OCR-ONNX and onnx-community/Qwen3.5-4B-ONNX-OPT
- * omit `do_normalize: true` and `resample: 3` (bicubic) from preprocessor_config.json,
- * causing @huggingface/transformers to feed unnormalized [0, 1] pixels into the vision
- * encoder (which degrades recognition and induces runaway generation loops).
+ * from preprocessor_config.json that are implied by its normalization stats.
  */
 export function normalizeImageProcessorConfig(
   imageProcessor: ImageProcessorLike | null | undefined,
   engineId: LocalEngineId,
 ): { patchedNormalize: boolean; patchedResample: boolean } {
   let patchedNormalize = false;
-  let patchedResample = false;
+  const patchedResample = false;
   if (!imageProcessor || (typeof imageProcessor !== 'object' && typeof imageProcessor !== 'function')) {
     return { patchedNormalize, patchedResample };
   }
@@ -433,25 +506,14 @@ export function normalizeImageProcessorConfig(
     }
   }
 
-  if (imageProcessor.do_convert_rgb == null) {
+  const isSingleChannel =
+    engineId === 'texteller' ||
+    (Array.isArray(imageProcessor.image_mean) && imageProcessor.image_mean.length === 1);
+  if (imageProcessor.do_convert_rgb == null && !isSingleChannel) {
     imageProcessor.do_convert_rgb = true;
     if (imageProcessor.config && typeof imageProcessor.config === 'object') {
       imageProcessor.config.do_convert_rgb = true;
     }
-  }
-
-  // LightOnOCR-3, GLM-OCR, and Qwen3.5 all specify resample: 3 (bicubic) in processor_config.json
-  const configResampleMissing =
-    !imageProcessor.config || imageProcessor.config.resample == null;
-  if (
-    (engineId === 'lighton' || engineId === 'glm' || engineId === 'qwen') &&
-    (imageProcessor.resample == null || (configResampleMissing && imageProcessor.resample === 2))
-  ) {
-    imageProcessor.resample = 3;
-    if (imageProcessor.config && typeof imageProcessor.config === 'object') {
-      imageProcessor.config.resample = 3;
-    }
-    patchedResample = true;
   }
 
   return { patchedNormalize, patchedResample };
@@ -828,3 +890,46 @@ export function shouldTerminateUnresponsiveWorker(
   return !hasPendingWaitersOnWorker;
 }
 
+/**
+ * Decodes a base64 image data URL directly into bytes so the OCR worker can build
+ * a Blob via RawImage.fromBlob without going through fetch() / AssetLoadingContext.
+ */
+export function decodeBase64DataUrl(
+  dataUrl: string,
+): { mimeType: string; bytes: Uint8Array } | null {
+  if (typeof dataUrl !== 'string') return null;
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase();
+  const base64 = match[2].replace(/\s+/g, '');
+  if (!base64 || typeof atob !== 'function') return null;
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return { mimeType, bytes };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Guards internal eviction (`requestId < 0`) messages so a stale unload from an
+ * old worker (e.g. during restart_for_cpu) never clobbers the engine's new slot.
+ */
+export function shouldApplyInternalUnload(
+  currentWorkerMode: 'webgpu' | 'wasm' | undefined,
+  messageWorkerMode: 'webgpu' | 'wasm',
+): boolean {
+  return currentWorkerMode === undefined || currentWorkerMode === messageWorkerMode;
+}
+
+/**
+ * Detects worker errors indicating the model is no longer resident in memory,
+ * so the client exits the stale `'ready'` state instead of looping forever.
+ */
+export function isEngineNotReadyError(errorMsg: string): boolean {
+  return errorMsg.toLowerCase().includes('non è ancora pronto');
+}

@@ -79,10 +79,10 @@ import {
   isLocalEngineReady,
   loadLocalEngine,
   recognizeWithLocalEngine,
-  renderStrokesForOcr,
+  renderStrokesForOcrPixels,
   restartLocalEngine,
   subscribeLocalEngineStates,
-  switchLightOnDevice,
+  switchLocalEngineDevice,
   unloadLocalEngine,
   type LocalEngineStates,
 } from '../engine/localOcrClient';
@@ -1095,20 +1095,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     void restartLocalEngine(engine);
   }, []);
 
-  const handleSwitchLightOnDevice = useCallback((device: 'webgpu' | 'wasm') => {
-    if (recognitionEngineRef.current === 'lighton') {
-      for (const ctrl of clusterAbortControllersRef.current.values()) {
-        ctrl.abort();
+  const handleSwitchEngineDevice = useCallback(
+    (engine: Exclude<RecognitionEngineId, 'auto'>, device: 'webgpu' | 'wasm') => {
+      if (recognitionEngineRef.current === engine) {
+        for (const ctrl of clusterAbortControllersRef.current.values()) {
+          ctrl.abort();
+        }
+        clusterAbortControllersRef.current.clear();
+        setEditableCluster(null);
+        setEditingWord(false);
+        setContextStatus(null);
       }
-      clusterAbortControllersRef.current.clear();
-      setEditableCluster(null);
-      setEditingWord(false);
-      setContextStatus(null);
-    }
-    void switchLightOnDevice(device).catch(() => {
-      // Error state is already published through localEngineStates
-    });
-  }, []);
+      void switchLocalEngineDevice(engine, device).catch(() => {
+        // Error state is already published through localEngineStates
+      });
+    },
+    [],
+  );
 
   const handleClearPersonalLexicon = useCallback(() => {
     setPersonalLexicon(new Set());
@@ -1456,12 +1459,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         let localFallbackError: string | null = null;
         let fallbackOriginLabel: string | null = null;
 
-        // 0) Selected local offline engine (LightOn 3 / GLM-OCR / Qwen3.5 4B) when ready
+        // 0) Selected local offline engine (LFM2.5-VL / LightOnOCR-3 / LFM3-VL 2B / TexTeller 3) when ready
         if (selectedEngine !== 'auto') {
           const metaLabel = RECOGNITION_ENGINE_MAP[selectedEngine].label;
           if (isLocalEngineReady(selectedEngine)) {
-            const imageUrl = renderStrokesForOcr(input);
-            if (!imageUrl) {
+            const pixelImage = renderStrokesForOcrPixels(input, selectedEngine);
+            if (!pixelImage) {
               // Non-text stroke (divider or tiny speck): keep ink cleanly without sending to VLM
               if (latestAiRequestClusterIdRef.current === clusterId && !isStaleRequest()) {
                 setEditableCluster(null);
@@ -1473,7 +1476,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             try {
               const localRes = await recognizeWithLocalEngine(
                 selectedEngine,
-                imageUrl,
+                pixelImage,
                 recognitionLangRef.current,
                 controller.signal,
                 maxExpectedChars,
@@ -5750,7 +5753,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 onDeactivateLocalEngine={handleDeactivateLocalEngine}
                 onUnloadLocalEngine={handleUnloadLocalEngine}
                 onRestartLocalEngine={handleRestartLocalEngine}
-                onSwitchLightOnDevice={handleSwitchLightOnDevice}
+                onSwitchEngineDevice={handleSwitchEngineDevice}
                 personalLexiconCount={personalLexicon.size}
                 onClearPersonalLexicon={handleClearPersonalLexicon}
                 contextAiEnabled={contextAiEnabled}

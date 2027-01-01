@@ -11,6 +11,7 @@ import {
   Check,
   AlertCircle,
   ScanText,
+  Brain,
   FunctionSquare,
 } from 'lucide-react';
 import {
@@ -30,16 +31,17 @@ interface RecognitionEngineSelectorProps {
   onDeactivateEngine: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
   onUnloadEngine: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
   onRestartEngine?: (engineId: Exclude<RecognitionEngineId, 'auto'>) => void;
-  onSwitchLightOnDevice?: (device: 'webgpu' | 'wasm') => void;
+  onSwitchEngineDevice?: (engineId: Exclude<RecognitionEngineId, 'auto'>, device: 'webgpu' | 'wasm') => void;
   contextAiEnabled: boolean;
   onToggleContextAi: () => void;
 }
 
 const ENGINE_ICONS: Readonly<Record<RecognitionEngineId, React.ComponentType<{ className?: string }>>> = {
   auto: Zap,
-  lighton: ScanText,
-  glm: FunctionSquare,
-  qwen: Sparkles,
+  lfm: ScanText,
+  lighton3: Sparkles,
+  lfm3: Brain,
+  texteller: FunctionSquare,
 };
 
 export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps> = ({
@@ -50,7 +52,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
   onDeactivateEngine,
   onUnloadEngine,
   onRestartEngine,
-  onSwitchLightOnDevice,
+  onSwitchEngineDevice,
   contextAiEnabled,
   onToggleContextAi,
 }) => {
@@ -104,6 +106,8 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
               aria-checked={isSelected}
               onClick={() => onSelectEngine(engine.id)}
               className={`group flex flex-col items-start gap-1 px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer min-w-0 ${
+                engine.id === 'auto' ? 'col-span-2 ' : ''
+              }${
                 isSelected
                   ? 'bg-amber-500/12 border-amber-500/65 text-amber-100'
                   : 'bg-neutral-950 border-neutral-800 text-neutral-300 hover:border-neutral-700 hover:text-white'
@@ -327,37 +331,35 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                     Attivo solo in RAM (cache browser non salvata o spazio insufficiente): ricaricando la pagina o dopo un reset GPU dovrai riscaricarlo.
                   </p>
                 )}
-                {activeLocalId === 'lighton' &&
-                  onSwitchLightOnDevice &&
-                  activeLocalState.status === 'ready' && (
-                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-neutral-400">
-                      <span>
-                        Modalità:{' '}
-                        <span className="text-neutral-200 font-medium">
-                          {activeLocalState.device === 'wasm' ? 'CPU stabile' : 'GPU WebGPU'}
-                        </span>
+                {onSwitchEngineDevice && activeLocalState.status === 'ready' && (
+                  <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-neutral-400">
+                    <span>
+                      Modalità:{' '}
+                      <span className="text-neutral-200 font-medium">
+                        {activeLocalState.device === 'wasm' ? 'CPU stabile' : 'GPU WebGPU'}
                       </span>
-                      {activeLocalState.device === 'wasm' ? (
-                        isWebGpuSupported() && (
-                          <button
-                            type="button"
-                            onClick={() => onSwitchLightOnDevice('webgpu')}
-                            className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
-                          >
-                            Prova GPU
-                          </button>
-                        )
-                      ) : (
+                    </span>
+                    {activeLocalState.device === 'wasm' ? (
+                      isWebGpuSupported() && (
                         <button
                           type="button"
-                          onClick={() => onSwitchLightOnDevice('wasm')}
+                          onClick={() => onSwitchEngineDevice(activeLocalId, 'webgpu')}
                           className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
                         >
-                          Passa a CPU
+                          Prova GPU
                         </button>
-                      )}
-                    </div>
-                  )}
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onSwitchEngineDevice(activeLocalId, 'wasm')}
+                        className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
+                      >
+                        Passa a CPU
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
