@@ -8,6 +8,15 @@ export interface OcrPixelImage {
   width: number;
   height: number;
   data: Uint8ClampedArray;
+  /** Optional ink ratio computed by a prior validatePixelImage() pass to skip duplicate full-buffer scans. */
+  inkRatio?: number;
+}
+
+export interface EncodeVisionOptions {
+  /** Backend executing the model; CPU WASM uses a tighter image-token ceiling for lower prefill latency. */
+  device?: 'webgpu' | 'wasm';
+  /** Skip full-buffer validatePixelImage() when the caller already validated the exact RGBA buffer. */
+  prevalidatedInkRatio?: number;
 }
 
 export interface VisionCanvasLayout {
@@ -51,8 +60,8 @@ export interface LfmVisionEncoded {
   inkRatio: number;
 }
 
-export interface Lfm3VisionEncoded {
-  kind: 'lfm3';
+export interface Qwen35VisionEncoded {
+  kind: 'qwen35' | 'lighton4b';
   width: number;
   height: number;
   pixelValues: Float32Array;
@@ -63,22 +72,9 @@ export interface Lfm3VisionEncoded {
   inkRatio: number;
 }
 
-export interface Lighton3VisionEncoded {
-  kind: 'lighton3';
-  width: number;
-  height: number;
-  pixelValues: Float32Array;
-  pixelDims: [1, 3, number, number];
-  imageSizes: BigInt64Array;
-  imageSizesDims: [1, 2];
-  numImageTokens: number;
-  inkRatio: number;
-}
-
 export type VisionEncodedInputs =
   | LfmVisionEncoded
-  | Lfm3VisionEncoded
-  | Lighton3VisionEncoded
+  | Qwen35VisionEncoded
   | TextellerVisionEncoded;
 
 // Model vision specifications verified against official Hugging Face preprocessor_config.json
@@ -97,7 +93,7 @@ export const LFM_VISION_SPEC = {
   imageEndToken: '<|image_end|>',
 } as const;
 
-export const LFM3_VISION_SPEC = {
+export const QWEN35_VISION_SPEC = {
   patchSize: 16,
   spatialMergeSize: 2,
   temporalPatchSize: 2,
@@ -106,17 +102,6 @@ export const LFM3_VISION_SPEC = {
   maxImageTokens: 128, // crisp on Italian accents, cursive, and formulas
   mean: [0.5, 0.5, 0.5] as const,
   std: [0.5, 0.5, 0.5] as const,
-  imageToken: '<|image|>',
-} as const;
-
-export const LIGHTON3_VISION_SPEC = {
-  patchSize: 14,
-  spatialMergeSize: 2,
-  factor: 28, // patchSize * spatialMergeSize
-  minImageTokens: 24,
-  maxImageTokens: 64, // crisp on words/accents/formulas while staying responsive on CPU WASM
-  mean: [0.48145466, 0.4578275, 0.40821073] as const,
-  std: [0.26862954, 0.26130258, 0.27577711] as const,
   imageToken: '<|image_pad|>',
 } as const;
 
@@ -253,6 +238,7 @@ export function computeVisionCanvasLayout(
   engineId?: LocalEngineId,
   maxWidth = 1024,
   maxHeight = 384,
+  device?: 'webgpu' | 'wasm',
 ): VisionCanvasLayout {
   const safeSpanX = Math.max(rawSpanX, 1);
   const safeSpanY = Math.max(rawSpanY, 1);
@@ -278,34 +264,12 @@ export function computeVisionCanvasLayout(
     };
   }
 
-  if (engineId === 'lighton3') {
-    const grid = LIGHTON3_VISION_SPEC.factor;
+  if (engineId === 'qwen35' || engineId === 'lighton4b') {
+    const spec = QWEN35_VISION_SPEC;
+    const grid = spec.factor;
     const f2 = grid * grid;
-    const minPixels = LIGHTON3_VISION_SPEC.minImageTokens * f2;
-    const maxPixels = LIGHTON3_VISION_SPEC.maxImageTokens * f2;
-    const spanX = Math.max(safeSpanX, 20);
-    const spanY = Math.max(safeSpanY, 20);
-    const padRatio = 0.22;
-    const paddedW = spanX * (1 + padRatio * 2);
-    const paddedH = spanY * (1 + padRatio * 2);
-    const [outW, outH] = computeFactorAlignedSize(paddedW, paddedH, grid, minPixels, maxPixels);
-    const padX = Math.max(12, Math.round(outW * 0.1));
-    const padY = Math.max(10, Math.round(outH * 0.12));
-    const scale = Math.max(
-      0.05,
-      Math.min(3.0, Math.min((outW - padX * 2) / safeSpanX, (outH - padY * 2) / safeSpanY)),
-    );
-    const offsetX = Math.max(0, (outW - safeSpanX * scale) * 0.5);
-    const offsetY = Math.max(0, (outH - safeSpanY * scale) * 0.5);
-    const strokeWidth = Math.max(2.0, Math.min(3.8, Math.max(2.2, safeSpanY * scale * 0.036)));
-    return { outW, outH, scale, offsetX, offsetY, strokeWidth, patchGrid: grid };
-  }
-
-  if (engineId === 'lfm3') {
-    const grid = LFM3_VISION_SPEC.factor;
-    const f2 = grid * grid;
-    const minPixels = LFM3_VISION_SPEC.minImageTokens * f2;
-    const maxPixels = LFM3_VISION_SPEC.maxImageTokens * f2;
+    const minPixels = spec.minImageTokens * f2;
+    const maxPixels = (device === 'wasm' ? spec.minImageTokens : spec.maxImageTokens) * f2;
     const spanX = Math.max(safeSpanX, 24);
     const spanY = Math.max(safeSpanY, 24);
     const padRatio = 0.22;
@@ -377,6 +341,25 @@ export function computeVisionCanvasLayout(
     }
   }
 
+  if (device === 'wasm' && outW * outH > minPixels) {
+    const [clampedW, clampedH] = computeFactorAlignedSize(outW, outH, grid, minPixels, minPixels);
+    const padX = Math.max(16, Math.round(clampedW * 0.1));
+    const padY = Math.max(14, Math.round(clampedH * 0.12));
+    const clampedScale = Math.max(
+      0.05,
+      Math.min(2.6, Math.min((clampedW - padX * 2) / safeSpanX, (clampedH - padY * 2) / safeSpanY)),
+    );
+    return {
+      outW: clampedW,
+      outH: clampedH,
+      scale: clampedScale,
+      offsetX: Math.max(0, (clampedW - safeSpanX * clampedScale) * 0.5),
+      offsetY: Math.max(0, (clampedH - safeSpanY * clampedScale) * 0.5),
+      strokeWidth: Math.max(2.2, Math.min(4.2, Math.max(2.6, safeSpanY * clampedScale * 0.032))),
+      patchGrid: grid,
+    };
+  }
+
   const offsetX = Math.max(0, (outW - safeSpanX * scale) * 0.5);
   const offsetY = Math.max(0, (outH - safeSpanY * scale) * 0.5);
   const strokeWidth = Math.max(2.2, Math.min(4.2, Math.max(2.6, safeSpanY * scale * 0.032)));
@@ -398,7 +381,8 @@ export function resizeRgbaToRgb(
 
   // Fast exact-size path (alpha-composite onto white paper)
   if (sw === targetW && sh === targetH) {
-    for (let p = 0, s = 0, d = 0; p < sw * sh; p++, s += 4, d += 3) {
+    const totalPixels = sw * sh;
+    for (let p = 0, s = 0, d = 0; p < totalPixels; p++, s += 4, d += 3) {
       const a = data[s + 3];
       if (a >= 255) {
         out[d] = data[s];
@@ -406,20 +390,32 @@ export function resizeRgbaToRgb(
         out[d + 2] = data[s + 2];
       } else {
         const af = a / 255;
-        const inv = 1 - af;
-        out[d] = clampByte(Math.round(data[s] * af + 255 * inv));
-        out[d + 1] = clampByte(Math.round(data[s + 1] * af + 255 * inv));
-        out[d + 2] = clampByte(Math.round(data[s + 2] * af + 255 * inv));
+        const white = 255 * (1 - af);
+        out[d] = clampByte(Math.round(data[s] * af + white));
+        out[d + 1] = clampByte(Math.round(data[s + 1] * af + white));
+        out[d + 2] = clampByte(Math.round(data[s + 2] * af + white));
       }
     }
     return out;
   }
 
-  // Bilinear sampling with half-pixel center alignment
+  // Bilinear sampling with half-pixel center alignment and hoisted alpha/opaque fast path
   const xRatio = sw / targetW;
   const yRatio = sh / targetH;
   const maxX = sw - 1;
   const maxY = sh - 1;
+  const inv255 = 1 / 255;
+
+  const x0Arr = new Int32Array(targetW);
+  const x1Arr = new Int32Array(targetW);
+  const wxArr = new Float32Array(targetW);
+  for (let tx = 0; tx < targetW; tx++) {
+    const sx = Math.max(0, Math.min(maxX, (tx + 0.5) * xRatio - 0.5));
+    const x0 = Math.floor(sx);
+    x0Arr[tx] = x0 * 4;
+    x1Arr[tx] = Math.min(maxX, x0 + 1) * 4;
+    wxArr[tx] = sx - x0;
+  }
 
   for (let ty = 0; ty < targetH; ty++) {
     const sy = Math.max(0, Math.min(maxY, (ty + 0.5) * yRatio - 0.5));
@@ -427,37 +423,63 @@ export function resizeRgbaToRgb(
     const y1 = Math.min(maxY, y0 + 1);
     const wy = sy - y0;
     const wy0 = 1 - wy;
+    const row0 = y0 * sw * 4;
+    const row1 = y1 * sw * 4;
+    let d = ty * targetW * 3;
 
-    for (let tx = 0; tx < targetW; tx++) {
-      const sx = Math.max(0, Math.min(maxX, (tx + 0.5) * xRatio - 0.5));
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(maxX, x0 + 1);
-      const wx = sx - x0;
+    for (let tx = 0; tx < targetW; tx++, d += 3) {
+      const xo0 = x0Arr[tx];
+      const xo1 = x1Arr[tx];
+      const wx = wxArr[tx];
       const wx0 = 1 - wx;
 
-      const i00 = (y0 * sw + x0) * 4;
-      const i10 = (y0 * sw + x1) * 4;
-      const i01 = (y1 * sw + x0) * 4;
-      const i11 = (y1 * sw + x1) * 4;
+      const i00 = row0 + xo0;
+      const i10 = row0 + xo1;
+      const i01 = row1 + xo0;
+      const i11 = row1 + xo1;
 
       const w00 = wx0 * wy0;
       const w10 = wx * wy0;
       const w01 = wx0 * wy;
       const w11 = wx * wy;
 
-      const d = (ty * targetW + tx) * 3;
-      for (let c = 0; c < 3; c++) {
-        const a00 = data[i00 + 3] / 255;
-        const a10 = data[i10 + 3] / 255;
-        const a01 = data[i01 + 3] / 255;
-        const a11 = data[i11 + 3] / 255;
+      const a00Byte = data[i00 + 3];
+      const a10Byte = data[i10 + 3];
+      const a01Byte = data[i01 + 3];
+      const a11Byte = data[i11 + 3];
 
-        const v00 = data[i00 + c] * a00 + 255 * (1 - a00);
-        const v10 = data[i10 + c] * a10 + 255 * (1 - a10);
-        const v01 = data[i01 + c] * a01 + 255 * (1 - a01);
-        const v11 = data[i11 + c] * a11 + 255 * (1 - a11);
+      if ((a00Byte & a10Byte & a01Byte & a11Byte) === 255) {
+        out[d] = clampByte(Math.round(data[i00] * w00 + data[i10] * w10 + data[i01] * w01 + data[i11] * w11));
+        out[d + 1] = clampByte(Math.round(data[i00 + 1] * w00 + data[i10 + 1] * w10 + data[i01 + 1] * w01 + data[i11 + 1] * w11));
+        out[d + 2] = clampByte(Math.round(data[i00 + 2] * w00 + data[i10 + 2] * w10 + data[i01 + 2] * w01 + data[i11 + 2] * w11));
+      } else {
+        const a00 = a00Byte * inv255;
+        const a10 = a10Byte * inv255;
+        const a01 = a01Byte * inv255;
+        const a11 = a11Byte * inv255;
+        const wh00 = 255 * (1 - a00);
+        const wh10 = 255 * (1 - a10);
+        const wh01 = 255 * (1 - a01);
+        const wh11 = 255 * (1 - a11);
 
-        out[d + c] = clampByte(Math.round(v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11));
+        out[d] = clampByte(Math.round(
+          (data[i00] * a00 + wh00) * w00 +
+          (data[i10] * a10 + wh10) * w10 +
+          (data[i01] * a01 + wh01) * w01 +
+          (data[i11] * a11 + wh11) * w11,
+        ));
+        out[d + 1] = clampByte(Math.round(
+          (data[i00 + 1] * a00 + wh00) * w00 +
+          (data[i10 + 1] * a10 + wh10) * w10 +
+          (data[i01 + 1] * a01 + wh01) * w01 +
+          (data[i11 + 1] * a11 + wh11) * w11,
+        ));
+        out[d + 2] = clampByte(Math.round(
+          (data[i00 + 2] * a00 + wh00) * w00 +
+          (data[i10 + 2] * a10 + wh10) * w10 +
+          (data[i01 + 2] * a01 + wh01) * w01 +
+          (data[i11 + 2] * a11 + wh11) * w11,
+        ));
       }
     }
   }
@@ -490,62 +512,30 @@ function rgbBytesToNormalizedChw(
 }
 
 /**
- * Encodes an RGBA stroke image into a factor-28 aligned normalized RGB CHW tensor
- * for LightOnOCR-3-1B-ONNX (PixtralImageProcessor CLIP mean/std, patch=14, merge=2).
- */
-export function encodeLighton3VisionInputs(
-  img: OcrPixelImage,
-  inkRatio: number,
-): Lighton3VisionEncoded {
-  const { factor, minImageTokens, maxImageTokens, mean, std } = LIGHTON3_VISION_SPEC;
-  const f2 = factor * factor;
-  const [targetW, targetH] = computeFactorAlignedSize(
-    img.width,
-    img.height,
-    factor,
-    minImageTokens * f2,
-    maxImageTokens * f2,
-  );
-  const rgb = resizeRgbaToRgb(img, targetW, targetH);
-  const pixelValues = rgbBytesToNormalizedChw(rgb, targetW, targetH, mean, std);
-
-  if (hasNonFiniteValues(pixelValues)) {
-    throw new Error('Valori non validi (NaN/Infinity) generati dalla codifica visione LightOnOCR-3.');
-  }
-
-  const numImageTokens = (targetH / factor) * (targetW / factor);
-  return {
-    kind: 'lighton3',
-    width: targetW,
-    height: targetH,
-    pixelValues,
-    pixelDims: [1, 3, targetH, targetW],
-    imageSizes: BigInt64Array.from([BigInt(targetH), BigInt(targetW)]),
-    imageSizesDims: [1, 2],
-    numImageTokens,
-    inkRatio,
-  };
-}
-
-/**
  * Encodes an RGBA stroke image into flattened temporal patches matching
- * Lfm3VlImageProcessor / Qwen2VLImageProcessor bit-for-bit:
+ * Qwen2VLImageProcessorFast bit-for-bit:
  *   permute(0, 3, 6, 4, 7, 2, 1, 5, 8) -> [gh * gw, 3 * 2 * 16 * 16]
  */
-export function encodeLfm3VisionInputs(
+function encodeTemporalPatchVisionInputs(
   img: OcrPixelImage,
   inkRatio: number,
-): Lfm3VisionEncoded {
+  spec: typeof QWEN35_VISION_SPEC,
+  errorLabel: string,
+  maxImageTokensOverride?: number,
+) {
   const {
     patchSize,
     spatialMergeSize: merge,
     temporalPatchSize: tp,
     factor,
     minImageTokens,
-    maxImageTokens,
     mean,
     std,
-  } = LFM3_VISION_SPEC;
+  } = spec;
+  const maxImageTokens =
+    maxImageTokensOverride !== undefined
+      ? Math.max(minImageTokens, Math.min(spec.maxImageTokens, maxImageTokensOverride))
+      : spec.maxImageTokens;
 
   const f2 = factor * factor;
   const [targetW, targetH] = computeFactorAlignedSize(
@@ -591,20 +581,38 @@ export function encodeLfm3VisionInputs(
   }
 
   if (hasNonFiniteValues(pixelValues)) {
-    throw new Error('Valori non validi (NaN/Infinity) generati dalla codifica visione LFM3-VL.');
+    throw new Error(`Valori non validi (NaN/Infinity) generati dalla codifica visione ${errorLabel}.`);
   }
 
   const numImageTokens = (gh * gw) / (merge * merge);
   return {
-    kind: 'lfm3',
     width: targetW,
     height: targetH,
     pixelValues,
-    pixelDims: [numPatches, patchDim],
+    pixelDims: [numPatches, patchDim] as [number, number],
     imageGridThw: BigInt64Array.from([1n, BigInt(gh), BigInt(gw)]),
-    imageGridThwDims: [1, 3],
+    imageGridThwDims: [1, 3] as [1, 3],
     numImageTokens,
     inkRatio,
+  };
+}
+
+export function encodeQwen35VisionInputs(
+  img: OcrPixelImage,
+  inkRatio: number,
+  kind: 'qwen35' | 'lighton4b',
+  device?: 'webgpu' | 'wasm',
+): Qwen35VisionEncoded {
+  const maxTokensOverride = device === 'wasm' ? 64 : undefined;
+  return {
+    kind,
+    ...encodeTemporalPatchVisionInputs(
+      img,
+      inkRatio,
+      QWEN35_VISION_SPEC,
+      kind === 'lighton4b' ? 'LightOnOCR-3 4B' : 'Qwen3.5-2B',
+      maxTokensOverride,
+    ),
   };
 }
 
@@ -615,6 +623,7 @@ export function encodeLfm3VisionInputs(
 export function encodeLfmVisionInputs(
   img: OcrPixelImage,
   inkRatio: number,
+  device?: 'webgpu' | 'wasm',
 ): LfmVisionEncoded {
   const {
     patchSize,
@@ -622,10 +631,10 @@ export function encodeLfmVisionInputs(
     factor,
     maxNumPatches,
     minImageTokens,
-    maxImageTokens,
     mean,
     std,
   } = LFM_VISION_SPEC;
+  const maxImageTokens = device === 'wasm' ? minImageTokens : LFM_VISION_SPEC.maxImageTokens;
 
   const f2 = factor * factor; // 1024
   const [targetW, targetH] = computeFactorAlignedSize(
@@ -731,21 +740,26 @@ export function encodeTextellerVisionInputs(
 export function encodeVisionInputs(
   engineId: LocalEngineId,
   img: OcrPixelImage,
+  options?: EncodeVisionOptions,
 ): VisionEncodedInputs {
-  const check = validatePixelImage(img);
-  if (!check.valid) {
-    throw new Error(check.reason ?? 'Immagine non valida per la codifica visione.');
+  const prevalidated = options?.prevalidatedInkRatio ?? img.inkRatio;
+  let inkRatio: number;
+  if (typeof prevalidated === 'number' && Number.isFinite(prevalidated) && prevalidated > 0) {
+    inkRatio = prevalidated;
+  } else {
+    const check = validatePixelImage(img);
+    if (!check.valid) {
+      throw new Error(check.reason ?? 'Immagine non valida per la codifica visione.');
+    }
+    inkRatio = check.inkRatio;
   }
   if (engineId === 'lfm') {
-    return encodeLfmVisionInputs(img, check.inkRatio);
+    return encodeLfmVisionInputs(img, inkRatio, options?.device);
   }
-  if (engineId === 'lfm3') {
-    return encodeLfm3VisionInputs(img, check.inkRatio);
+  if (engineId === 'qwen35' || engineId === 'lighton4b') {
+    return encodeQwen35VisionInputs(img, inkRatio, engineId, options?.device);
   }
-  if (engineId === 'lighton3') {
-    return encodeLighton3VisionInputs(img, check.inkRatio);
-  }
-  return encodeTextellerVisionInputs(img, check.inkRatio);
+  return encodeTextellerVisionInputs(img, inkRatio);
 }
 
 /**
@@ -753,22 +767,16 @@ export function encodeVisionInputs(
  * sequence expected by the VLM vision encoder's merged embeddings.
  */
 export function expandImagePlaceholderTokens(
-  engineId: 'lfm' | 'lfm3' | 'lighton3',
+  engineId: 'lfm' | 'qwen35' | 'lighton4b',
   prompt: string,
   numImageTokens: number,
 ): string {
   const count = Math.max(1, Math.floor(numImageTokens));
-  if (engineId === 'lighton3') {
-    const token = LIGHTON3_VISION_SPEC.imageToken;
+  if (engineId === 'qwen35' || engineId === 'lighton4b') {
+    const token = QWEN35_VISION_SPEC.imageToken;
     if (!prompt.includes(token)) {
-      throw new Error('Template prompt LightOnOCR-3 privo del token immagine.');
-    }
-    return prompt.replace(token, token.repeat(count));
-  }
-  if (engineId === 'lfm3') {
-    const token = LFM3_VISION_SPEC.imageToken;
-    if (!prompt.includes(token)) {
-      throw new Error('Template prompt LFM3-VL privo del token immagine.');
+      const label = engineId === 'lighton4b' ? 'LightOnOCR-3 4B' : 'Qwen3.5-2B';
+      throw new Error(`Template prompt ${label} privo del token immagine.`);
     }
     return prompt.replace(token, token.repeat(count));
   }

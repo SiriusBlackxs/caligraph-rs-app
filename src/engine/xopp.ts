@@ -188,12 +188,47 @@ function buildXoppPageXml(
   ];
 
   if (backgroundImage) {
-    const m = /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(backgroundImage);
-    if (m) {
-      const b64 = m[1].replace(/\s+/g, '');
-      lines.push(
-        `<image left="0" top="0" right="${pageW.toFixed(2)}" bottom="${pageH.toFixed(2)}">${b64}</image>`,
-      );
+    const marker = ';base64,';
+    const b64Idx = backgroundImage.indexOf(marker);
+    if (
+      b64Idx !== -1 &&
+      (backgroundImage.startsWith('data:image/png;base64,') ||
+        backgroundImage.startsWith('data:image/jpeg;base64,') ||
+        backgroundImage.startsWith('data:image/webp;base64,'))
+    ) {
+      const rawB64 = backgroundImage.slice(b64Idx + marker.length);
+      let valid = rawB64.length > 0;
+      const chunks: string[] = [];
+      let segStart = 0;
+      for (let i = 0; i < rawB64.length; i++) {
+        const c = rawB64.charCodeAt(i);
+        const isWs = c === 32 || c === 10 || c === 13 || c === 9;
+        if (isWs) {
+          if (i > segStart) chunks.push(rawB64.slice(segStart, i));
+          segStart = i + 1;
+          continue;
+        }
+        const isB64 =
+          (c >= 65 && c <= 90) ||
+          (c >= 97 && c <= 122) ||
+          (c >= 48 && c <= 57) ||
+          c === 43 ||
+          c === 47 ||
+          c === 61;
+        if (!isB64) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) {
+        if (segStart < rawB64.length) chunks.push(rawB64.slice(segStart));
+        const b64 = chunks.length === 1 ? chunks[0] : chunks.join('');
+        if (b64.length > 0) {
+          lines.push(
+            `<image left="0" top="0" right="${pageW.toFixed(2)}" bottom="${pageH.toFixed(2)}">${b64}</image>`,
+          );
+        }
+      }
     }
   }
 
@@ -303,20 +338,45 @@ export function encodeNotebookXoppGzip(
   return gzipSync(strToU8(xml));
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function computeCrc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
 export function decodeXoppGzip(bytes: Uint8Array): string {
   if (bytes.length > MAX_XOPP_INPUT_BYTES) {
     throw new Error('File .xopp troppo grande.');
   }
   // Support both GZIP-compressed .xopp and raw plain XML .xoj/.xopp
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (bytes.length < 18 || bytes[2] !== 0x08) {
+      throw new Error('File .xopp compresso non valido o troncato.');
+    }
     const chunks: Uint8Array[] = [];
     let totalBytes = 0;
-    const gunzip = new Gunzip((chunk) => {
+    let sawFinal = false;
+    const gunzip = new Gunzip((chunk, final) => {
       totalBytes += chunk.length;
       if (totalBytes > MAX_XOPP_DECOMPRESSED_BYTES) {
         throw new Error('Contenuto .xopp decompresso troppo grande.');
       }
-      chunks.push(chunk);
+      if (chunk.length > 0) chunks.push(chunk);
+      if (final) sawFinal = true;
     });
     // Push in slices so large zip bombs abort early without allocating everything first
     const sliceSize = 64 * 1024;
@@ -324,11 +384,20 @@ export function decodeXoppGzip(bytes: Uint8Array): string {
       const end = Math.min(offset + sliceSize, bytes.length);
       gunzip.push(bytes.subarray(offset, end), end === bytes.length);
     }
+    if (!sawFinal) {
+      throw new Error('File .xopp compresso non valido o troncato.');
+    }
     const merged = new Uint8Array(totalBytes);
     let pos = 0;
     for (const c of chunks) {
       merged.set(c, pos);
       pos += c.length;
+    }
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const expectedCrc = dv.getUint32(bytes.length - 8, true);
+    const expectedSize = dv.getUint32(bytes.length - 4, true);
+    if (expectedSize !== (totalBytes >>> 0) || computeCrc32(merged) !== expectedCrc) {
+      throw new Error('File .xopp compresso corrotto o troncato.');
     }
     return strFromU8(merged);
   }
@@ -355,13 +424,69 @@ const XOPP_NAMED_COLORS: Record<string, string> = {
 function parseXoppColor(raw: string | undefined): string {
   if (!raw) return '#18181b';
   const trimmed = raw.trim().toLowerCase();
-  if (XOPP_NAMED_COLORS[trimmed]) return XOPP_NAMED_COLORS[trimmed];
+  if (Object.prototype.hasOwnProperty.call(XOPP_NAMED_COLORS, trimmed)) {
+    return XOPP_NAMED_COLORS[trimmed];
+  }
   if (/^#[0-9a-f]{3}$/.test(trimmed)) {
     return `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`;
   }
   if (/^#[0-9a-f]{6}$/.test(trimmed)) return trimmed;
   if (/^#[0-9a-f]{8}$/.test(trimmed)) return trimmed.slice(0, 7);
   return '#18181b';
+}
+
+function isDarkBackgroundColor(raw: string): boolean {
+  const c = raw.trim().toLowerCase();
+  if (c === 'black') return true;
+  if (/^#[0-9a-f]{3}$/.test(c)) {
+    const r = Number.parseInt(c[1] + c[1], 16);
+    const g = Number.parseInt(c[2] + c[2], 16);
+    const b = Number.parseInt(c[3] + c[3], 16);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b < 64;
+  }
+  if (/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/.test(c)) {
+    const r = Number.parseInt(c.slice(1, 3), 16);
+    const g = Number.parseInt(c.slice(3, 5), 16);
+    const b = Number.parseInt(c.slice(5, 7), 16);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b < 64;
+  }
+  return false;
+}
+
+function findClosingTag(xml: string, tagName: string, fromPos: number): { index: number; end: number } | null {
+  const needle = `</${tagName}`;
+  const lowerXml = xml;
+  let searchFrom = fromPos;
+  while (searchFrom < lowerXml.length) {
+    const lt = lowerXml.indexOf('<', searchFrom);
+    if (lt === -1) return null;
+    if (
+      lt + needle.length < lowerXml.length &&
+      lowerXml.slice(lt, lt + needle.length).toLowerCase() === needle
+    ) {
+      let cur = lt + needle.length;
+      while (cur < lowerXml.length && lowerXml.charCodeAt(cur) <= 32) cur++;
+      if (cur < lowerXml.length && lowerXml.charCodeAt(cur) === 62 /* '>' */) {
+        return { index: lt, end: cur + 1 };
+      }
+    }
+    searchFrom = lt + 1;
+  }
+  return null;
+}
+
+function forEachNumberToken(raw: string, onNumber: (value: number) => boolean): void {
+  const len = raw.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && raw.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    let end = i + 1;
+    while (end < len && raw.charCodeAt(end) > 32) end++;
+    const num = Number(raw.slice(i, end));
+    if (!onNumber(num)) return;
+    i = end + 1;
+  }
 }
 
 export interface ImportedXoppPage {
@@ -500,9 +625,8 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     if (sawBg) return;
     sawBg = true;
     const style = (attrs.style ?? '').toLowerCase();
-    const color = (attrs.color ?? '').toLowerCase();
-    const isDarkColor =
-      color.startsWith('#0') || color.startsWith('#1') || color === 'black';
+    const color = attrs.color ?? '';
+    const isDarkColor = isDarkBackgroundColor(color);
     if (isDarkColor) {
       detectedBg = 'dark';
     } else if (style === 'dotted') {
@@ -540,20 +664,21 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
       }
     }
 
-    // Parse width tokens iteratively (never spread into Math.max to avoid stack overflow)
+    // Parse width tokens iteratively without allocating intermediate split arrays
     const widthRaw = (attrs.width ?? '2.4').trim();
     const widthTokens: number[] = [];
     let peakWidth = 0;
     if (widthRaw) {
-      const parts = widthRaw.split(/\s+/);
-      const maxWidthTokens = Math.min(parts.length, MAX_XOPP_POINTS_PER_STROKE);
-      for (let i = 0; i < maxWidthTokens; i++) {
-        const n = Number(parts[i]);
+      let seen = 0;
+      forEachNumberToken(widthRaw, (n) => {
+        if (seen >= MAX_XOPP_POINTS_PER_STROKE) return false;
+        seen++;
         if (Number.isFinite(n) && n > 0) {
           widthTokens.push(n);
           if (n > peakWidth) peakWidth = n;
         }
-      }
+        return true;
+      });
     }
     if (peakWidth <= 0) peakWidth = isHl ? 22 : 2.4;
     const nominalWidth = widthTokens[0] ?? peakWidth;
@@ -561,21 +686,27 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
       ? Math.min(Math.max(peakWidth, 8), 60)
       : Math.min(Math.max(peakWidth, 1.5), 8.0);
 
-    const rawTokens = trimmedBody.split(/\s+/);
     const remainingGlobalPoints = MAX_TOTAL_XOPP_POINTS - totalPoints;
     const maxPts = Math.min(MAX_XOPP_POINTS_PER_STROKE, remainingGlobalPoints);
     const pts: StrokePoint[] = [];
-    for (let i = 0; i + 1 < rawTokens.length && pts.length < maxPts; i += 2) {
-      const x = Number(rawTokens[i]);
-      const yRaw = Number(rawTokens[i + 1]);
-      if (!Number.isFinite(x) || !Number.isFinite(yRaw)) continue;
+    let pendingX: number | null = null;
+    forEachNumberToken(trimmedBody, (n) => {
+      if (pts.length >= maxPts) return false;
+      if (pendingX === null) {
+        pendingX = n;
+        return true;
+      }
+      const x = pendingX;
+      pendingX = null;
+      if (!Number.isFinite(x) || !Number.isFinite(n)) return true;
       const pIdx = pts.length;
       const wSample = widthTokens[pIdx] ?? nominalWidth;
       const pressure = isHl
         ? 0.65
         : Math.min(Math.max(wSample / Math.max(baseWidth, 0.5), 0.2), 1.0);
-      pts.push({ x, y: yRaw, pressure, t_s: pIdx * 0.008 });
-    }
+      pts.push({ x, y: n, pressure, t_s: pIdx * 0.008 });
+      return pts.length < maxPts;
+    });
     if (pts.length < 2) return;
 
     totalStrokes += 1;
@@ -744,26 +875,26 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
     }
 
     if (tag === 'stroke' && !selfClosing) {
-      const closeIdx = xml.indexOf('</stroke>', pos);
-      if (closeIdx === -1) continue;
-      handleStroke(parseAttrsMap(attrsRaw), xml.slice(pos, closeIdx));
-      pos = closeIdx + 9;
+      const close = findClosingTag(xml, 'stroke', pos);
+      if (!close) continue;
+      handleStroke(parseAttrsMap(attrsRaw), xml.slice(pos, close.index));
+      pos = close.end;
       continue;
     }
 
     if (tag === 'text' && !selfClosing) {
-      const closeIdx = xml.indexOf('</text>', pos);
-      if (closeIdx === -1) continue;
-      handleText(parseAttrsMap(attrsRaw), xml.slice(pos, closeIdx));
-      pos = closeIdx + 7;
+      const close = findClosingTag(xml, 'text', pos);
+      if (!close) continue;
+      handleText(parseAttrsMap(attrsRaw), xml.slice(pos, close.index));
+      pos = close.end;
       continue;
     }
 
     if (tag === 'image' && !selfClosing) {
-      const closeIdx = xml.indexOf('</image>', pos);
-      if (closeIdx === -1) continue;
-      handleImage(parseAttrsMap(attrsRaw), xml.slice(pos, closeIdx));
-      pos = closeIdx + 8;
+      const close = findClosingTag(xml, 'image', pos);
+      if (!close) continue;
+      handleImage(parseAttrsMap(attrsRaw), xml.slice(pos, close.index));
+      pos = close.end;
       continue;
     }
   }

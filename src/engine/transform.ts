@@ -176,3 +176,127 @@ export function cloneSmartNoteWithOffset(
     ...(note.eraseMarks ? { eraseMarks: note.eraseMarks.map((m) => ({ ...m })) } : {}),
   };
 }
+
+export interface StrokeTransformSnapshot {
+  prevRaw: StrokePoint[];
+  prevDisplay: StrokePoint[];
+}
+
+export function applyTranslationToStrokes(
+  strokes: readonly CanvasStroke[],
+  snapshots: ReadonlyMap<number, StrokeTransformSnapshot>,
+  dx: number,
+  dy: number,
+): CanvasStroke[] {
+  return strokes.map((s) => {
+    const snap = snapshots.get(s.id);
+    if (!snap) return s;
+    return {
+      ...s,
+      rawPoints: snap.prevRaw.map((p) => ({ ...p, x: p.x + dx, y: p.y + dy })),
+      displayPoints: snap.prevDisplay.map((p) => ({ ...p, x: p.x + dx, y: p.y + dy })),
+    };
+  });
+}
+
+export function applyScaleToStrokes(
+  strokes: readonly CanvasStroke[],
+  snapshots: ReadonlyMap<number, StrokeTransformSnapshot>,
+  anchorX: number,
+  anchorY: number,
+  scaleX: number,
+  scaleY: number,
+): CanvasStroke[] {
+  return strokes.map((s) => {
+    const snap = snapshots.get(s.id);
+    if (!snap) return s;
+    return {
+      ...s,
+      rawPoints: scalePointsFromAnchor(snap.prevRaw, anchorX, anchorY, scaleX, scaleY),
+      displayPoints: scalePointsFromAnchor(snap.prevDisplay, anchorX, anchorY, scaleX, scaleY),
+    };
+  });
+}
+
+export function applyRotationToStrokes(
+  strokes: readonly CanvasStroke[],
+  snapshots: ReadonlyMap<number, StrokeTransformSnapshot>,
+  centerX: number,
+  centerY: number,
+  angleRad: number,
+): CanvasStroke[] {
+  return strokes.map((s) => {
+    const snap = snapshots.get(s.id);
+    if (!snap) return s;
+    return {
+      ...s,
+      rawPoints: rotatePointsAroundCenter(snap.prevRaw, centerX, centerY, angleRad),
+      displayPoints: rotatePointsAroundCenter(snap.prevDisplay, centerX, centerY, angleRad),
+    };
+  });
+}
+
+export interface CommitBatcher<T> {
+  queue: (value: T) => void;
+  flush: () => boolean;
+  cancel: () => void;
+  hasPending: () => boolean;
+}
+
+/**
+ * Coalesces high-frequency pointermove updates (drag/resize/rotate) into at most
+ * one React commit per frame while supporting immediate flush on pointerup/blur.
+ */
+export function createCommitBatcher<T>(
+  onCommit: (value: T) => void,
+  scheduleFrame: (cb: () => void) => number,
+  cancelFrame: (id: number) => void,
+): CommitBatcher<T> {
+  let frameId: number | null = null;
+  let pending: T | null = null;
+  let hasValue = false;
+
+  const flush = (): boolean => {
+    if (frameId !== null) {
+      cancelFrame(frameId);
+      frameId = null;
+    }
+    if (!hasValue) return false;
+    const value = pending as T;
+    pending = null;
+    hasValue = false;
+    onCommit(value);
+    return true;
+  };
+
+  const queue = (value: T) => {
+    pending = value;
+    hasValue = true;
+    if (frameId !== null) return;
+    frameId = scheduleFrame(() => {
+      frameId = null;
+      if (!hasValue) return;
+      const next = pending as T;
+      pending = null;
+      hasValue = false;
+      onCommit(next);
+    });
+  };
+
+  const cancel = () => {
+    if (frameId !== null) {
+      cancelFrame(frameId);
+      frameId = null;
+    }
+    pending = null;
+    hasValue = false;
+  };
+
+  return {
+    queue,
+    flush,
+    cancel,
+    hasPending: () => hasValue,
+  };
+}
+

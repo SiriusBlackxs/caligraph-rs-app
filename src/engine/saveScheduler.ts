@@ -53,6 +53,8 @@ export function createSaveScheduler<T>(
 
   const dispose = () => {
     cancel();
+    pendingSnapshot = null;
+    dirty = false;
   };
 
   return {

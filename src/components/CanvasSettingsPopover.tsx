@@ -16,7 +16,11 @@ import type {
   RecognitionLang,
 } from '../engine/types';
 import { ERASER_SIZE_OPTIONS } from '../engine/eraser';
-import type { RecognitionEngineId } from '../engine/recognitionEngines';
+import {
+  resolveEffectiveSettleDelayMs,
+  type RecognitionEngineId,
+  type RecognitionTriggerMode,
+} from '../engine/recognitionEngines';
 import type { LocalEngineStates } from '../engine/localOcrClient';
 import { RecognitionEngineSelector } from './RecognitionEngineSelector';
 import type { ActivePointerKind, PointerProfileMode } from './CanvasCursor';
@@ -68,6 +72,8 @@ interface CanvasSettingsPopoverProps {
   onRecognitionLangChange: (lang: RecognitionLang) => void;
   recognitionEngine: RecognitionEngineId;
   onRecognitionEngineChange: (engine: RecognitionEngineId) => void;
+  recognitionTriggerMode?: RecognitionTriggerMode;
+  onRecognitionTriggerModeChange?: (mode: RecognitionTriggerMode) => void;
   localEngineStates: LocalEngineStates;
   onLoadLocalEngine: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
   onDeactivateLocalEngine: (engine: Exclude<RecognitionEngineId, 'auto'>) => void;
@@ -187,6 +193,8 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
   onRecognitionLangChange,
   recognitionEngine,
   onRecognitionEngineChange,
+  recognitionTriggerMode,
+  onRecognitionTriggerModeChange,
   localEngineStates,
   onLoadLocalEngine,
   onDeactivateLocalEngine,
@@ -216,6 +224,27 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
     const timer = window.setTimeout(() => setConfirmClear(false), 3000);
     return () => window.clearTimeout(timer);
   }, [confirmClear]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (showShortcuts) {
+        setShowShortcuts(false);
+      } else {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, showShortcuts]);
+
+  const effectiveSettleDelayMs = resolveEffectiveSettleDelayMs(
+    settleDelayMs,
+    recognitionTriggerMode ?? 'auto',
+    recognitionEngine,
+  );
 
   return (
     <div
@@ -255,7 +284,7 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
             aria-label="Categorie impostazioni"
             className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-neutral-950/80 border border-white/10"
           >
-            {SETTINGS_TABS.map((tab) => {
+            {SETTINGS_TABS.map((tab, idx) => {
               const selected = activeTab === tab.id;
               return (
                 <button
@@ -263,7 +292,19 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
                   type="button"
                   role="tab"
                   aria-selected={selected}
+                  tabIndex={selected ? 0 : -1}
                   onClick={() => setActiveTab(tab.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                      e.preventDefault();
+                      const delta = e.key === 'ArrowRight' ? 1 : -1;
+                      const nextIdx = (idx + delta + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+                      setActiveTab(SETTINGS_TABS[nextIdx].id);
+                      e.currentTarget.parentElement
+                        ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                        [nextIdx]?.focus();
+                    }
+                  }}
                   className={`py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                     selected
                       ? 'bg-neutral-800 text-amber-300 shadow-sm'
@@ -687,6 +728,8 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
                 onSwitchEngineDevice={onSwitchEngineDevice}
                 contextAiEnabled={contextAiEnabled}
                 onToggleContextAi={() => setContextAiEnabled(!contextAiEnabled)}
+                recognitionTriggerMode={recognitionTriggerMode}
+                onRecognitionTriggerModeChange={onRecognitionTriggerModeChange}
               />
 
               <div className="flex items-center justify-between gap-2">
@@ -718,7 +761,9 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
                 <div className="flex items-center justify-between">
                   <span>Pausa riconoscimento</span>
                   <span className="font-mono tabular-nums text-amber-400">
-                    {(settleDelayMs / 1000).toFixed(1)}s
+                    {recognitionTriggerMode === 'manual' && recognitionEngine !== 'auto'
+                      ? 'Manuale'
+                      : `${(effectiveSettleDelayMs / 1000).toFixed(1)}s`}
                   </span>
                 </div>
                 <input

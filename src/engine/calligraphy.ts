@@ -27,19 +27,8 @@ export interface PendingStrokeEntry {
   completedAtMs: number;
 }
 
-export function boundingBox(pts: readonly StrokePoint[]): [number, number, number, number] {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const p of pts) {
-    if (p.x < minX) minX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y > maxY) maxY = p.y;
-  }
-  return [minX, minY, maxX, maxY];
-}
+import { boundingBox } from './geometry';
+export { boundingBox };
 
 function boxesNearWord(
   a: [number, number, number, number],

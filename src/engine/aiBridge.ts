@@ -1,4 +1,4 @@
-import { boundingBox } from './calligraphy';
+import { boundingBox } from './geometry';
 import type { AiClusterPayload, AiContextResult, BeautifyStrength, StrokePoint } from './types';
 
 export function buildAiClusterPayload(

@@ -39,14 +39,11 @@ import {
 } from './SelectionDock';
 import { getCachedBounds, isGeometricShapeStroke } from '../engine/boundsCache';
 import {
-  beautifyCluster,
-  beautifyClusterWithGlyphs,
   boundingBox,
   estimateReferenceXHeight,
   extractSettledClusterGroups,
-  smoothClusterWithoutReplacement,
   type PendingStrokeEntry,
-} from '../engine/calligraphy';
+} from '../engine/geometry';
 import {
   computeAlignmentGuides,
   type AlignmentResult,
@@ -67,25 +64,16 @@ import { detectMathExpression } from '../engine/digitalInk';
 import {
   LOCAL_ENGINE_IDS,
   RECOGNITION_ENGINE_MAP,
-  RECOGNITION_ENGINE_STORAGE_KEY,
-  parseRecognitionEngineId,
+  resolveEffectiveSettleDelayMs,
   resolveFallbackNotice,
-  type RecognitionEngineId,
 } from '../engine/recognitionEngines';
-import { isKnownLexiconWord } from '../engine/lexicon';
 import {
-  deactivateLocalEngine,
-  getLocalEngineStates,
   isLocalEngineReady,
-  loadLocalEngine,
   recognizeWithLocalEngine,
   renderStrokesForOcrPixels,
-  restartLocalEngine,
-  subscribeLocalEngineStates,
-  switchLocalEngineDevice,
-  unloadLocalEngine,
-  type LocalEngineStates,
 } from '../engine/localOcrClient';
+import { useLocalOcrEngines } from '../hooks/useLocalOcrEngines';
+import { useCanvasPreferences } from '../hooks/useCanvasPreferences';
 import { describeEmptyOcrResult } from '../engine/latexFormat';
 import { recognizeWithWebHandwritingCandidates } from '../engine/webHandwriting';
 import {
@@ -135,6 +123,9 @@ import {
   isSafeBgDataUrl,
 } from '../engine/limits';
 import {
+  applyRotationToStrokes,
+  applyScaleToStrokes,
+  applyTranslationToStrokes,
   cloneSmartNoteWithOffset,
   cloneStrokesWithOffset,
   getResizeHandles,
@@ -161,7 +152,6 @@ import type {
   NoteEraseMark,
   NoteFontStyle,
   PressureCurveMode,
-  RecognitionLang,
   SelectMode,
   SmartNote,
   StrokeLineStyle,
@@ -376,44 +366,49 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   const [tool, setTool] = useState<CanvasTool>('pen');
   const [selectMode, setSelectMode] = useState<SelectMode>('rect');
-  const [eraserMode, setEraserMode] = useState<EraserMode>(() => {
-    try {
-      const saved = window.localStorage.getItem('caligraph.eraserMode');
-      if (saved === 'stroke' || saved === 'precision') return saved;
-    } catch {
-      // Ignore storage failures
-    }
-    return 'stroke';
+  const pendingManualOcrRef = useRef<
+    Map<
+      number,
+      {
+        clusterId: number;
+        input: Array<{ id: number; points: StrokePoint[] }>;
+        targetStrength: BeautifyStrength;
+        refXHeight?: number;
+        isMergeUpdate: boolean;
+      }
+    >
+  >(new Map());
+  const [pendingManualCount, setPendingManualCount] = useState<number>(0);
+  const {
+    recognitionLang,
+    recognitionLangRef,
+    recognitionEngine,
+    recognitionEngineRef,
+    recognitionTriggerMode,
+    recognitionTriggerModeRef,
+    localEngineStates,
+    localEngineStatesRef,
+    handleRecognitionLangChange,
+    handleRecognitionEngineChange,
+    handleRecognitionTriggerModeChange,
+    handleLoadLocalEngine,
+    handleDeactivateLocalEngine,
+    handleUnloadLocalEngine,
+    handleRestartLocalEngine,
+    handleSwitchEngineDevice,
+  } = useLocalOcrEngines({
+    onAbortActiveEngine: () => {
+      for (const ctrl of clusterAbortControllersRef.current.values()) {
+        ctrl.abort();
+      }
+      clusterAbortControllersRef.current.clear();
+      pendingManualOcrRef.current.clear();
+      setPendingManualCount(0);
+      setEditableCluster(null);
+      setEditingWord(false);
+      setContextStatus(null);
+    },
   });
-  const [eraserRadius, setEraserRadius] = useState<number>(() => {
-    try {
-      const saved = Number(window.localStorage.getItem('caligraph.eraserRadius'));
-      if ([8, 16, 26, 40].includes(saved)) return saved;
-    } catch {
-      // Ignore storage failures
-    }
-    return 16;
-  });
-  const [recognitionLang, setRecognitionLang] = useState<RecognitionLang>(() => {
-    try {
-      const saved = window.localStorage.getItem('caligraph.recognitionLang');
-      if (saved === 'it' || saved === 'en') return saved;
-    } catch {
-      // Ignore storage failures
-    }
-    return 'it';
-  });
-  const [recognitionEngine, setRecognitionEngine] = useState<RecognitionEngineId>(() => {
-    try {
-      return parseRecognitionEngineId(window.localStorage.getItem(RECOGNITION_ENGINE_STORAGE_KEY));
-    } catch {
-      return 'auto';
-    }
-  });
-  const [localEngineStates, setLocalEngineStates] = useState<LocalEngineStates>(() =>
-    getLocalEngineStates(),
-  );
-  useEffect(() => subscribeLocalEngineStates(setLocalEngineStates), []);
   const [personalLexicon, setPersonalLexicon] = useState<Set<string>>(() =>
     loadPersonalLexicon(),
   );
@@ -421,67 +416,39 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     background === 'dark' ? '#f4f4f5' : '#18181b',
   );
   const [highlighterColor, setHighlighterColor] = useState<string>('#fde047');
-  const [highlighterWidth, setHighlighterWidth] = useState<number>(() => {
-    try {
-      const saved = Number(window.localStorage.getItem('caligraph.highlighterWidth'));
-      if ([14, 22, 30, 40].includes(saved)) return saved;
-    } catch {
-      // Ignore storage failures
-    }
-    return 22;
-  });
-  const [highlighterOpacity, setHighlighterOpacity] = useState<number>(() => {
-    try {
-      const saved = Number(window.localStorage.getItem('caligraph.highlighterOpacity'));
-      if (Number.isFinite(saved) && saved >= 0.18 && saved <= 0.65) return saved;
-    } catch {
-      // Ignore storage failures
-    }
-    return 0.4;
-  });
-  const [penLineStyle, setPenLineStyle] = useState<StrokeLineStyle>(() => {
-    try {
-      const saved = window.localStorage.getItem('caligraph.penLineStyle');
-      if (saved === 'solid' || saved === 'dashed' || saved === 'dotted') return saved;
-    } catch {
-      // Ignore storage failures
-    }
-    return 'solid';
-  });
-  const [arrowStyle, setArrowStyle] = useState<ArrowStyle>(() => {
-    try {
-      const saved = window.localStorage.getItem('caligraph.arrowStyle');
-      if (saved === 'note' || saved === 'curved' || saved === 'straight' || saved === 'double') {
-        return saved;
-      }
-    } catch {
-      // Ignore storage failures
-    }
-    return 'note';
-  });
   const [arrowCurveFlip, setArrowCurveFlip] = useState<boolean>(false);
-  const [snapGuidesEnabled, setSnapGuidesEnabled] = useState<boolean>(() => {
-    try {
-      const saved = window.localStorage.getItem('caligraph.snapGuides');
-      if (saved === 'false' || saved === '0') return false;
-    } catch {
-      // Ignore storage failures
-    }
-    return true;
-  });
-  const [recentColors, setRecentColors] = useState<string[]>(() => {
-    try {
-      const raw = window.localStorage.getItem('caligraph.recentColors');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          return parsed.filter((c): c is string => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c)).slice(0, 6);
-        }
-      }
-    } catch {
-      // Ignore storage failures
-    }
-    return [];
+  const markDirtyRef = useRef<() => void>(() => {});
+  const {
+    eraserMode,
+    eraserRadius,
+    highlighterWidth,
+    highlighterOpacity,
+    penLineStyle,
+    arrowStyle,
+    snapGuidesEnabled,
+    recentColors,
+    pointerProfile,
+    pressureCurve,
+    handlePressureCurveChange,
+    handlePointerProfileChange,
+    handleHighlighterWidthChange,
+    handleEraserModeChange,
+    handleEraserRadiusChange,
+    handleHighlighterOpacityChange,
+    handlePenLineStyleChange,
+    handleArrowStyleChange,
+    handleSnapGuidesChange,
+    rememberRecentColor,
+  } = useCanvasPreferences({
+    onSnapDisabled: () => {
+      activeGuidesRef.current = null;
+    },
+    onMarkDirty: () => {
+      markDirtyRef.current();
+    },
+    onExplicitPointerProfile: () => {
+      setCursorTouchHidden(false);
+    },
   });
   const [colorPickerOpen, setColorPickerOpen] = useState<boolean>(false);
   const colorPickerRef = useRef<HTMLDivElement | null>(null);
@@ -510,26 +477,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const settingsRef = useRef<HTMLDivElement | null>(null);
   const closeColorPicker = useCallback(() => setColorPickerOpen(false), []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
-  const [pointerProfile, setPointerProfile] = useState<PointerProfileMode>(() => {
-    try {
-      const saved = window.localStorage.getItem('caligraph.pointerProfile');
-      if (saved === 'mouse' || saved === 'tablet' || saved === 'auto') return saved;
-    } catch {
-      // Ignore storage failures
-    }
-    return 'auto';
-  });
   const [detectedPointerKind, setDetectedPointerKind] = useState<ActivePointerKind>('mouse');
   const [cursorTouchHidden, setCursorTouchHidden] = useState<boolean>(false);
-  const [pressureCurve, setPressureCurve] = useState<PressureCurveMode>(() => {
-    try {
-      const saved = window.localStorage.getItem('caligraph.pressureCurve');
-      if (saved === 'soft' || saved === 'normal' || saved === 'firm') return saved;
-    } catch {
-      // Ignore storage failures
-    }
-    return 'normal';
-  });
   const [newTextPos, setNewTextPos] = useState<{
     sx: number;
     sy: number;
@@ -557,25 +506,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const isSpaceDownRef = useRef<boolean>(isSpaceDown);
   isSpaceDownRef.current = isSpaceDown;
   const usesCustomCursor = !isSpaceDown && tool !== 'pan' && tool !== 'select' && tool !== 'text';
-
-  const handlePressureCurveChange = useCallback((next: PressureCurveMode) => {
-    setPressureCurve(next);
-    try {
-      window.localStorage.setItem('caligraph.pressureCurve', next);
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
-
-  const handlePointerProfileChange = useCallback((next: PointerProfileMode) => {
-    setPointerProfile(next);
-    if (next !== 'auto') setCursorTouchHidden(false);
-    try {
-      window.localStorage.setItem('caligraph.pointerProfile', next);
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
 
   const syncCustomCursor = useCallback(
     (
@@ -643,7 +573,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
       const container = containerRef.current;
       if (!container) return;
-      const rect = container.getBoundingClientRect();
+      const rect = containerRectRef.current ?? container.getBoundingClientRect();
+      containerRectRef.current = rect;
       const lx = targetX - rect.left;
       const ly = targetY - rect.top;
       node.style.transform = `translate3d(${lx}px, ${ly}px, 0)`;
@@ -730,52 +661,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const t = window.setTimeout(() => setConfirmClearToolbar(false), 3000);
     return () => window.clearTimeout(t);
   }, [confirmClearToolbar]);
-
-  const handleHighlighterWidthChange = useCallback((w: number) => {
-    setHighlighterWidth(w);
-    try {
-      window.localStorage.setItem('caligraph.highlighterWidth', String(w));
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
-
-  const handleEraserModeChange = useCallback((nextMode: EraserMode) => {
-    setEraserMode(nextMode);
-    try {
-      window.localStorage.setItem('caligraph.eraserMode', nextMode);
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
-
-  const handleEraserRadiusChange = useCallback((radius: number) => {
-    setEraserRadius(radius);
-    try {
-      window.localStorage.setItem('caligraph.eraserRadius', String(radius));
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
-
-  const handleHighlighterOpacityChange = useCallback((op: number) => {
-    const clamped = Math.max(0.18, Math.min(0.65, op));
-    setHighlighterOpacity(clamped);
-    try {
-      window.localStorage.setItem('caligraph.highlighterOpacity', String(clamped));
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
-
-  const handlePenLineStyleChange = useCallback((style: StrokeLineStyle) => {
-    setPenLineStyle(style);
-    try {
-      window.localStorage.setItem('caligraph.penLineStyle', style);
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
 
   // Refs for zero-allocation 144Hz pointer & animation loop
   const strokesRef = useRef<CanvasStroke[]>(strokes);
@@ -925,12 +810,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   selectedIdsRef.current = selectedIds;
   const selectModeRef = useRef<SelectMode>(selectMode);
   selectModeRef.current = selectMode;
-  const recognitionLangRef = useRef<RecognitionLang>(recognitionLang);
-  recognitionLangRef.current = recognitionLang;
-  const recognitionEngineRef = useRef<RecognitionEngineId>(recognitionEngine);
-  recognitionEngineRef.current = recognitionEngine;
-  const localEngineStatesRef = useRef<LocalEngineStates>(localEngineStates);
-  localEngineStatesRef.current = localEngineStates;
   const personalLexiconRef = useRef<Set<string>>(personalLexicon);
   personalLexiconRef.current = personalLexicon;
   const bgImageElRef = useRef<HTMLImageElement | null>(null);
@@ -1015,6 +894,71 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const activePointerIdRef = useRef<number | null>(null);
   const lastPenActivityMsRef = useRef<number>(0);
   const highlightsRef = useRef<SettleHighlight[]>([]);
+  const containerRectRef = useRef<DOMRect | null>(null);
+  const canvasRectRef = useRef<DOMRect | null>(null);
+  const cameraRafRef = useRef<number>(0);
+  const flushCameraToReact = useCallback(() => {
+    if (cameraRafRef.current !== 0) {
+      window.cancelAnimationFrame(cameraRafRef.current);
+      cameraRafRef.current = 0;
+    }
+    setPan(panRef.current);
+    setZoom(zoomRef.current);
+  }, []);
+  const scheduleCameraToReact = useCallback(() => {
+    if (cameraRafRef.current !== 0) return;
+    cameraRafRef.current = window.requestAnimationFrame(() => {
+      cameraRafRef.current = 0;
+      setPan(panRef.current);
+      setZoom(zoomRef.current);
+    });
+  }, []);
+  const pendingStrokesCommitRef = useRef<CanvasStroke[] | null>(null);
+  const pendingNotesCommitRef = useRef<SmartNote[] | null>(null);
+  const flushPendingTransformsToReact = useCallback(() => {
+    if (pendingStrokesCommitRef.current !== null) {
+      const next = pendingStrokesCommitRef.current;
+      pendingStrokesCommitRef.current = null;
+      strokesRef.current = next;
+      setStrokes(next);
+    }
+    if (pendingNotesCommitRef.current !== null) {
+      const next = pendingNotesCommitRef.current;
+      pendingNotesCommitRef.current = null;
+      smartNotesRef.current = next;
+      setSmartNotes(next);
+    }
+  }, [setSmartNotes, setStrokes]);
+  const calligraphyModRef = useRef<typeof import('../engine/calligraphy') | null>(null);
+  const lexiconModRef = useRef<typeof import('../engine/lexicon') | null>(null);
+  const calligraphyLoadPromiseRef = useRef<Promise<{
+    calligraphy: typeof import('../engine/calligraphy');
+    lexicon: typeof import('../engine/lexicon');
+  }> | null>(null);
+  const ensureCalligraphyModules = useCallback(() => {
+    if (calligraphyModRef.current && lexiconModRef.current) {
+      return Promise.resolve({
+        calligraphy: calligraphyModRef.current,
+        lexicon: lexiconModRef.current,
+      });
+    }
+    if (!calligraphyLoadPromiseRef.current) {
+      calligraphyLoadPromiseRef.current = Promise.all([
+        import('../engine/calligraphy'),
+        import('../engine/lexicon'),
+      ])
+        .then(([calligraphy, lexicon]) => {
+          calligraphyModRef.current = calligraphy;
+          lexiconModRef.current = lexicon;
+          return { calligraphy, lexicon };
+        })
+        .catch((err) => {
+          calligraphyLoadPromiseRef.current = null;
+          throw err;
+        });
+    }
+    return calligraphyLoadPromiseRef.current;
+  }, []);
   const staticCacheCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const staticCacheDirtyRef = useRef<boolean>(true);
   const dirtyRef = useRef<boolean>(true);
@@ -1024,94 +968,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     dirtyRef.current = true;
     scheduleRenderRef.current();
   }, []);
+  markDirtyRef.current = markDirty;
   const markOverlayDirty = useCallback(() => {
     dirtyRef.current = true;
     scheduleRenderRef.current();
   }, []);
-
-  const handleRecognitionLangChange = useCallback((lang: RecognitionLang) => {
-    setRecognitionLang(lang);
-    try {
-      window.localStorage.setItem('caligraph.recognitionLang', lang);
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
-
-  const handleRecognitionEngineChange = useCallback((engine: RecognitionEngineId) => {
-    setRecognitionEngine(engine);
-    try {
-      window.localStorage.setItem(RECOGNITION_ENGINE_STORAGE_KEY, engine);
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
-
-  const handleLoadLocalEngine = useCallback((engine: Exclude<RecognitionEngineId, 'auto'>) => {
-    void loadLocalEngine(engine).catch(() => {
-      // Error state is already published through localEngineStates
-    });
-  }, []);
-
-  const handleDeactivateLocalEngine = useCallback(
-    (engine: Exclude<RecognitionEngineId, 'auto'>) => {
-      if (engine === recognitionEngineRef.current) {
-        for (const ctrl of clusterAbortControllersRef.current.values()) {
-          ctrl.abort();
-        }
-        clusterAbortControllersRef.current.clear();
-        setEditableCluster(null);
-        setEditingWord(false);
-        setContextStatus(null);
-      }
-      void deactivateLocalEngine(engine);
-    },
-    [],
-  );
-
-  const handleUnloadLocalEngine = useCallback((engine: Exclude<RecognitionEngineId, 'auto'>) => {
-    if (engine === recognitionEngineRef.current) {
-      for (const ctrl of clusterAbortControllersRef.current.values()) {
-        ctrl.abort();
-      }
-      clusterAbortControllersRef.current.clear();
-      setEditableCluster(null);
-      setEditingWord(false);
-      setContextStatus(null);
-    }
-    void unloadLocalEngine(engine);
-  }, []);
-
-  const handleRestartLocalEngine = useCallback((engine: Exclude<RecognitionEngineId, 'auto'>) => {
-    if (engine === recognitionEngineRef.current) {
-      for (const ctrl of clusterAbortControllersRef.current.values()) {
-        ctrl.abort();
-      }
-      clusterAbortControllersRef.current.clear();
-      setEditableCluster(null);
-      setEditingWord(false);
-      setContextStatus(null);
-    }
-    void restartLocalEngine(engine);
-  }, []);
-
-  const handleSwitchEngineDevice = useCallback(
-    (engine: Exclude<RecognitionEngineId, 'auto'>, device: 'webgpu' | 'wasm') => {
-      if (recognitionEngineRef.current === engine) {
-        for (const ctrl of clusterAbortControllersRef.current.values()) {
-          ctrl.abort();
-        }
-        clusterAbortControllersRef.current.clear();
-        setEditableCluster(null);
-        setEditingWord(false);
-        setContextStatus(null);
-      }
-      void switchLocalEngineDevice(engine, device).catch(() => {
-        // Error state is already published through localEngineStates
-      });
-    },
-    [],
-  );
 
   const handleClearPersonalLexicon = useCallback(() => {
     setPersonalLexicon(new Set());
@@ -1293,6 +1154,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
     latestAiRequestClusterIdRef.current = null;
     pendingClustersRef.current.clear();
+    pendingManualOcrRef.current.clear();
+    setPendingManualCount(0);
     clusterAiResultsRef.current.clear();
     clusterAlternativesRef.current.clear();
     setContextStatus(null);
@@ -1459,7 +1322,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         let localFallbackError: string | null = null;
         let fallbackOriginLabel: string | null = null;
 
-        // 0) Selected local offline engine (LFM2.5-VL / LightOnOCR-3 / LFM3-VL 2B / TexTeller 3) when ready
+        // Start lazy calligraphy/lexicon loading in parallel so local OCR starts immediately
+        const modulesPromise = ensureCalligraphyModules();
+
+        // 0) Selected local offline engine (LFM2.5-VL / Qwen3.5-2B / LightOnOCR-3 4B / TexTeller 3) when ready
         if (selectedEngine !== 'auto') {
           const metaLabel = RECOGNITION_ENGINE_MAP[selectedEngine].label;
           if (isLocalEngineReady(selectedEngine)) {
@@ -1487,22 +1353,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 const isMath =
                   localRes.isMathModel ||
                   (localRes.text.length <= 120 && detectMathExpression(localRes.text));
-                const correctedText = isMath
+                const finalText = isMath
                   ? localRes.text
                   : applyPersonalLexiconCorrection(
                       localRes.text,
                       personalLexiconRef.current,
-                      (w) => isKnownLexiconWord(w),
+                      (await modulesPromise).lexicon.isKnownLexiconWord,
                     );
+                if (isStaleRequest()) return;
                 applyResolvedAiResult(
                   {
                     cluster_id: clusterId,
-                    recognized_text: correctedText,
+                    recognized_text: finalText,
                     context_type: isMath ? 'math' : 'word',
                     notes: `${metaLabel} offline (${Math.round(localRes.elapsedMs)} ms)`,
                     words: [
                       {
-                        text: correctedText,
+                        text: finalText,
                         stroke_ids: input.map((s) => s.id),
                         is_diagram: false,
                       },
@@ -1540,6 +1407,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           }
         }
 
+        const { calligraphy: calMod, lexicon: lexMod } = await modulesPromise;
+        if (isStaleRequest()) return;
+        const isKnownWord = lexMod.isKnownLexiconWord;
+
         const withFallbackLabel = (base: string) =>
           fallbackOriginLabel ? `${base} (fallback da ${fallbackOriginLabel})` : base;
 
@@ -1548,7 +1419,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           input,
           inputKind,
           400,
-          (w) => isKnownLexiconWord(w, personalLexiconRef.current),
+          (w) => isKnownWord(w, personalLexiconRef.current),
           recognitionLangRef.current,
         );
         if (isStaleRequest()) return;
@@ -1563,7 +1434,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             : applyPersonalLexiconCorrection(
                 webRes.text,
                 personalLexiconRef.current,
-                (w) => isKnownLexiconWord(w),
+                (w) => isKnownWord(w),
               );
           applyResolvedAiResult(
             {
@@ -1586,7 +1457,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }
 
         // 2) Built-in offline Int8 MLP + DTW + lexicon recognizer fallback (works on all browsers)
-        const offlineRes = beautifyClusterWithGlyphs(
+        const offlineRes = calMod.beautifyClusterWithGlyphs(
           input,
           targetStrength,
           undefined,
@@ -1668,12 +1539,28 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           }
         });
     },
-    [markDirty, onUpdateClusterPayload, setStrokes, upsertSmartNote],
+    [ensureCalligraphyModules, markDirty, onUpdateClusterPayload, setStrokes, upsertSmartNote],
   );
 
   const handleStrengthChange = useCallback(
     (nextStrength: BeautifyStrength) => {
       setStrength(nextStrength);
+      const calMod = calligraphyModRef.current;
+      if (!calMod) {
+        setContextStatus('Caricamento motore calligrafico…');
+        void ensureCalligraphyModules()
+          .then(() => {
+            if (!isMountedRef.current) return;
+            setContextStatus(null);
+            if (strengthRef.current === nextStrength) {
+              handleStrengthChange(nextStrength);
+            }
+          })
+          .catch(() => {
+            if (isMountedRef.current) setContextStatus(null);
+          });
+        return;
+      }
       const groups = new Map<
         number,
         {
@@ -1717,7 +1604,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         const cidPtsMap = new Map<number, StrokePoint[]>();
 
         // Always keep underlying ink cleanly smoothed without spawning zombie vector strokes
-        for (const item of beautifyCluster(
+        for (const item of calMod.beautifyCluster(
           group.strokes,
           'weak',
           group.hints,
@@ -1769,7 +1656,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       );
       markDirty();
     },
-    [computePageRefXHeight, historyRef, markDirty, requestClusterAiCorrection, setStrength, setStrokes, upsertSmartNote],
+    [computePageRefXHeight, ensureCalligraphyModules, historyRef, markDirty, requestClusterAiCorrection, setStrength, setStrokes, upsertSmartNote],
   );
 
   useEffect(() => {
@@ -2402,15 +2289,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
   }, [handleCopySelection, handlePasteSelection]);
 
-  const handleArrowStyleChange = useCallback((next: ArrowStyle) => {
-    setArrowStyle(next);
-    try {
-      window.localStorage.setItem('caligraph.arrowStyle', next);
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
-
   const strokeAngleDragRef = useRef<{
     startAngleRad: number;
     centerX: number;
@@ -2645,17 +2523,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     [historyRef, markDirty, setSmartNotes],
   );
 
-  const handleSnapGuidesChange = useCallback((enabled: boolean) => {
-    setSnapGuidesEnabled(enabled);
-    if (!enabled) activeGuidesRef.current = null;
-    try {
-      window.localStorage.setItem('caligraph.snapGuides', enabled ? 'true' : 'false');
-    } catch {
-      // Ignore storage failures
-    }
-    markDirty();
-  }, [markDirty]);
-
   const resizeSelectedNoteTo = useCallback(
     (requestedSize: number) => {
       const targetId = selectedNoteIdRef.current;
@@ -2690,6 +2557,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const handleBeautifySelection = useCallback(() => {
     const ids = new Set(selectedIdsRef.current);
     if (ids.size === 0) return;
+    const calMod = calligraphyModRef.current;
+    if (!calMod) {
+      setContextStatus('Caricamento motore calligrafico…');
+      void ensureCalligraphyModules()
+        .then(() => {
+          if (!isMountedRef.current) return;
+          setContextStatus(null);
+          handleBeautifySelection();
+        })
+        .catch(() => {
+          if (isMountedRef.current) setContextStatus(null);
+        });
+      return;
+    }
     const targetStrokes = strokesRef.current.filter(
       (s) =>
         ids.has(s.id) &&
@@ -2710,7 +2591,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       .map((s) => s.semanticHint)
       .filter((h): h is StrokeSemanticHint => Boolean(h));
     const refXHeight = computePageRefXHeight(ids);
-    const beautified = beautifyCluster(input, 'weak', hints, refXHeight);
+    const beautified = calMod.beautifyCluster(input, 'weak', hints, refXHeight);
     const byId = new Map(beautified.map((b) => [b.id, b.points]));
 
     const changes = targetStrokes
@@ -2746,7 +2627,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         requestClusterAiCorrection(clusterId, input, 'strong', refXHeight);
       }
     }
-  }, [computePageRefXHeight, historyRef, markDirty, requestClusterAiCorrection, setStrokes]);
+  }, [computePageRefXHeight, ensureCalligraphyModules, historyRef, markDirty, requestClusterAiCorrection, setStrokes]);
 
   const deleteSmartNote = useCallback(
     (note: SmartNote) => {
@@ -2866,6 +2747,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       ) {
         finishStrokeRef.current?.();
       }
+      flushPendingTransformsToReact();
       activePointerIdRef.current = null;
       touchPointersRef.current.clear();
       pinchStateRef.current = null;
@@ -2895,15 +2777,64 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     };
   }, [
     deleteSmartNote,
+    flushPendingTransformsToReact,
     handleCopySelection,
     handleDeleteSelection,
     handleDuplicateSelection,
+    handleEraserModeChange,
     handlePasteSelection,
     handleRedo,
     handleUndo,
     setMode,
     syncCustomCursor,
   ]);
+
+  // Clean up transient pointer/keyboard gestures when switching away from the Foglio tab
+  useEffect(() => {
+    if (!hidden) {
+      const container = containerRef.current;
+      const canvas = canvasRef.current;
+      if (container) containerRectRef.current = container.getBoundingClientRect();
+      if (canvas) canvasRectRef.current = canvas.getBoundingClientRect();
+      return;
+    }
+    if (cameraRafRef.current !== 0) {
+      window.cancelAnimationFrame(cameraRafRef.current);
+      cameraRafRef.current = 0;
+    }
+    setIsSpaceDown(false);
+    isSpaceDownRef.current = false;
+    if (
+      isDrawingRef.current ||
+      isErasingRef.current ||
+      shapeDragRef.current ||
+      rotateNoteRef.current ||
+      rotateSelectionRef.current ||
+      resizeSelectionRef.current ||
+      moveSelectionRef.current
+    ) {
+      finishStrokeRef.current?.();
+    }
+    flushPendingTransformsToReact();
+    activePointerIdRef.current = null;
+    touchPointersRef.current.clear();
+    pinchStateRef.current = null;
+    isPanningRef.current = false;
+    isDrawingRef.current = false;
+    isErasingRef.current = false;
+    activePointsRef.current = [];
+    activeRawPointsRef.current = [];
+    hlShiftStartRef.current = false;
+    shapeDragRef.current = null;
+    selectMarqueeRef.current = null;
+    moveSelectionRef.current = null;
+    resizeSelectionRef.current = null;
+    rotateSelectionRef.current = null;
+    rotateNoteRef.current = null;
+    dragNoteRef.current = null;
+    activeGuidesRef.current = null;
+    syncCustomCursor(null, null, undefined, false, 0.5, false);
+  }, [flushPendingTransformsToReact, hidden, syncCustomCursor]);
 
   // Demand-driven background clustering timer (zero idle wakeups when nothing is pending)
   useEffect(() => {
@@ -2921,18 +2852,35 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       }
 
       const now = performance.now();
+      const effectiveSettleDelayMs = resolveEffectiveSettleDelayMs(
+        settleDelayRef.current,
+        recognitionTriggerModeRef.current,
+        recognitionEngineRef.current,
+      );
       // Never transform earlier strokes while the user is actively writing continuously
-      const waitQuiet = Math.min(settleDelayRef.current, 1200);
+      const waitQuiet = Math.min(effectiveSettleDelayMs, 2600);
       const quietElapsed = now - lastPenActivityMsRef.current;
       if (quietElapsed < waitQuiet) {
         scheduleNext(Math.max(40, Math.round(waitQuiet - quietElapsed)));
         return;
       }
 
+      const calMod = calligraphyModRef.current;
+      if (!calMod) {
+        void ensureCalligraphyModules()
+          .then(() => {
+            if (isMountedRef.current && pendingClustersRef.current.size > 0) {
+              scheduleNext(20);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
       const settled = extractSettledClusterGroups(
         pendingClustersRef.current,
         now,
-        settleDelayRef.current,
+        effectiveSettleDelayMs,
       );
 
       if (settled.length === 0) {
@@ -3016,9 +2964,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         let initialRecognized = '';
         let initialBeautified: Array<{ id: number; points: StrokePoint[] }>;
         if (useContextAi) {
-          initialBeautified = smoothClusterWithoutReplacement(input, refXHeight);
+          initialBeautified = calMod.smoothClusterWithoutReplacement(input, refXHeight);
         } else {
-          const localRes = beautifyClusterWithGlyphs(
+          const localRes = calMod.beautifyClusterWithGlyphs(
             input,
             activeStrength,
             undefined,
@@ -3111,13 +3059,27 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
         // Phase 2: Recognize strictly locally (downloaded WebGPU model or native browser API)
         if (useContextAi && activeStrength === 'strong' && changes.length > 0) {
-          requestClusterAiCorrection(
-            clusterId,
-            input,
-            activeStrength,
-            refXHeight,
-            mergeTargetId !== null,
-          );
+          if (
+            recognitionTriggerModeRef.current === 'manual' &&
+            recognitionEngineRef.current !== 'auto'
+          ) {
+            pendingManualOcrRef.current.set(clusterId, {
+              clusterId,
+              input,
+              targetStrength: activeStrength,
+              refXHeight,
+              isMergeUpdate: mergeTargetId !== null,
+            });
+            setPendingManualCount(pendingManualOcrRef.current.size);
+          } else {
+            requestClusterAiCorrection(
+              clusterId,
+              input,
+              activeStrength,
+              refXHeight,
+              mergeTargetId !== null,
+            );
+          }
         }
       }
       if (pendingClustersRef.current.size > 0) {
@@ -3150,8 +3112,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const container = containerRef.current;
     if (!canvas || !container) return;
 
+    const refreshRects = () => {
+      containerRectRef.current = container.getBoundingClientRect();
+      canvasRectRef.current = canvas.getBoundingClientRect();
+    };
+
     const resize = () => {
       const rect = container.getBoundingClientRect();
+      containerRectRef.current = rect;
+      canvasRectRef.current = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.max(1, Math.floor(rect.width * dpr));
@@ -3161,6 +3130,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
     const observer = new ResizeObserver(resize);
     observer.observe(container);
+    window.addEventListener('resize', refreshRects, { passive: true });
+    window.addEventListener('scroll', refreshRects, { capture: true, passive: true });
     resize();
 
     let rafId = 0;
@@ -3465,11 +3436,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           const activePts = activePointsRef.current;
           if (activePts.length > 0) {
             const isHl = toolRef.current === 'highlighter';
-            const previewPts = [...activePts];
-            if (!isHl) {
-              const predicted = predictNextFrame(activePts, 1 / 144);
-              if (predicted) previewPts.push(predicted);
-            }
+            const predicted = !isHl ? predictNextFrame(activePts, 1 / 144) : null;
+            const previewPts = predicted ? [...activePts, predicted] : activePts;
             drawRibbonOnCanvas(
               ctx,
               previewPts,
@@ -3849,9 +3817,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         selectMarqueeRef.current !== null ||
         moveSelectionRef.current !== null ||
         resizeSelectionRef.current !== null ||
-        rotateSelectionRef.current !== null ||
-        rotateNoteRef.current !== null ||
-        dragNoteRef.current !== null ||
         hasHighlights ||
         noteRevealStartRef.current.size > 0
       ) {
@@ -3866,7 +3831,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         window.cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      if (cameraRafRef.current !== 0) {
+        window.cancelAnimationFrame(cameraRafRef.current);
+        cameraRafRef.current = 0;
+      }
       observer.disconnect();
+      window.removeEventListener('resize', refreshRects);
+      window.removeEventListener('scroll', refreshRects, { capture: true });
       if (staticCacheCanvasRef.current) {
         staticCacheCanvasRef.current.width = 0;
         staticCacheCanvasRef.current.height = 0;
@@ -3878,7 +3849,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const screenToWorld = (clientX: number, clientY: number): { x: number; y: number } => {
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
+    const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
+    canvasRectRef.current = rect;
     const cx = rect.width * 0.5;
     const cy = rect.height * 0.5;
     return {
@@ -4071,6 +4043,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         return;
       }
     }
+    const activeCanvas = canvasRef.current;
+    const activeContainer = containerRef.current;
+    if (activeCanvas) canvasRectRef.current = activeCanvas.getBoundingClientRect();
+    if (activeContainer) containerRectRef.current = activeContainer.getBoundingClientRect();
     syncCustomCursor(
       e.clientX,
       e.clientY,
@@ -4079,10 +4055,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       e.pressure,
       true,
     );
-    if (toolRef.current === 'text' && e.button === 0 && !isSpaceDown) {
+    if (toolRef.current === 'text' && e.button === 0 && !isSpaceDownRef.current) {
       e.preventDefault();
       const world = screenToWorld(e.clientX, e.clientY);
-      const rect = canvasRef.current?.getBoundingClientRect();
+      const rect = canvasRectRef.current ?? canvasRef.current?.getBoundingClientRect();
       if (rect) {
         setSelectedIds([]);
         setSelectedNoteId(null);
@@ -4109,7 +4085,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       // Synthetic or automated pointer events may not have a capturable OS pointerId
     }
 
-    if (e.button === 1 || e.button === 2 || isSpaceDown || toolRef.current === 'pan') {
+    if (e.button === 1 || e.button === 2 || isSpaceDownRef.current || toolRef.current === 'pan') {
       isPanningRef.current = true;
       lastPanPosRef.current = { x: e.clientX, y: e.clientY };
       syncCustomCursor(e.clientX, e.clientY, e.pointerType, true, e.pressure, false);
@@ -4380,7 +4356,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         const prevSnap = pinchStateRef.current;
         const canvas = canvasRef.current;
         if (canvas) {
-          const rect = canvas.getBoundingClientRect();
+          const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
+          canvasRectRef.current = rect;
           const updated = computePinchCameraUpdate(
             prevSnap,
             nextSnap,
@@ -4391,11 +4368,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             zoomRef.current,
             panRef.current,
           );
-          // Sync refs immediately so back-to-back pointermove events in the same frame do not drift
+          // Sync refs immediately and redraw directly; coalesce React state sync to 1 update/frame
           zoomRef.current = updated.zoom;
           panRef.current = updated.pan;
-          setPan(updated.pan);
-          setZoom(updated.zoom);
+          markDirty();
+          scheduleCameraToReact();
         }
         pinchStateRef.current = nextSnap;
         return;
@@ -4416,7 +4393,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const dx = e.clientX - lastPanPosRef.current.x;
       const dy = e.clientY - lastPanPosRef.current.y;
       lastPanPosRef.current = { x: e.clientX, y: e.clientY };
-      setPan((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+      panRef.current = { x: panRef.current.x + dx, y: panRef.current.y + dy };
+      markDirty();
+      scheduleCameraToReact();
       return;
     }
 
@@ -4442,13 +4421,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         rn.nextX = rotated.x;
         rn.nextY = rotated.y;
         rn.changed = true;
-        setSmartNotes((prev) =>
-          prev.map((n) =>
-            n.id === rn.noteId
-              ? { ...n, x: rotated.x, y: rotated.y, angleRad: rotated.angleRad }
-              : n,
-          ),
+        const nextNotes = smartNotesRef.current.map((n) =>
+          n.id === rn.noteId
+            ? { ...n, x: rotated.x, y: rotated.y, angleRad: rotated.angleRad }
+            : n,
         );
+        smartNotesRef.current = nextNotes;
+        pendingNotesCommitRef.current = nextNotes;
         markDirty();
       }
       return;
@@ -4490,9 +4469,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         } else {
           activeGuidesRef.current = null;
         }
-        setSmartNotes((prev) =>
-          prev.map((n) => (n.id === dn.noteId ? { ...n, x: nextX, y: nextY } : n)),
+        const nextNotes = smartNotesRef.current.map((n) =>
+          n.id === dn.noteId ? { ...n, x: nextX, y: nextY } : n,
         );
+        smartNotesRef.current = nextNotes;
+        pendingNotesCommitRef.current = nextNotes;
         markDirty();
       }
       return;
@@ -4505,22 +4486,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const delta = e.shiftKey ? snapAngleRad(rawDelta) : rawDelta;
       rot.deltaAngleRad = delta;
       rot.changed = true;
-      setStrokes((prev) =>
-        prev.map((s) => {
-          const snap = rot.snapshots.get(s.id);
-          if (!snap) return s;
-          return {
-            ...s,
-            rawPoints: rotatePointsAroundCenter(snap.prevRaw, rot.centerX, rot.centerY, delta),
-            displayPoints: rotatePointsAroundCenter(
-              snap.prevDisplay,
-              rot.centerX,
-              rot.centerY,
-              delta,
-            ),
-          };
-        }),
+      const nextStrokes = applyRotationToStrokes(
+        strokesRef.current,
+        rot.snapshots,
+        rot.centerX,
+        rot.centerY,
+        delta,
       );
+      strokesRef.current = nextStrokes;
+      pendingStrokesCommitRef.current = nextStrokes;
       markDirty();
       return;
     }
@@ -4548,23 +4522,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       drag.lastScaleX = sx;
       drag.lastScaleY = sy;
       drag.changed = true;
-      setStrokes((prev) =>
-        prev.map((s) => {
-          const snap = drag.snapshots.get(s.id);
-          if (!snap) return s;
-          return {
-            ...s,
-            rawPoints: scalePointsFromAnchor(snap.prevRaw, drag.anchorX, drag.anchorY, sx, sy),
-            displayPoints: scalePointsFromAnchor(
-              snap.prevDisplay,
-              drag.anchorX,
-              drag.anchorY,
-              sx,
-              sy,
-            ),
-          };
-        }),
+      const nextStrokes = applyScaleToStrokes(
+        strokesRef.current,
+        drag.snapshots,
+        drag.anchorX,
+        drag.anchorY,
+        sx,
+        sy,
       );
+      strokesRef.current = nextStrokes;
+      pendingStrokesCommitRef.current = nextStrokes;
       markDirty();
       return;
     }
@@ -4626,17 +4593,14 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       }
       ms.totalDx = nextDx;
       ms.totalDy = nextDy;
-      setStrokes((prev) =>
-        prev.map((s) => {
-          const snap = ms.snapshots.get(s.id);
-          if (!snap) return s;
-          return {
-            ...s,
-            rawPoints: snap.prevRaw.map((p) => ({ ...p, x: p.x + nextDx, y: p.y + nextDy })),
-            displayPoints: snap.prevDisplay.map((p) => ({ ...p, x: p.x + nextDx, y: p.y + nextDy })),
-          };
-        }),
+      const nextStrokes = applyTranslationToStrokes(
+        strokesRef.current,
+        ms.snapshots,
+        nextDx,
+        nextDy,
       );
+      strokesRef.current = nextStrokes;
+      pendingStrokesCommitRef.current = nextStrokes;
       markDirty();
       return;
     }
@@ -4868,6 +4832,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (rotateNoteRef.current) {
       const rn = rotateNoteRef.current;
       rotateNoteRef.current = null;
+      flushPendingTransformsToReact();
       if (rn.changed && Math.abs(rn.nextAngleRad - rn.prevAngleRad) > 0.004) {
         historyRef.current.push({
           type: 'rotate_smart_note',
@@ -4888,6 +4853,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (rotateSelectionRef.current) {
       const rot = rotateSelectionRef.current;
       rotateSelectionRef.current = null;
+      flushPendingTransformsToReact();
       if (rot.changed && Math.abs(rot.deltaAngleRad) > 0.004) {
         const changes = Array.from(rot.snapshots.entries()).map(([id, snap]) => ({
           id,
@@ -4919,6 +4885,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (resizeSelectionRef.current) {
       const drag = resizeSelectionRef.current;
       resizeSelectionRef.current = null;
+      flushPendingTransformsToReact();
       if (
         drag.changed &&
         (Math.abs(drag.lastScaleX - 1) > 0.005 || Math.abs(drag.lastScaleY - 1) > 0.005)
@@ -4953,6 +4920,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       const moved = moveSelectionRef.current;
       moveSelectionRef.current = null;
       activeGuidesRef.current = null;
+      flushPendingTransformsToReact();
       if (Math.hypot(moved.totalDx, moved.totalDy) > 0.5 && selectedIdsRef.current.length > 0) {
         historyRef.current.push({
           type: 'move_strokes',
@@ -5197,7 +5165,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
+    const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
+    canvasRectRef.current = rect;
     const cx = rect.width * 0.5;
     const cy = rect.height * 0.5;
     const cursorOffsetX = e.clientX - rect.left - cx;
@@ -5207,12 +5176,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const prevZoom = zoomRef.current;
     const nextZoom = Math.min(Math.max(prevZoom * factor, 0.3), 4);
     const scale = nextZoom / prevZoom;
+    const prevPan = panRef.current;
 
-    setPan((prevPan) => ({
+    zoomRef.current = nextZoom;
+    panRef.current = {
       x: cursorOffsetX - (cursorOffsetX - prevPan.x) * scale,
       y: cursorOffsetY - (cursorOffsetY - prevPan.y) * scale,
-    }));
-    setZoom(nextZoom);
+    };
+    markDirty();
+    scheduleCameraToReact();
   };
 
   const handleFitToContent = useCallback(() => {
@@ -5349,18 +5321,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }
       }
       if (rememberRecent) {
-        setRecentColors((prev) => {
-          const next = [normalized, ...prev.filter((c) => c.toLowerCase() !== normalized)].slice(0, 6);
-          try {
-            window.localStorage.setItem('caligraph.recentColors', JSON.stringify(next));
-          } catch {
-            // Ignore storage failures
-          }
-          return next;
-        });
+        rememberRecentColor(normalized);
       }
     },
-    [historyRef, isHighlighter, markDirty, selectedIds, selectedNoteId, setSmartNotes, setStrokes, tool],
+    [historyRef, isHighlighter, markDirty, rememberRecentColor, selectedIds, selectedNoteId, setSmartNotes, setStrokes, tool],
   );
 
   return (
@@ -5748,6 +5712,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 onRecognitionLangChange={handleRecognitionLangChange}
                 recognitionEngine={recognitionEngine}
                 onRecognitionEngineChange={handleRecognitionEngineChange}
+                recognitionTriggerMode={recognitionTriggerMode}
+                onRecognitionTriggerModeChange={handleRecognitionTriggerModeChange}
                 localEngineStates={localEngineStates}
                 onLoadLocalEngine={handleLoadLocalEngine}
                 onDeactivateLocalEngine={handleDeactivateLocalEngine}
@@ -5816,6 +5782,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             onPointerMove={handlePointerMove}
             onPointerUp={(ev) => {
               const wasPinching = pinchStateRef.current !== null;
+              const hadDragOrGuides =
+                dragNoteRef.current !== null || activeGuidesRef.current !== null;
+              const wasPanning = isPanningRef.current;
               if (ev.pointerType === 'touch') {
                 touchPointersRef.current.delete(ev.pointerId);
                 if (touchPointersRef.current.size < 2) {
@@ -5825,15 +5794,24 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               dragNoteRef.current = null;
               activeGuidesRef.current = null;
               syncCustomCursor(ev.clientX, ev.clientY, ev.pointerType, false, 0.5, true);
+              if (wasPinching || wasPanning) {
+                flushCameraToReact();
+              }
+              flushPendingTransformsToReact();
               if (!wasPinching) {
                 finishStroke(ev);
               } else {
                 activePointerIdRef.current = null;
               }
-              markDirty();
+              if (wasPinching || hadDragOrGuides) {
+                markDirty();
+              }
             }}
             onPointerCancel={(ev) => {
               const wasPinching = pinchStateRef.current !== null;
+              const hadDragOrGuides =
+                dragNoteRef.current !== null || activeGuidesRef.current !== null;
+              const wasPanning = isPanningRef.current;
               if (ev.pointerType === 'touch') {
                 touchPointersRef.current.delete(ev.pointerId);
                 if (touchPointersRef.current.size < 2) {
@@ -5843,12 +5821,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               dragNoteRef.current = null;
               activeGuidesRef.current = null;
               syncCustomCursor(null, null, ev.pointerType, false, 0.5, false);
+              if (wasPinching || wasPanning) {
+                flushCameraToReact();
+              }
+              flushPendingTransformsToReact();
               if (!wasPinching) {
                 finishStroke(ev);
               } else {
                 activePointerIdRef.current = null;
               }
-              markDirty();
+              if (wasPinching || hadDragOrGuides) {
+                markDirty();
+              }
             }}
             onPointerLeave={(ev) => {
               if (!isDrawingRef.current && !isErasingRef.current && !shapeDragRef.current) {
@@ -6204,7 +6188,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               : (runningLabel ?? contextStatus ?? loadingLabel ?? externalNotice);
             const hasSelectionDock = selectedIds.length > 0 || selectedNoteId !== null;
             const showMobilePill =
-              Boolean(displayStatus) && (hasExternalError || Boolean(runningEntry) || !hasSelectionDock || editingWord);
+              (Boolean(displayStatus) || pendingManualCount > 0) &&
+              (hasExternalError ||
+                Boolean(runningEntry) ||
+                pendingManualCount > 0 ||
+                !hasSelectionDock ||
+                editingWord);
 
             return (
               <div
@@ -6415,6 +6404,34 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                       );
                     })()}
                   </>
+                )}
+                {pendingManualCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const items = Array.from(pendingManualOcrRef.current.values());
+                      pendingManualOcrRef.current.clear();
+                      setPendingManualCount(0);
+                      for (const item of items) {
+                        requestClusterAiCorrection(
+                          item.clusterId,
+                          item.input,
+                          item.targetStrength,
+                          item.refXHeight,
+                          item.isMergeUpdate,
+                        );
+                      }
+                    }}
+                    className={`pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer shrink-0 shadow-sm ${
+                      background === 'dark'
+                        ? 'bg-amber-500/20 border-amber-500/50 text-amber-200 hover:bg-amber-500/30'
+                        : 'bg-amber-500/15 border-amber-600/40 text-amber-900 hover:bg-amber-500/25'
+                    }`}
+                    title="Avvia il riconoscimento OCR sui blocchi in attesa"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Riconosci ({pendingManualCount})</span>
+                  </button>
                 )}
               </div>
             );

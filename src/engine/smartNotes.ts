@@ -1,4 +1,4 @@
-import { boundingBox } from './calligraphy';
+import { boundingBox } from './geometry';
 import { detectMathExpression, normalizeMathExpression } from './digitalInk';
 import type {
   CanvasBackground,

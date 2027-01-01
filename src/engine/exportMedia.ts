@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import { boundingBox } from './calligraphy';
+import { boundingBox } from './geometry';
 import { sanitizeExportFilename } from './filename';
 import { isSafeBgDataUrl } from './limits';
 import { drawRibbonOnCanvas } from './ribbon';

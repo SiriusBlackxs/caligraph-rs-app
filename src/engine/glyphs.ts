@@ -1,4 +1,4 @@
-import { boundingBox } from './calligraphy';
+import { boundingBox } from './geometry';
 import { classifyWithLocalNn, getNnClassProb, NN_CHAR_INDICES } from './localRecognizer';
 import type { GlyphRole, StrokePoint } from './types';
 

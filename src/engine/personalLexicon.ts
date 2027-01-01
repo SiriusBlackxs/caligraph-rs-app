@@ -1,4 +1,12 @@
-const PERSONAL_LEXICON_KEY = 'caligraph.personalLexicon.v1';
+import {
+  PREFERENCE_KEYS,
+  readStorageItem,
+  removeStorageItem,
+  writeStorageItem,
+  type StorageLike,
+} from './preferences';
+
+const PERSONAL_LEXICON_KEY = PREFERENCE_KEYS.personalLexicon;
 const MAX_PERSONAL_WORDS = 500;
 
 export function normalizePersonalWord(raw: string): string | null {
@@ -13,11 +21,16 @@ export function normalizePersonalWord(raw: string): string | null {
 }
 
 export function loadPersonalLexicon(storage?: Pick<Storage, 'getItem'>): Set<string> {
-  const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-  if (!target) return new Set();
+  const adapter: StorageLike | undefined = storage
+    ? {
+        getItem: (key) => storage.getItem(key),
+        setItem: () => {},
+        removeItem: () => {},
+      }
+    : undefined;
+  const raw = readStorageItem(PERSONAL_LEXICON_KEY, adapter);
+  if (!raw) return new Set();
   try {
-    const raw = target.getItem(PERSONAL_LEXICON_KEY);
-    if (!raw) return new Set();
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return new Set();
     const out = new Set<string>();
@@ -37,14 +50,15 @@ export function savePersonalLexicon(
   words: ReadonlySet<string>,
   storage?: Pick<Storage, 'setItem'>,
 ): void {
-  const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-  if (!target) return;
-  try {
-    const arr = Array.from(words).slice(-MAX_PERSONAL_WORDS);
-    target.setItem(PERSONAL_LEXICON_KEY, JSON.stringify(arr));
-  } catch {
-    // Ignore storage quota / privacy errors cleanly
-  }
+  const adapter: StorageLike | undefined = storage
+    ? {
+        getItem: () => null,
+        setItem: (key, value) => storage.setItem(key, value),
+        removeItem: () => {},
+      }
+    : undefined;
+  const arr = Array.from(words).slice(-MAX_PERSONAL_WORDS);
+  writeStorageItem(PERSONAL_LEXICON_KEY, JSON.stringify(arr), adapter);
 }
 
 /**
@@ -76,13 +90,14 @@ export function isInPersonalLexicon(words: ReadonlySet<string>, candidate: strin
 }
 
 export function clearPersonalLexiconStorage(storage?: Pick<Storage, 'removeItem'>): void {
-  const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-  if (!target) return;
-  try {
-    target.removeItem(PERSONAL_LEXICON_KEY);
-  } catch {
-    // Ignore storage failures cleanly
-  }
+  const adapter: StorageLike | undefined = storage
+    ? {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: (key) => storage.removeItem(key),
+      }
+    : undefined;
+  removeStorageItem(PERSONAL_LEXICON_KEY, adapter);
 }
 
 function isEditDistanceOne(a: string, b: string): boolean {

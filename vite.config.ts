@@ -66,12 +66,12 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           runtimeCaching: [
             {
-              urlPattern: /\/ort\/ort-wasm-simd-threaded(?:\.asyncify)?\.(?:mjs|wasm)(?:\?.*)?$/i,
+              urlPattern: /\/ort\/ort-wasm-simd-threaded(?:\.(?:asyncify|jspi))?\.(?:mjs|wasm)(?:\?.*)?$/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'ort-wasm-runtime-cache',
                 expiration: {
-                  maxEntries: 6,
+                  maxEntries: 8,
                   maxAgeSeconds: 60 * 60 * 24 * 90,
                 },
                 cacheableResponse: {
@@ -137,8 +137,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
@@ -152,7 +152,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

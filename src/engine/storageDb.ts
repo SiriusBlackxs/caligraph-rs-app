@@ -353,9 +353,15 @@ export async function saveLibrarySelectiveToIdb(
         resolve(true);
       };
       tx.onerror = () => {
+        if (tx.error?.name === 'QuotaExceededError') {
+          console.warn('[storageDb] Quota IndexedDB esaurita durante il salvataggio.');
+        }
         resolve(false);
       };
       tx.onabort = () => {
+        if (tx.error?.name === 'QuotaExceededError') {
+          console.warn('[storageDb] Salvataggio IndexedDB interrotto per quota esaurita.');
+        }
         resolve(false);
       };
     } catch {

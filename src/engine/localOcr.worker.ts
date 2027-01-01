@@ -4,9 +4,8 @@ import {
   AutoTokenizer,
   InterruptableStoppingCriteria,
   Lfm2VlForConditionalGeneration,
-  Lfm3VlForConditionalGeneration,
-  LightOnOcrForConditionalGeneration,
   LogitsProcessor,
+  Qwen3_5ForConditionalGeneration,
   RawImage,
   Tensor,
   VisionEncoderDecoderModel,
@@ -23,6 +22,7 @@ import {
   applyGeneratedOnlyLoopGuard,
   buildOrtWasmPaths,
   collectValidCachedModelUrls,
+  computeOrtNumThreads,
   createTokenStreamCounter,
   decodeBase64DataUrl,
   findCachedDtypeForEngine,
@@ -44,6 +44,7 @@ interface PixelPayload {
   width: number;
   height: number;
   data: Uint8ClampedArray;
+  inkRatio?: number;
 }
 
 interface LoadMessage {
@@ -145,16 +146,12 @@ env.allowLocalModels = false;
 // Avoid nested worker proxies and SharedArrayBuffer errors inside iframes
 if (env.backends?.onnx?.wasm) {
   env.backends.onnx.wasm.proxy = false;
+  env.backends.onnx.wasm.simd = true;
   const canThread = typeof self !== 'undefined' && Boolean(self.crossOriginIsolated);
-  if (canThread) {
-    const hw =
-      typeof self.navigator?.hardwareConcurrency === 'number'
-        ? self.navigator.hardwareConcurrency
-        : 4;
-    env.backends.onnx.wasm.numThreads = Math.max(2, Math.min(4, hw));
-  } else {
-    env.backends.onnx.wasm.numThreads = 1;
-  }
+  env.backends.onnx.wasm.numThreads = computeOrtNumThreads(
+    canThread,
+    typeof self !== 'undefined' ? self.navigator?.hardwareConcurrency : undefined,
+  );
 }
 // Do not force powerPreference: 'high-performance' — on Linux dual-GPU laptops it
 // can trigger Dawn/Vulkan driver hangs that freeze the browser tab.
@@ -169,6 +166,73 @@ const cancelledIds = new Set<number>();
 let activeRecognizeRequestId: number | null = null;
 let activeStoppingCriteria: InterruptableStoppingCriteria | null = null;
 let taskQueue: Promise<void> = Promise.resolve();
+const promptTemplateCache = new WeakMap<object, Map<string, string>>();
+interface CachedPromptTokenTensors {
+  inputIds: BigInt64Array;
+  inputIdsDims: number[];
+  attentionMask?: BigInt64Array;
+  attentionMaskDims?: number[];
+}
+const promptTokenCache = new WeakMap<object, Map<string, CachedPromptTokenTensors>>();
+
+function getCachedTextInputs(
+  processor: object,
+  procTokenizer: (text: string[]) => Record<string, unknown>,
+  cacheKey: string,
+  buildExpandedPrompt: () => string,
+): Record<string, Tensor> {
+  let byKey = promptTokenCache.get(processor);
+  if (!byKey) {
+    byKey = new Map<string, CachedPromptTokenTensors>();
+    promptTokenCache.set(processor, byKey);
+  }
+  let cached = byKey.get(cacheKey);
+  if (!cached) {
+    const raw = procTokenizer([buildExpandedPrompt()]);
+    const ids = raw.input_ids as { data?: BigInt64Array; dims?: number[] } | undefined;
+    const mask = raw.attention_mask as { data?: BigInt64Array; dims?: number[] } | undefined;
+    if (!ids?.data || !ids.dims) {
+      throw new Error('Impossibile tokenizzare il prompt del modello.');
+    }
+    cached = {
+      inputIds: BigInt64Array.from(ids.data),
+      inputIdsDims: [...ids.dims],
+      ...(mask?.data && mask.dims
+        ? { attentionMask: BigInt64Array.from(mask.data), attentionMaskDims: [...mask.dims] }
+        : {}),
+    };
+    for (const val of Object.values(raw)) disposeTensorSafe(val);
+    byKey.set(cacheKey, cached);
+  }
+  const out: Record<string, Tensor> = {
+    input_ids: new Tensor('int64', cached.inputIds.slice(), cached.inputIdsDims),
+  };
+  if (cached.attentionMask && cached.attentionMaskDims) {
+    out.attention_mask = new Tensor('int64', cached.attentionMask.slice(), cached.attentionMaskDims);
+  }
+  return out;
+}
+
+function getCachedRawPrompt(
+  processor: object,
+  cacheKey: string,
+  build: () => unknown,
+  errorMsg: string,
+): string {
+  let byKey = promptTemplateCache.get(processor);
+  if (!byKey) {
+    byKey = new Map<string, string>();
+    promptTemplateCache.set(processor, byKey);
+  }
+  const existing = byKey.get(cacheKey);
+  if (existing !== undefined) return existing;
+  const built = build();
+  if (typeof built !== 'string') {
+    throw new Error(errorMsg);
+  }
+  byKey.set(cacheKey, built);
+  return built;
+}
 
 function post(msg: Record<string, unknown>, sessionId = activeSessionId) {
   self.postMessage({ ...msg, sessionId });
@@ -176,6 +240,13 @@ function post(msg: Record<string, unknown>, sessionId = activeSessionId) {
 
 function enqueue(work: () => Promise<void>) {
   taskQueue = taskQueue.then(work, work);
+}
+
+function supportsWasmJspi(): boolean {
+  return (
+    typeof WebAssembly !== 'undefined' &&
+    typeof (WebAssembly as unknown as { Suspending?: unknown }).Suspending === 'function'
+  );
 }
 
 function configureWasmRuntime(mode: 'webgpu' | 'wasm') {
@@ -186,14 +257,26 @@ function configureWasmRuntime(mode: 'webgpu' | 'wasm') {
   const onnxEnv = env.backends?.onnx as
     | {
         versions?: { web?: string };
-        wasm?: { wasmPaths?: { mjs: string; wasm: string } };
+        wasm?: { wasmPaths?: { mjs: string; wasm: string }; numThreads?: number };
       }
     | undefined;
-  const ortVer = onnxEnv?.versions?.web;
-  if (!ortVer || !onnxEnv?.wasm) return;
+  if (!onnxEnv?.wasm) return;
+  const canThread = typeof self !== 'undefined' && Boolean(self.crossOriginIsolated);
+  // WebGPU runs model compute on GPU shaders; keeping WASM at 1 thread avoids spawning
+  // idle pthread pools and contention during GPU session initialization.
+  onnxEnv.wasm.numThreads =
+    mode === 'webgpu'
+      ? 1
+      : computeOrtNumThreads(
+          canThread,
+          typeof self !== 'undefined' ? self.navigator?.hardwareConcurrency : undefined,
+        );
+  const ortVer = onnxEnv.versions?.web;
+  if (!ortVer) return;
   const origin =
     typeof self !== 'undefined' && self.location?.origin ? self.location.origin : '';
-  onnxEnv.wasm.wasmPaths = buildOrtWasmPaths(mode, ortVer, origin);
+  const useJspi = mode === 'webgpu' && supportsWasmJspi();
+  onnxEnv.wasm.wasmPaths = buildOrtWasmPaths(mode, ortVer, origin, useJspi);
 }
 
 async function configureEnvironment() {
@@ -664,19 +747,30 @@ async function handleLoad(msg: LoadMessage) {
       (processor as { image_processor?: Record<string, unknown> }).image_processor,
       engineId,
     );
-    const opts = {
+    const opts: Record<string, unknown> = {
       device: targetDevice,
       dtype,
       progress_callback: tracker.callback as never,
+      session_options: {
+        graphOptimizationLevel: 'all',
+        enableCpuMemArena: true,
+        enableMemPattern: true,
+        executionMode: 'sequential',
+      },
     };
+    if (engineId === 'lighton4b') {
+      opts.use_external_data_format = {
+        decoder_model_merged: 2,
+        embed_tokens: 1,
+        vision_encoder: 1,
+      };
+    }
     const model =
       engineId === 'lfm'
         ? await Lfm2VlForConditionalGeneration.from_pretrained(modelId, opts)
-        : engineId === 'lfm3'
-          ? await Lfm3VlForConditionalGeneration.from_pretrained(modelId, opts)
-          : engineId === 'lighton3'
-            ? await LightOnOcrForConditionalGeneration.from_pretrained(modelId, opts)
-            : await VisionEncoderDecoderModel.from_pretrained(modelId, opts);
+        : engineId === 'qwen35' || engineId === 'lighton4b'
+          ? await Qwen3_5ForConditionalGeneration.from_pretrained(modelId, opts)
+          : await VisionEncoderDecoderModel.from_pretrained(modelId, opts);
     if (timedOut) {
       try {
         if (typeof (model as { dispose?: () => Promise<unknown> }).dispose === 'function') {
@@ -777,74 +871,46 @@ async function handleRecognize(msg: RecognizeMessage) {
     // 2. Pack normalized vision patches & tokenize prompt directly
     emitPhase('processor', 0);
     const tEnc0 = Date.now();
-    const encoded = encodeVisionInputs(engineId, pixelImage);
+    const encoded = encodeVisionInputs(engineId, pixelImage, {
+      device: entry.device,
+      prevalidatedInkRatio: msg.pixels?.inkRatio,
+    });
     const encMs = Date.now() - tEnc0;
     if (encoded.kind === 'texteller') {
       inputs = {
         pixel_values: new Tensor('float32', encoded.pixelValues, encoded.pixelDims),
       };
-    } else if (encoded.kind === 'lighton3') {
-      const messages = [
-        {
-          role: 'user',
-          content: [{ type: 'image' }],
-        },
-      ];
-      const rawPrompt = entry.processor.apply_chat_template(messages, {
-        tokenize: false as const,
-        add_generation_prompt: true as const,
-      });
-      if (typeof rawPrompt !== 'string') {
-        throw new Error('Impossibile costruire il prompt LightOnOCR-3.');
-      }
-      const expandedPrompt = expandImagePlaceholderTokens(
-        'lighton3',
-        rawPrompt,
-        encoded.numImageTokens,
-      );
-      const procTokenizer = (
-        entry.processor as {
-          tokenizer?: (text: string[]) => Record<string, unknown>;
-        }
-      ).tokenizer;
-      if (typeof procTokenizer !== 'function') {
-        throw new Error('Tokenizer del modello non disponibile.');
-      }
-      const textInputs = procTokenizer([expandedPrompt]);
-      inputs = {
-        ...textInputs,
-        pixel_values: new Tensor('float32', encoded.pixelValues, encoded.pixelDims),
-        image_sizes: new Tensor('int64', encoded.imageSizes, encoded.imageSizesDims),
-      };
-    } else if (encoded.kind === 'lfm3') {
-      const messages = [
-        {
-          role: 'user',
-          content: [
-            { type: 'image' },
+    } else if (encoded.kind === 'qwen35' || encoded.kind === 'lighton4b') {
+      const isLighton4b = encoded.kind === 'lighton4b';
+      const label = isLighton4b ? 'LightOnOCR-3 4B' : 'Qwen3.5-2B';
+      const rawPrompt = getCachedRawPrompt(
+        entry.processor as object,
+        isLighton4b ? 'lighton4b' : `qwen35:${language}`,
+        () => {
+          const applyTemplate = entry.processor.apply_chat_template as unknown as (
+            msgs: unknown,
+            opts: Record<string, unknown>,
+          ) => unknown;
+          const content = isLighton4b
+            ? [{ type: 'image' }]
+            : [
+                { type: 'image' },
+                {
+                  type: 'text',
+                  text: getLfmPrompt(language),
+                },
+              ];
+          return applyTemplate.call(
+            entry.processor,
+            [{ role: 'user', content }],
             {
-              type: 'text',
-              text: getLfmPrompt(language),
+              tokenize: false,
+              add_generation_prompt: true,
+              enable_thinking: false,
             },
-          ],
+          );
         },
-      ];
-      const applyTemplate = entry.processor.apply_chat_template as unknown as (
-        msgs: unknown,
-        opts: Record<string, unknown>,
-      ) => unknown;
-      const rawPrompt = applyTemplate.call(entry.processor, messages, {
-        tokenize: false,
-        add_generation_prompt: true,
-        enable_thinking: false,
-      });
-      if (typeof rawPrompt !== 'string') {
-        throw new Error('Impossibile costruire il prompt LFM3-VL.');
-      }
-      const expandedPrompt = expandImagePlaceholderTokens(
-        'lfm3',
-        rawPrompt,
-        encoded.numImageTokens,
+        `Impossibile costruire il prompt ${label}.`,
       );
       const procTokenizer = (
         entry.processor as {
@@ -854,36 +920,41 @@ async function handleRecognize(msg: RecognizeMessage) {
       if (typeof procTokenizer !== 'function') {
         throw new Error('Tokenizer del modello non disponibile.');
       }
-      const textInputs = procTokenizer([expandedPrompt]);
+      const textInputs = getCachedTextInputs(
+        entry.processor as object,
+        procTokenizer,
+        `${encoded.kind}:${isLighton4b ? 'fixed' : language}:${encoded.numImageTokens}`,
+        () => expandImagePlaceholderTokens(encoded.kind, rawPrompt, encoded.numImageTokens),
+      );
       inputs = {
         ...textInputs,
         pixel_values: new Tensor('float32', encoded.pixelValues, encoded.pixelDims),
         image_grid_thw: new Tensor('int64', encoded.imageGridThw, encoded.imageGridThwDims),
       };
-    } else {
-      const messages = [
-        {
-          role: 'user',
-          content: [
-            { type: 'image' },
+    } else if (encoded.kind === 'lfm') {
+      const rawPrompt = getCachedRawPrompt(
+        entry.processor as object,
+        `lfm:${language}`,
+        () =>
+          entry.processor.apply_chat_template(
+            [
+              {
+                role: 'user',
+                content: [
+                  { type: 'image' },
+                  {
+                    type: 'text',
+                    text: getLfmPrompt(language),
+                  },
+                ],
+              },
+            ],
             {
-              type: 'text',
-              text: getLfmPrompt(language),
+              tokenize: false as const,
+              add_generation_prompt: true as const,
             },
-          ],
-        },
-      ];
-      const rawPrompt = entry.processor.apply_chat_template(messages, {
-        tokenize: false as const,
-        add_generation_prompt: true as const,
-      });
-      if (typeof rawPrompt !== 'string') {
-        throw new Error('Impossibile costruire il prompt del modello.');
-      }
-      const expandedPrompt = expandImagePlaceholderTokens(
-        'lfm',
-        rawPrompt,
-        encoded.numImageTokens,
+          ),
+        'Impossibile costruire il prompt del modello.',
       );
       const procTokenizer = (
         entry.processor as {
@@ -893,7 +964,12 @@ async function handleRecognize(msg: RecognizeMessage) {
       if (typeof procTokenizer !== 'function') {
         throw new Error('Tokenizer del modello non disponibile.');
       }
-      const textInputs = procTokenizer([expandedPrompt]);
+      const textInputs = getCachedTextInputs(
+        entry.processor as object,
+        procTokenizer,
+        `lfm:${language}:${encoded.numImageTokens}`,
+        () => expandImagePlaceholderTokens('lfm', rawPrompt, encoded.numImageTokens),
+      );
       inputs = {
         ...textInputs,
         pixel_values: new Tensor('float32', encoded.pixelValues, encoded.pixelDims),
@@ -957,7 +1033,7 @@ async function handleRecognize(msg: RecognizeMessage) {
         }
         tokens = tokenCount;
         const now = Date.now();
-        if (tokenCount === 1 || now - lastTokenEmit >= 160) {
+        if (tokenCount === 1 || now - lastTokenEmit >= 450) {
           lastTokenEmit = now;
           emitPhase('generate', tokenCount);
         }

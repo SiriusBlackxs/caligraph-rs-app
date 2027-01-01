@@ -1,4 +1,4 @@
-import { boundingBox } from './calligraphy';
+import { boundingBox } from './geometry';
 import type { StrokePoint } from './types';
 
 export interface DigitalInkStrokePayload {

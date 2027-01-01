@@ -16,7 +16,6 @@ const ArchitectureView = lazy(() =>
 const RustSourcesView = lazy(() =>
   import('./components/RustSourcesView').then((m) => ({ default: m.RustSourcesView })),
 );
-import { createDemoStrokes } from './engine/sampleData';
 import { createDemoSmartNotes } from './engine/smartNotes';
 import type {
   AiClusterPayload,
@@ -88,7 +87,6 @@ const VALID_NOTE_STYLES = new Set<NoteFontStyle>(['caveat', 'kalam', 'cormorant'
 function createDefaultLibrary(): SavedLibraryV2 {
   const nbId = 'nb-default';
   const pgId = 'pg-1';
-  const demoStrokes = createDemoStrokes('dark', 'strong');
   const demoNotes = createDemoSmartNotes('dark');
   return {
     activeNotebookId: nbId,
@@ -109,7 +107,7 @@ function createDefaultLibrary(): SavedLibraryV2 {
           {
             id: pgId,
             title: 'Pagina 1',
-            strokes: demoStrokes,
+            strokes: [],
             smartNotes: demoNotes,
           },
         ],
@@ -413,6 +411,24 @@ export default function App() {
         }
       }
       idbReadyRef.current = true;
+      if (!restored && !userEditedBeforeIdbRef.current) {
+        void import('./engine/sampleData').then(({ createDemoStrokes }) => {
+          if (cancelled || userEditedBeforeIdbRef.current) return;
+          const demo = createDemoStrokes('dark', 'strong');
+          setNotebooks((prev) =>
+            prev.map((nb) =>
+              nb.id === 'nb-default'
+                ? {
+                    ...nb,
+                    pages: nb.pages.map((pg) =>
+                      pg.id === 'pg-1' && pg.strokes.length === 0 ? { ...pg, strokes: demo } : pg,
+                    ),
+                  }
+                : nb,
+            ),
+          );
+        });
+      }
       if (!restored && userEditedBeforeIdbRef.current) {
         saveSchedulerRef.current?.schedule(latestPersistedRef.current);
       }
@@ -564,26 +580,31 @@ export default function App() {
   );
 
   const handleLoadSample = useCallback(() => {
-    const demo = createDemoStrokes(activeNotebook.background, activeNotebook.strength);
-    const demoNotes = createDemoSmartNotes(activeNotebook.background);
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      showOriginalInk: false,
-      pages: nb.pages.map((pg) =>
-        pg.id === activePage.id ? { ...pg, strokes: demo, smartNotes: demoNotes } : pg,
-      ),
-    }));
-    setImportNotice(null);
-    setDocGeneration((g) => g + 1);
-    setAiPayloads([
-      buildAiClusterPayload(
-        1,
-        demo
-          .filter((s) => s.mode === 'calligraphy')
-          .map((s) => ({ id: s.id, points: s.displayPoints })),
-        activeNotebook.strength,
-      ),
-    ]);
+    const targetBg = activeNotebook.background;
+    const targetStrength = activeNotebook.strength;
+    const targetPageId = activePage.id;
+    void import('./engine/sampleData').then(({ createDemoStrokes }) => {
+      const demo = createDemoStrokes(targetBg, targetStrength);
+      const demoNotes = createDemoSmartNotes(targetBg);
+      updateActiveNotebook((nb) => ({
+        ...nb,
+        showOriginalInk: false,
+        pages: nb.pages.map((pg) =>
+          pg.id === targetPageId ? { ...pg, strokes: demo, smartNotes: demoNotes } : pg,
+        ),
+      }));
+      setImportNotice(null);
+      setDocGeneration((g) => g + 1);
+      setAiPayloads([
+        buildAiClusterPayload(
+          1,
+          demo
+            .filter((s) => s.mode === 'calligraphy')
+            .map((s) => ({ id: s.id, points: s.displayPoints })),
+          targetStrength,
+        ),
+      ]);
+    });
   }, [activeNotebook.background, activeNotebook.strength, activePage.id, updateActiveNotebook]);
 
   const handleSelectNotebook = useCallback(

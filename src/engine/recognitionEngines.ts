@@ -1,7 +1,12 @@
-export type RecognitionEngineId = 'auto' | 'lfm' | 'lfm3' | 'lighton3' | 'texteller';
+export type RecognitionEngineId = 'auto' | 'lfm' | 'qwen35' | 'lighton4b' | 'texteller';
 export type LocalEngineId = Exclude<RecognitionEngineId, 'auto'>;
 
-export const LOCAL_ENGINE_IDS = ['lfm', 'lfm3', 'lighton3', 'texteller'] as const satisfies readonly LocalEngineId[];
+export const LOCAL_ENGINE_IDS = [
+  'lfm',
+  'qwen35',
+  'lighton4b',
+  'texteller',
+] as const satisfies readonly LocalEngineId[];
 
 export type LocalEngineStatus =
   | 'idle'
@@ -65,32 +70,32 @@ export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
     expectedWeightFiles: 6,
   },
   {
-    id: 'lighton3',
-    label: 'LightOnOCR-3',
-    meta: '~755 MB · Top OCR',
-    description: 'LightOnOCR-3 1B (nov 2026, Apache 2.0): modello OCR dedicato e preciso per italiano, accenti, corsivo e formule LaTeX.',
-    caveat: 'Solo quantizzazione Q4 (compatibile CPU stabile e WebGPU). Più preciso ma più pesante di LFM2.5-VL.',
+    id: 'qwen35',
+    label: 'Qwen3.5-2B',
+    meta: '~1,51 GB · Qualità IT',
+    description: 'Qwen3.5-2B multimodale (ONNX ufficiale): forte comprensione contestuale su corsivo italiano, accenti e formule sotto i 2 GB.',
+    caveat: 'Circa 1,51 GB su WebGPU (Q4F16) o ~1,67 GB su CPU (Q4). Richiede ~3–4 GB di RAM libera.',
     isLocal: true,
     requiresWebGpu: false,
-    modelId: 'tpendragon/LightOnOCR-3-1B-ONNX',
-    sizeLabel: '~755 MB',
-    maxNewTokens: 96,
-    expectedWeightFiles: 6,
-    recognizeTimeoutMs: 65_000,
-  },
-  {
-    id: 'lfm3',
-    label: 'LFM3-VL 2B',
-    meta: '~1,24 GB · Flagship 2B',
-    description: 'Liquid AI LFM3-VL 2B (ott 2026): il modello locale più potente e completo per italiano, accenti, corsivo e formule complesse.',
-    caveat: 'Circa 1,24 GB su WebGPU (Q4F16) o ~1,42 GB su CPU (Q4). Su Linux parte in CPU stabile (con "Prova GPU"). Richiede ~2 GB di RAM libera.',
-    isLocal: true,
-    requiresWebGpu: false,
-    modelId: 'onnx-community/LFM3-VL-2B-ONNX',
-    sizeLabel: '~1,24 GB',
+    modelId: 'onnx-community/Qwen3.5-2B-ONNX',
+    sizeLabel: '~1,51 GB',
     maxNewTokens: 96,
     expectedWeightFiles: 6,
     recognizeTimeoutMs: 90_000,
+  },
+  {
+    id: 'lighton4b',
+    label: 'LightOnOCR-3 4B',
+    meta: '~3,17 GB · Max qualità',
+    description: 'LightOnOCR-3 4B (architettura Qwen3.5, Apache 2.0): massima precisione locale su corsivo, lingue europee e formule LaTeX.',
+    caveat: 'Solo quantizzazione Q4 in 7 file (~3,17 GB). Consigliato su PC con WebGPU e 12–16 GB di RAM libera.',
+    isLocal: true,
+    requiresWebGpu: false,
+    modelId: 'tpendragon/LightOnOCR-3-4B-ONNX',
+    sizeLabel: '~3,17 GB',
+    maxNewTokens: 96,
+    expectedWeightFiles: 7,
+    recognizeTimeoutMs: 120_000,
   },
   {
     id: 'texteller',
@@ -111,16 +116,16 @@ export const RECOGNITION_ENGINES: readonly RecognitionEngineMeta[] = [
 export const RECOGNITION_ENGINE_MAP: Readonly<Record<RecognitionEngineId, RecognitionEngineMeta>> = {
   auto: RECOGNITION_ENGINES[0],
   lfm: RECOGNITION_ENGINES[1],
-  lighton3: RECOGNITION_ENGINES[2],
-  lfm3: RECOGNITION_ENGINES[3],
+  qwen35: RECOGNITION_ENGINES[2],
+  lighton4b: RECOGNITION_ENGINES[3],
   texteller: RECOGNITION_ENGINES[4],
 };
 
 export const VALID_RECOGNITION_ENGINE_IDS = new Set<RecognitionEngineId>([
   'auto',
   'lfm',
-  'lfm3',
-  'lighton3',
+  'qwen35',
+  'lighton4b',
   'texteller',
 ]);
 
@@ -129,9 +134,10 @@ export function parseRecognitionEngineId(raw: unknown): RecognitionEngineId {
   if (VALID_RECOGNITION_ENGINE_IDS.has(raw as RecognitionEngineId)) {
     return raw as RecognitionEngineId;
   }
-  // Migrate removed legacy/older engine IDs to verified replacements
+  // Migrate removed legacy/older engine IDs to current replacements
   if (raw === 'qwen') return 'lfm';
-  if (raw === 'lighton' || raw === 'trocr') return 'lighton3';
+  if (raw === 'lfm3') return 'qwen35';
+  if (raw === 'lighton' || raw === 'lighton3' || raw === 'trocr') return 'lighton4b';
   if (raw === 'glm') return 'texteller';
   return 'auto';
 }
@@ -144,6 +150,33 @@ export function isValidLocalEngineId(val: unknown): val is LocalEngineId {
 
 export function isLocalRecognitionEngine(id: RecognitionEngineId): boolean {
   return RECOGNITION_ENGINE_MAP[id].isLocal;
+}
+
+export type RecognitionTriggerMode = 'auto' | 'long_pause' | 'manual';
+
+export const RECOGNITION_TRIGGER_STORAGE_KEY = 'caligraph.recognitionTriggerMode.v1';
+
+export function parseRecognitionTriggerMode(raw: unknown): RecognitionTriggerMode {
+  if (raw === 'long_pause' || raw === 'manual' || raw === 'auto') {
+    return raw;
+  }
+  return 'auto';
+}
+
+export function isHeavyRecognitionEngine(id: RecognitionEngineId): boolean {
+  return id === 'qwen35' || id === 'lighton4b';
+}
+
+export function resolveEffectiveSettleDelayMs(
+  baseDelayMs: number,
+  triggerMode: RecognitionTriggerMode,
+  engineId: RecognitionEngineId,
+): number {
+  const safeBase = Number.isFinite(baseDelayMs) ? Math.max(500, baseDelayMs) : 1000;
+  if (triggerMode === 'long_pause') {
+    return Math.max(safeBase, isHeavyRecognitionEngine(engineId) ? 2600 : 2000);
+  }
+  return safeBase;
 }
 
 const VLM_ONNX_COMPONENTS = [
@@ -176,7 +209,7 @@ export function urlMatchesModelId(url: string, modelId: string): boolean {
 export function getAllowedEngineDtypes(
   engineId: LocalEngineId,
 ): readonly ('fp16' | 'q4' | 'q4f16')[] {
-  if (engineId === 'lighton3') return ['q4'];
+  if (engineId === 'lighton4b') return ['q4'];
   return ['q4f16', 'q4'];
 }
 
@@ -234,7 +267,7 @@ export function isModelDtypeCachedComplete(
     }
   }
 
-  const minFiles = isEncDec ? components.length : Math.min(expectedFiles, components.length * 2);
+  const minFiles = isEncDec ? components.length : expectedFiles;
   if (matched.size < minFiles) return false;
   for (const component of components) {
     const graphSuffix = `/${component}_${dtype}.onnx`;
@@ -435,7 +468,7 @@ export function getEngineDtype(
   engineId: LocalEngineId,
   hasWebGpu: boolean,
 ): 'fp16' | 'q4' | 'q4f16' {
-  if (engineId === 'lighton3') return 'q4';
+  if (engineId === 'lighton4b') return 'q4';
   return hasWebGpu ? 'q4f16' : 'q4';
 }
 
@@ -456,8 +489,7 @@ export function getLfmPrompt(language: 'it' | 'en'): string {
  */
 export function getEngineEosTokenIds(engineId: LocalEngineId): readonly number[] {
   if (engineId === 'texteller') return [2];
-  if (engineId === 'lighton3') return [151645, 151643];
-  if (engineId === 'lfm3') return [124900];
+  if (engineId === 'qwen35' || engineId === 'lighton4b') return [248046, 248044];
   return [7];
 }
 
@@ -617,15 +649,28 @@ export function applyGeneratedOnlyLoopGuard(
 
   const windowSize = options.windowSize ?? 48;
   const start = Math.max(promptLen, sequenceIds.length - windowSize);
-  const generated = sequenceIds.slice(start).map((id) => Number(id));
+  const genLen = sequenceIds.length - start;
   const eos = options.eosTokenIds;
   const basePenalty = options.repeatPenalty ?? 1.08;
   const minCount = Math.max(1, options.minCountForPenalty ?? 2);
+  const ngramSize = options.noRepeatNgramSize ?? 4;
 
-  if (basePenalty > 1.0) {
+  if (genLen < minCount && (ngramSize < 3 || genLen < ngramSize)) {
+    return { nanDetected: false };
+  }
+
+  const generated = new Int32Array(genLen);
+  for (let i = 0; i < genLen; i++) {
+    const raw = sequenceIds[start + i];
+    const num = typeof raw === 'bigint' ? Number(raw) : raw;
+    generated[i] = Number.isInteger(num) ? num : -1;
+  }
+
+  if (basePenalty > 1.0 && genLen >= minCount) {
     const counts = new Map<number, number>();
-    for (const tok of generated) {
-      if (!Number.isInteger(tok) || tok < 0 || tok >= len || eos.has(tok)) continue;
+    for (let i = 0; i < genLen; i++) {
+      const tok = generated[i];
+      if (tok < 0 || tok >= len || eos.has(tok)) continue;
       counts.set(tok, (counts.get(tok) ?? 0) + 1);
     }
     for (const [tok, count] of counts.entries()) {
@@ -638,12 +683,11 @@ export function applyGeneratedOnlyLoopGuard(
     }
   }
 
-  const ngramSize = options.noRepeatNgramSize ?? 4;
-  if (ngramSize >= 3 && generated.length >= ngramSize) {
+  if (ngramSize >= 3 && genLen >= ngramSize) {
     const prefixLen = ngramSize - 1;
-    const tailStart = generated.length - prefixLen;
+    const tailStart = genLen - prefixLen;
     // Search all earlier n-grams inside the generated window (excluding EOS targets)
-    for (let i = 0; i <= generated.length - ngramSize; i++) {
+    for (let i = 0; i <= genLen - ngramSize; i++) {
       let match = true;
       for (let j = 0; j < prefixLen; j++) {
         if (generated[i + j] !== generated[tailStart + j]) {
@@ -653,7 +697,7 @@ export function applyGeneratedOnlyLoopGuard(
       }
       if (!match) continue;
       const banned = generated[i + prefixLen];
-      if (Number.isInteger(banned) && banned >= 0 && banned < len && !eos.has(banned)) {
+      if (banned >= 0 && banned < len && !eos.has(banned)) {
         logitsData[banned] = -Infinity;
       }
     }
@@ -670,9 +714,10 @@ export function buildOrtWasmPaths(
   mode: 'webgpu' | 'wasm',
   ortVer: string,
   origin: string,
+  useJspi = false,
 ): { mjs: string; wasm: string } {
   const safeOrigin = origin && origin !== 'null' ? origin.replace(/\/+$/, '') : '';
-  const suffix = mode === 'wasm' ? '' : '.asyncify';
+  const suffix = mode === 'wasm' ? '' : useJspi ? '.jspi' : '.asyncify';
   const versionTag = encodeURIComponent(ortVer);
   if (safeOrigin) {
     const prefix = `${safeOrigin}/ort/`;
@@ -933,3 +978,20 @@ export function shouldApplyInternalUnload(
 export function isEngineNotReadyError(errorMsg: string): boolean {
   return errorMsg.toLowerCase().includes('non è ancora pronto');
 }
+
+/**
+ * Computes a safe ONNX Runtime Web WASM thread count.
+ * Falls back to 1 when crossOriginIsolated (COOP/COEP) is unavailable or on single-core CPUs.
+ */
+export function computeOrtNumThreads(
+  crossOriginIsolated: boolean,
+  hardwareConcurrency?: number,
+): number {
+  if (!crossOriginIsolated) return 1;
+  const hw =
+    typeof hardwareConcurrency === 'number' && Number.isFinite(hardwareConcurrency) && hardwareConcurrency >= 1
+      ? Math.floor(hardwareConcurrency)
+      : 4;
+  return Math.max(1, Math.min(8, hw));
+}
+

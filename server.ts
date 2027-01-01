@@ -1,8 +1,11 @@
 import "dotenv/config";
 import express from "express";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -62,7 +65,7 @@ async function startServer() {
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Permissions-Policy", "microphone=(), camera=(), geolocation=()");
     res.setHeader("Content-Security-Policy", CSP_DIRECTIVES);
-    if (process.env.ENABLE_COOP_COEP === "1") {
+    if (process.env.ENABLE_COOP_COEP !== "0") {
       res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
       res.setHeader("Cross-Origin-Embedder-Policy", "credentialless");
     }
@@ -83,8 +86,76 @@ async function startServer() {
     "ort-wasm-simd-threaded.wasm",
     "ort-wasm-simd-threaded.asyncify.mjs",
     "ort-wasm-simd-threaded.asyncify.wasm",
+    "ort-wasm-simd-threaded.jspi.mjs",
+    "ort-wasm-simd-threaded.jspi.wasm",
   ]);
-  app.get("/ort/:file", (req, res) => {
+  const ORT_GZIP_CACHE_DIR = path.join(os.tmpdir(), "caligraph-rs-ort-cache");
+  const inFlightGzip = new Map<string, Promise<string>>();
+
+  const pruneStaleOrtGzipCache = async (): Promise<void> => {
+    try {
+      const entries = await fs.promises.readdir(ORT_GZIP_CACHE_DIR);
+      if (entries.length === 0) return;
+      const validKeys = new Set<string>();
+      await Promise.all(
+        Array.from(ALLOWED_ORT_FILES).map(async (fileName) => {
+          try {
+            const stat = await fs.promises.stat(path.join(ORT_DIST_DIR, fileName));
+            validKeys.add(`${fileName}.${stat.size}.${Math.floor(stat.mtimeMs)}.gz`);
+          } catch {
+            // Skip missing optional runtime files
+          }
+        }),
+      );
+      await Promise.all(
+        entries.map(async (entry) => {
+          if (validKeys.has(entry)) return;
+          if (entry.endsWith(".gz") || entry.endsWith(".tmp")) {
+            await fs.promises.rm(path.join(ORT_GZIP_CACHE_DIR, entry), { force: true }).catch(() => {});
+          }
+        }),
+      );
+    } catch {
+      // Cache directory does not exist yet or cannot be read
+    }
+  };
+  void pruneStaleOrtGzipCache();
+
+  async function ensureGzipCachedFile(
+    targetPath: string,
+    fileName: string,
+    stat: fs.Stats,
+  ): Promise<string> {
+    const cacheKey = `${fileName}.${stat.size}.${Math.floor(stat.mtimeMs)}.gz`;
+    const cachePath = path.join(ORT_GZIP_CACHE_DIR, cacheKey);
+    if (fs.existsSync(cachePath)) {
+      return cachePath;
+    }
+    const existing = inFlightGzip.get(cacheKey);
+    if (existing) return existing;
+    const job = (async () => {
+      await fs.promises.mkdir(ORT_GZIP_CACHE_DIR, { recursive: true });
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        await pipeline(
+          fs.createReadStream(targetPath),
+          zlib.createGzip({ level: 6 }),
+          fs.createWriteStream(tmpPath),
+        );
+        await fs.promises.rename(tmpPath, cachePath);
+        return cachePath;
+      } catch (err) {
+        await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+      } finally {
+        inFlightGzip.delete(cacheKey);
+      }
+    })();
+    inFlightGzip.set(cacheKey, job);
+    return job;
+  }
+
+  app.get("/ort/:file", async (req, res) => {
     const fileName = req.params.file;
     if (!ALLOWED_ORT_FILES.has(fileName)) {
       res.status(404).end();
@@ -96,12 +167,52 @@ async function startServer() {
       res.status(404).end();
       return;
     }
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(targetPath);
+    } catch {
+      res.status(404).end();
+      return;
+    }
+    const acceptEncoding = req.get("accept-encoding") ?? "";
+    const wantsGzip = /\bgzip\b/i.test(acceptEncoding);
+    const etag = `"ort-${stat.size}-${Math.floor(stat.mtimeMs)}${wantsGzip ? "-gz" : ""}"`;
+
     res.setHeader(
       "Content-Type",
       fileName.endsWith(".wasm") ? "application/wasm" : "text/javascript; charset=utf-8",
     );
     res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
-    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+    res.setHeader("Vary", "Accept-Encoding");
+    res.setHeader("ETag", etag);
+
+    const ifNoneMatch = req.get("if-none-match");
+    if (ifNoneMatch && ifNoneMatch.split(",").some((tag) => tag.trim() === etag || tag.trim() === "*")) {
+      res.status(304).end();
+      return;
+    }
+
+    if (wantsGzip) {
+      try {
+        const gzPath = await ensureGzipCachedFile(targetPath, fileName, stat);
+        res.setHeader("Content-Encoding", "gzip");
+        const gzStat = await fs.promises.stat(gzPath);
+        res.setHeader("Content-Length", String(gzStat.size));
+        const stream = fs.createReadStream(gzPath);
+        stream.on("error", () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.end();
+        });
+        res.on("close", () => {
+          if (!res.writableEnded) stream.destroy();
+        });
+        stream.pipe(res);
+        return;
+      } catch {
+        // Fall through to uncompressed file if disk cache/compression fails
+      }
+    }
     res.sendFile(targetPath);
   });
 
@@ -184,6 +295,15 @@ async function startServer() {
         setHeaders: (res, filePath) => {
           if (filePath.endsWith(".webmanifest")) {
             res.setHeader("Content-Type", "application/manifest+json");
+          } else if (filePath.endsWith(".wasm")) {
+            res.setHeader("Content-Type", "application/wasm");
+            res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+          } else if (filePath.endsWith(".onnx")) {
+            res.setHeader("Content-Type", "application/octet-stream");
+            res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+          } else if (filePath.endsWith(".mjs")) {
+            res.setHeader("Content-Type", "text/javascript; charset=utf-8");
+            res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
           }
           if (filePath.includes(`${path.sep}assets${path.sep}`)) {
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
@@ -202,6 +322,19 @@ async function startServer() {
       sendHtml(req, res);
     });
   }
+
+  app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error("Unhandled server error:", err);
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    if (req.path.startsWith("/api/")) {
+      res.status(500).json({ error: "Errore interno del server." });
+      return;
+    }
+    res.status(500).type("text").send("Internal Server Error");
+  });
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`caligraph-rs studio listening on http://0.0.0.0:${PORT}`);

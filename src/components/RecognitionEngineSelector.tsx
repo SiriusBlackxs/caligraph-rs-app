@@ -7,19 +7,21 @@ import {
   RotateCcw,
   Trash2,
   Zap,
-  Sparkles,
   Check,
   AlertCircle,
   ScanText,
-  Brain,
+  Cpu,
+  Crown,
   FunctionSquare,
 } from 'lucide-react';
 import {
   RECOGNITION_ENGINES,
   RECOGNITION_ENGINE_MAP,
+  isHeavyRecognitionEngine,
   isWebGpuSupported,
   type LocalEngineState,
   type RecognitionEngineId,
+  type RecognitionTriggerMode,
 } from '../engine/recognitionEngines';
 import type { LocalEngineStates } from '../engine/localOcrClient';
 
@@ -34,13 +36,15 @@ interface RecognitionEngineSelectorProps {
   onSwitchEngineDevice?: (engineId: Exclude<RecognitionEngineId, 'auto'>, device: 'webgpu' | 'wasm') => void;
   contextAiEnabled: boolean;
   onToggleContextAi: () => void;
+  recognitionTriggerMode?: RecognitionTriggerMode;
+  onRecognitionTriggerModeChange?: (mode: RecognitionTriggerMode) => void;
 }
 
 const ENGINE_ICONS: Readonly<Record<RecognitionEngineId, React.ComponentType<{ className?: string }>>> = {
   auto: Zap,
   lfm: ScanText,
-  lighton3: Sparkles,
-  lfm3: Brain,
+  qwen35: Cpu,
+  lighton4b: Crown,
   texteller: FunctionSquare,
 };
 
@@ -55,12 +59,21 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
   onSwitchEngineDevice,
   contextAiEnabled,
   onToggleContextAi,
+  recognitionTriggerMode = 'auto',
+  onRecognitionTriggerModeChange,
 }) => {
   const activeMeta = RECOGNITION_ENGINE_MAP[selectedEngine];
   const activeLocalId = selectedEngine === 'auto' ? null : selectedEngine;
   const activeLocalState: LocalEngineState | null = activeLocalId
     ? localStates[activeLocalId]
     : null;
+  const isCrossOriginIsolated =
+    typeof window !== 'undefined' && Boolean(window.crossOriginIsolated);
+  const showSingleThreadNotice =
+    activeLocalId !== null &&
+    !isCrossOriginIsolated &&
+    activeLocalState?.device !== 'webgpu';
+  const isHeavyEngine = isHeavyRecognitionEngine(selectedEngine);
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -317,7 +330,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                   </div>
                 </div>
                 {activeLocalState.status === 'ready' && activeLocalState.error && (
-                  <p className="text-[10.5px] leading-snug text-rose-300/90 break-words">
+                  <p role="alert" className="text-[10.5px] leading-snug text-rose-300/90 break-words">
                     {activeLocalState.error}
                   </p>
                 )}
@@ -365,7 +378,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
 
             {activeLocalState.status === 'error' && (
               <div className="flex flex-col gap-1.5 text-[11px]">
-                <span className="text-rose-300 leading-snug break-words">
+                <span role="alert" className="text-rose-300 leading-snug break-words">
                   {activeLocalState.error || 'Errore download'}
                 </span>
                 <button
@@ -386,6 +399,59 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
               </p>
             )}
           </>
+        )}
+
+        {showSingleThreadNotice && (
+          <p
+            role="note"
+            className="text-[10.5px] leading-snug text-amber-200/85 bg-amber-500/10 border border-amber-500/25 rounded-md px-2 py-1.5"
+          >
+            CPU limitata a 1 thread (isolamento cross-origin non attivo). Apri l’app in una scheda
+            autonoma o usa WebGPU per accelerare il riconoscimento.
+          </p>
+        )}
+
+        {contextAiEnabled && activeLocalId && onRecognitionTriggerModeChange && (
+          <div className="flex flex-col gap-1.5 pt-1 border-t border-neutral-800/80">
+            <div className="flex items-center justify-between gap-2 text-[10.5px]">
+              <span className="text-neutral-400">Avvio OCR</span>
+              {isHeavyEngine && recognitionTriggerMode === 'auto' && (
+                <span className="text-amber-300/80">Consigliato: Pausa lunga</span>
+              )}
+            </div>
+            <div
+              role="group"
+              aria-label="Modalità di avvio del riconoscimento"
+              className="grid grid-cols-3 gap-1"
+            >
+              {(
+                [
+                  { id: 'auto', label: 'Auto' },
+                  { id: 'long_pause', label: 'Pausa' },
+                  { id: 'manual', label: 'Manuale' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={recognitionTriggerMode === opt.id}
+                  onClick={() => onRecognitionTriggerModeChange(opt.id)}
+                  className={`px-2 py-1 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    recognitionTriggerMode === opt.id
+                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
+                      : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {recognitionTriggerMode === 'manual' && (
+              <span className="text-[10px] leading-snug text-neutral-500">
+                I tratti restano fluidi: premi «Riconosci» in basso quando vuoi avviare il modello.
+              </span>
+            )}
+          </div>
         )}
       </div>
     </div>

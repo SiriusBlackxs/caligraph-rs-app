@@ -1,6 +1,7 @@
-import { boundingBox } from './calligraphy';
+import { boundingBox } from './geometry';
 import { isLikelyNonTextStroke } from './digitalInk';
 import { cleanLocalModelOutput } from './latexFormat';
+import { readStorageItem, removeStorageItem, writeStorageItem } from './preferences';
 import {
   ENGINE_PREFER_CPU_STORAGE_PREFIX,
   LIGHTON_MANUAL_CPU_STORAGE_KEY,
@@ -94,39 +95,22 @@ interface UnloadJob {
 // ---------------------------------------------------------------------------
 
 function cleanupLegacyLightOnStorage(): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.removeItem(LIGHTON_PREFER_CPU_STORAGE_KEY);
-    localStorage.removeItem(LIGHTON_MANUAL_CPU_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors in sandboxed/private contexts
-  }
+  removeStorageItem(LIGHTON_PREFER_CPU_STORAGE_KEY);
+  removeStorageItem(LIGHTON_MANUAL_CPU_STORAGE_KEY);
 }
 
 function readEnginePreferCpu(engineId: LocalEngineId): boolean {
-  try {
-    if (typeof localStorage === 'undefined') {
-      return resolveDefaultPreferCpu(null);
-    }
-    cleanupLegacyLightOnStorage();
-    return resolveDefaultPreferCpu(
-      localStorage.getItem(`${ENGINE_PREFER_CPU_STORAGE_PREFIX}${engineId}`),
-    );
-  } catch {
-    return resolveDefaultPreferCpu(null);
-  }
+  cleanupLegacyLightOnStorage();
+  return resolveDefaultPreferCpu(
+    readStorageItem(`${ENGINE_PREFER_CPU_STORAGE_PREFIX}${engineId}`),
+  );
 }
 
 function writeEnginePreferCpu(engineId: LocalEngineId, preferCpu: boolean): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    cleanupLegacyLightOnStorage();
-    const key = `${ENGINE_PREFER_CPU_STORAGE_PREFIX}${engineId}`;
-    // Persist explicit '0' when user opts into WebGPU so platform defaults never override it
-    localStorage.setItem(key, preferCpu ? '1' : '0');
-  } catch {
-    // Ignore storage errors in sandboxed/private contexts
-  }
+  cleanupLegacyLightOnStorage();
+  const key = `${ENGINE_PREFER_CPU_STORAGE_PREFIX}${engineId}`;
+  // Persist explicit '0' when user opts into WebGPU so platform defaults never override it
+  writeStorageItem(key, preferCpu ? '1' : '0');
 }
 
 function formatReadyStatusText(device: 'webgpu' | 'wasm'): string {
@@ -209,8 +193,8 @@ function makeDefaultStateForEngine(engineId: LocalEngineId): LocalEngineState {
 function createInitialStates(): LocalEngineStates {
   return {
     lfm: makeDefaultStateForEngine('lfm'),
-    lfm3: makeDefaultStateForEngine('lfm3'),
-    lighton3: makeDefaultStateForEngine('lighton3'),
+    qwen35: makeDefaultStateForEngine('qwen35'),
+    lighton4b: makeDefaultStateForEngine('lighton4b'),
     texteller: makeDefaultStateForEngine('texteller'),
   };
 }
@@ -218,8 +202,8 @@ function createInitialStates(): LocalEngineStates {
 function cloneStates(src: LocalEngineStates): LocalEngineStates {
   return {
     lfm: { ...src.lfm },
-    lfm3: { ...src.lfm3 },
-    lighton3: { ...src.lighton3 },
+    qwen35: { ...src.qwen35 },
+    lighton4b: { ...src.lighton4b },
     texteller: { ...src.texteller },
   };
 }
@@ -236,12 +220,15 @@ let activeLoad: LoadJob | null = null;
 let activeUnload: UnloadJob | null = null;
 let activeRecognize: RecognizeJob | null = null;
 const recognizeQueue: RecognizeJob[] = [];
-let inFlightLoadPromise: { engineId: LocalEngineId; promise: Promise<void> } | null = null;
+let inFlightLoadPromise: {
+  engineId: LocalEngineId;
+  preferCpu: boolean;
+  promise: Promise<void>;
+} | null = null;
 const loadGenerations: Partial<Record<LocalEngineId, number>> = {};
 let fallbackInProgress = false;
 
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-let pingSeq = 1;
 let pendingPing: { sessionId: number; pingId: number; timerId: ReturnType<typeof setTimeout> } | null = null;
 
 function notify() {
@@ -252,10 +239,19 @@ function notify() {
 }
 
 function updateEngineState(engineId: LocalEngineId, patch: Partial<LocalEngineState>) {
+  const prev = states[engineId];
+  let changed = false;
+  for (const key of Object.keys(patch) as Array<keyof LocalEngineState>) {
+    if (prev[key] !== patch[key]) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return;
   states = {
     ...states,
     [engineId]: {
-      ...states[engineId],
+      ...prev,
       ...patch,
     },
   };
@@ -474,6 +470,12 @@ function startRecognizeTimeout(job: RecognizeJob, session: WorkerSession) {
 
 function armCancelGraceTimeout(job: RecognizeJob, session: WorkerSession) {
   clearJobTimeout(job);
+  const graceMs = Math.max(
+    CANCEL_ABORT_GRACE_MS,
+    session.mode === 'wasm'
+      ? getEngineRecognizeTimeoutMs(job.engineId, LOCAL_RECOGNITION_TIMEOUT_MS)
+      : CANCEL_ABORT_GRACE_MS,
+  );
   job.timeoutId = globalThis.setTimeout(() => {
     job.timeoutId = null;
     if (activeRecognize !== job || fallbackInProgress) return;
@@ -482,8 +484,7 @@ function armCancelGraceTimeout(job: RecognizeJob, session: WorkerSession) {
     const reason = `Il motore ${RECOGNITION_ENGINE_MAP[job.engineId].label} era bloccato durante l'annullamento ed è stato riavviato.`;
     terminateSession(reason);
     resetReadyStateToCached(job.engineId, reason, 'Riavviato · pronto in cache');
-  }, CANCEL_ABORT_GRACE_MS);
-  void session;
+  }, graceMs);
 }
 
 function sendRecognizeToWorker(job: RecognizeJob, session: WorkerSession) {
@@ -502,8 +503,18 @@ function sendRecognizeToWorker(job: RecognizeJob, session: WorkerSession) {
 
   try {
     if (job.pixels) {
-      // Copy buffer before transferring so an automatic CPU retry still has intact pixel data
-      const dataCopy = job.pixels.data.slice();
+      // On WebGPU, keep a copy so an automatic CPU retry still has intact pixel data.
+      // On WASM, transfer ownership directly with zero copy.
+      const src = job.pixels.data;
+      const canZeroCopy =
+        session.mode === 'wasm' &&
+        src.byteOffset === 0 &&
+        src.byteLength === src.buffer.byteLength;
+      const payloadData = canZeroCopy ? src : src.slice();
+      const { width, height, inkRatio } = job.pixels;
+      if (canZeroCopy) {
+        job.pixels = undefined;
+      }
       session.worker.postMessage(
         {
           type: 'recognize',
@@ -512,12 +523,13 @@ function sendRecognizeToWorker(job: RecognizeJob, session: WorkerSession) {
           engineId: job.engineId,
           language: job.language,
           pixels: {
-            width: job.pixels.width,
-            height: job.pixels.height,
-            data: dataCopy,
+            width,
+            height,
+            data: payloadData,
+            ...(inkRatio !== undefined ? { inkRatio } : {}),
           },
         },
-        [dataCopy.buffer],
+        [payloadData.buffer],
       );
     } else {
       session.worker.postMessage({
@@ -1036,6 +1048,13 @@ export function isLocalEngineReady(engineId: LocalEngineId): boolean {
   );
 }
 
+export function getLocalEngineDevice(engineId: LocalEngineId): 'webgpu' | 'wasm' | undefined {
+  if (workerSession && workerSession.loadedEngineId === engineId && workerSession.device) {
+    return workerSession.device;
+  }
+  return states[engineId].device;
+}
+
 export async function loadLocalEngine(
   engineId: LocalEngineId,
   options?: { preferCpu?: boolean },
@@ -1054,7 +1073,11 @@ export async function loadLocalEngine(
     return;
   }
   if (inFlightLoadPromise?.engineId === engineId) {
-    return inFlightLoadPromise.promise;
+    if (options?.preferCpu === undefined || inFlightLoadPromise.preferCpu === preferCpu) {
+      return inFlightLoadPromise.promise;
+    }
+    terminateSession('Cambio modalità GPU/CPU durante il caricamento.');
+    inFlightLoadPromise = null;
   }
 
   // Cancel any in-flight load of another model cleanly
@@ -1153,7 +1176,7 @@ export async function loadLocalEngine(
     }
   });
 
-  inFlightLoadPromise = { engineId, promise };
+  inFlightLoadPromise = { engineId, preferCpu, promise };
   return promise;
 }
 
@@ -1240,6 +1263,7 @@ export function computeOcrCanvasLayout(
   maxWidth = 1024,
   maxHeight = 384,
   engineId?: LocalEngineId,
+  device?: 'webgpu' | 'wasm',
 ): OcrCanvasLayout {
   const { outW, outH, scale, offsetX, offsetY, strokeWidth } = computeVisionCanvasLayout(
     rawSpanX,
@@ -1247,8 +1271,29 @@ export function computeOcrCanvasLayout(
     engineId,
     maxWidth,
     maxHeight,
+    device ?? (engineId ? getLocalEngineDevice(engineId) : undefined),
   );
   return { outW, outH, scale, offsetX, offsetY, strokeWidth };
+}
+
+let sharedOcrCanvas: HTMLCanvasElement | null = null;
+let sharedOcrCtx: CanvasRenderingContext2D | null = null;
+
+function getSharedOcrCanvas(
+  outW: number,
+  outH: number,
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (typeof document === 'undefined') return null;
+  if (!sharedOcrCanvas || !sharedOcrCtx) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    sharedOcrCanvas = canvas;
+    sharedOcrCtx = ctx;
+  }
+  if (sharedOcrCanvas.width !== outW) sharedOcrCanvas.width = outW;
+  if (sharedOcrCanvas.height !== outH) sharedOcrCanvas.height = outH;
+  return { canvas: sharedOcrCanvas, ctx: sharedOcrCtx };
 }
 
 function renderStrokesToCanvas(
@@ -1290,11 +1335,9 @@ function renderStrokesToCanvas(
     engineId,
   );
 
-  const canvas = document.createElement('canvas');
-  canvas.width = outW;
-  canvas.height = outH;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return null;
+  const surface = getSharedOcrCanvas(outW, outH);
+  if (!surface) return null;
+  const { canvas, ctx } = surface;
 
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, outW, outH);
@@ -1344,14 +1387,15 @@ export function renderStrokesForOcrPixels(
   const rendered = renderStrokesToCanvas(strokes, maxWidth, maxHeight, engineId);
   if (!rendered) return null;
   const imgData = rendered.ctx.getImageData(0, 0, rendered.outW, rendered.outH);
-  rendered.canvas.width = 0;
-  rendered.canvas.height = 0;
   const result: OcrPixelImage = {
     width: rendered.outW,
     height: rendered.outH,
     data: imgData.data,
   };
-  return validatePixelImage(result).valid ? result : null;
+  const check = validatePixelImage(result);
+  if (!check.valid) return null;
+  result.inkRatio = check.inkRatio;
+  return result;
 }
 
 export function renderStrokesForOcr(
@@ -1362,10 +1406,7 @@ export function renderStrokesForOcr(
 ): string | null {
   const rendered = renderStrokesToCanvas(strokes, maxWidth, maxHeight, engineId);
   if (!rendered) return null;
-  const dataUrl = rendered.canvas.toDataURL('image/png');
-  rendered.canvas.width = 0;
-  rendered.canvas.height = 0;
-  return dataUrl;
+  return rendered.canvas.toDataURL('image/png');
 }
 
 // ---------------------------------------------------------------------------
@@ -1456,8 +1497,10 @@ export async function recognizeWithLocalEngine(
         if (fallbackInProgress || !workerSession) {
           activeRecognize = null;
         } else {
+          updateEngineState(job.engineId, {
+            statusText: 'Annullamento...',
+          });
           armCancelGraceTimeout(job, workerSession);
-          restoreReadyStatusAfterJob(job.engineId);
         }
       }
     };
