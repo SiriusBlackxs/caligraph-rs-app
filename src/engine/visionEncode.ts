@@ -316,7 +316,7 @@ export function computeVisionCanvasLayout(
     const minPixels = spec.minImageTokens * f2;
     const aspect = safeSpanX / safeSpanY;
     const wasmCapTokens =
-      aspect >= 3.5 ? Math.min(spec.maxImageTokens, spec.minImageTokens * 2) : spec.minImageTokens;
+      aspect >= 2.5 ? spec.maxImageTokens : spec.minImageTokens;
     const maxPixels = (device === 'wasm' ? wasmCapTokens : spec.maxImageTokens) * f2;
     const spanX = Math.max(safeSpanX, 24);
     const spanY = Math.max(safeSpanY, 24);
@@ -389,7 +389,10 @@ export function computeVisionCanvasLayout(
     }
   }
 
-  const wasmAreaCap = aspect >= 3.5 ? minPixels * 1.5 : minPixels;
+  const wasmAreaCap =
+    aspect >= 2.5
+      ? LFM_VISION_SPEC.maxImageTokens * grid * grid
+      : minPixels;
   if (device === 'wasm' && outW * outH > wasmAreaCap) {
     const [clampedW, clampedH] = computeFactorAlignedSize(outW, outH, grid, minPixels, wasmAreaCap);
     const padX = Math.max(16, Math.round(clampedW * 0.1));
@@ -894,13 +897,13 @@ export function expandImagePlaceholderTokens(
       const label = engineId === 'lighton4b' ? 'LightOnOCR-3 4B' : 'Qwen3.5-2B';
       throw new Error(`Template prompt ${label} privo del token immagine.`);
     }
-    return prompt.replace(token, token.repeat(count));
+    return prompt.replaceAll(token, token.repeat(count));
   }
   const { imageToken, imageStartToken, imageEndToken } = LFM_VISION_SPEC;
   if (!prompt.includes(imageToken)) {
     throw new Error('Template prompt LFM privo del token immagine.');
   }
-  return prompt.replace(
+  return prompt.replaceAll(
     imageToken,
     `${imageStartToken}${imageToken.repeat(count)}${imageEndToken}`,
   );
@@ -1005,8 +1008,10 @@ export function planHorizontalOcrChunks<T extends HorizontalChunkStroke>(
 
 function normalizeOverlapToken(raw: string): string {
   return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
-    .replace(/^[^a-zàèéìòù0-9]+|[^a-zàèéìòù0-9]+$/gi, '');
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, '');
 }
 
 /**

@@ -151,14 +151,12 @@ const AngleBadgeControl: React.FC<AngleBadgeControlProps> = ({
             <div className="relative flex-1 min-w-0">
               <input
                 ref={inputRef}
-                type="number"
-                min={-360}
-                max={360}
-                step="any"
+                type="text"
+                inputMode="decimal"
                 aria-label="Gradi di rotazione"
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                className="w-full h-8 pl-2.5 pr-6 rounded-xl bg-neutral-950 border border-white/10 focus:border-amber-400/70 outline-none font-mono tabular-nums text-xs text-neutral-100 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                onChange={(e) => setDraft(e.target.value.replace(',', '.'))}
+                className="w-full h-8 pl-2.5 pr-6 rounded-xl bg-neutral-950 border border-white/10 focus:border-amber-400/70 outline-none font-mono tabular-nums text-xs text-neutral-100"
               />
               <span
                 aria-hidden="true"

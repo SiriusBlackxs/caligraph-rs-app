@@ -170,9 +170,13 @@ export function buildArrowPoints(
   if (style === 'double') {
     // Crisp bidirectional arrow with open chevron heads on both ends
     const headLen = Math.min(Math.max(len * 0.18, 11), 24);
-    out.push({ x: x0, y: y0, pressure: 0.56, t_s });
-    pushOpenChevron(out, x0, y0, -ux, -uy, headLen, 0.48, 0.56, t_s, false);
-    pushSegment(out, out[out.length - 1].x, out[out.length - 1].y, x0, y0, 0.56, t_s, true);
+    const lx0 = x0 + ux * headLen + nx * (headLen * 0.48);
+    const ly0 = y0 + uy * headLen + ny * (headLen * 0.48);
+    const rx0 = x0 + ux * headLen - nx * (headLen * 0.48);
+    const ry0 = y0 + uy * headLen - ny * (headLen * 0.48);
+    pushSegment(out, lx0, ly0, x0, y0, 0.56, t_s, false);
+    pushSegment(out, x0, y0, rx0, ry0, 0.56, t_s, true);
+    pushSegment(out, rx0, ry0, x0, y0, 0.56, t_s, true);
     pushSegment(out, x0, y0, x1, y1, 0.56, t_s, true);
     pushOpenChevron(out, x1, y1, ux, uy, headLen, 0.48, 0.56, t_s, false);
     return out;

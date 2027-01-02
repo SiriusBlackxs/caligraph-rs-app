@@ -382,7 +382,7 @@ const REPEATED_CHAR_LOOP_RE = /([^0-9.\-_=*])\1{8,}/;
 const REPEATED_WORD_LOOP_RE = /(?<!\p{L})(\p{L}{2,16})(?:[\s,.;:]+?\1){4,}(?!\p{L})/iu;
 const REPEATED_PHRASE_LOOP_RE = /(?<!\p{L})(\p{L}+\s+\p{L}+(?:\s+\p{L}+)?)(?:[\s,.;:]+?\1){3,}(?!\p{L})/iu;
 const VLM_CAPTION_HALLUCINATION_RE =
-  /(?:(?:^|<figure[^>]*>|\n)\s*type\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|^(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\b|^it\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|^description\s*:\s*(?:the|this|a|an)\b|^no\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\.?$|^i(?:\s+am|'m)\s+sorry\b|^i\s+cannot\s+(?:read|transcribe|see|identify)\b|^non\s+c['’]è\s+testo\b|^impossibile\s+leggere\b)/i;
+  /(?:(?:^|<figure[^>]*>|\n)\s*type\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|^(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\s+(?:a|an)\s+(?:blank|white|empty|handwritten|hand|drawing|sketch|logo|icon|symbol|doodle|simple)\b|^it\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|^description\s*:\s*(?:the|this|a|an)\b|^no\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\.?$|^i(?:\s+am|'m)\s+sorry\b|^i\s+cannot\s+(?:read|transcribe|see|identify)\b|^non\s+c['’]è\s+testo\.?$|^impossibile\s+leggere\.?$)/i;
 
 /**
  * Detects obvious VLM figure-caption hallucinations or greedy decoding loops

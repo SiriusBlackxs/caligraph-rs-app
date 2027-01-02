@@ -1269,10 +1269,10 @@ async function handleRecognize(msg: RecognizeMessage) {
       {
         promptLength,
         eosTokenIds: new Set(eosIds),
-        repeatPenalty: 1.05,
-        minCountForPenalty: 3,
-        noRepeatNgramSize: isMathOnly ? 6 : 5,
-        windowSize: 64,
+        repeatPenalty: isMathOnly ? 1.02 : 1.05,
+        minCountForPenalty: isMathOnly ? 5 : 3,
+        noRepeatNgramSize: isMathOnly ? 10 : 5,
+        windowSize: isMathOnly ? 96 : 64,
       },
       () => {
         nanDetected = true;
@@ -1350,7 +1350,11 @@ async function handleRecognize(msg: RecognizeMessage) {
 
     if (loopInfo) {
       const compact = text.replace(/\s+/g, ' ').trim();
-      const hasTrailingLoop = /\S/.test(text.slice(-16));
+      const tail = compact.slice(-64);
+      // Detect an actual periodic repetition in the tail rather than rejecting any non-whitespace ending
+      const hasTrailingLoop =
+        /(.{1,24})\1{3,}$/.test(tail) ||
+        /\b(\S{1,16})(?:\s+\1){3,}$/i.test(tail);
       if (
         entry.device === 'webgpu' &&
         (loopInfo.patternLength === 1 || isNaNLogitCorruption(text))

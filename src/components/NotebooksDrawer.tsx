@@ -491,7 +491,10 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                 {activeNotebook.pages.map((pg, idx) => {
                   const isActivePage = pg.id === activePageId;
                   const activeStrokeCount = activeStrokeCounts.get(pg.id) ?? 0;
-                  const itemsCount = activeStrokeCount + pg.smartNotes.length;
+                  const visibleNoteCount = pg.smartNotes.filter(
+                    (n) => n.sourceStrokeIds.length === 0 || (strength ?? activeNotebook.strength) === 'strong',
+                  ).length;
+                  const itemsCount = activeStrokeCount + visibleNoteCount;
                   return (
                     <div
                       key={pg.id}
@@ -520,6 +523,8 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                             className="flex-1 flex items-center gap-1 min-w-0"
                             onBlur={(e) => {
                               if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                const trimmed = draftPageTitle.trim();
+                                if (trimmed) onRenamePage(pg.id, trimmed);
                                 setEditingPageId(null);
                               }
                             }}

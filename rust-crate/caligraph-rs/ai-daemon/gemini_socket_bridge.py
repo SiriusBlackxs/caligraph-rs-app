@@ -8,6 +8,7 @@ clusters to Gemini (`GEMINI_API_KEY`) when configured.
 """
 
 import json
+import math
 import os
 import re
 import socket
@@ -59,7 +60,11 @@ def stroke_bounds(pts):
         if isinstance(p, (list, tuple))
         and len(p) >= 2
         and isinstance(p[0], (int, float))
+        and not isinstance(p[0], bool)
         and isinstance(p[1], (int, float))
+        and not isinstance(p[1], bool)
+        and math.isfinite(p[0])
+        and math.isfinite(p[1])
     ]
     if not valid:
         return 0.0, 0.0, 0.0, 0.0
@@ -233,8 +238,18 @@ def query_gemini(payload):
     try:
         with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT_SEC) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            candidates = data.get("candidates") if isinstance(data, dict) else None
+            if not isinstance(candidates, list) or not candidates:
+                return fallback_geometric_analysis(payload)
+            parts = candidates[0].get("content", {}).get("parts") if isinstance(candidates[0], dict) else None
+            if not isinstance(parts, list) or not parts or not isinstance(parts[0], dict):
+                return fallback_geometric_analysis(payload)
+            text = parts[0].get("text")
+            if not isinstance(text, str) or not text.strip():
+                return fallback_geometric_analysis(payload)
             parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                return fallback_geometric_analysis(payload)
             return {
                 "cluster_id": payload.get("cluster_id", 0),
                 "recognized_text": sanitize_recognized_text(parsed.get("recognized_text")),
@@ -244,7 +259,17 @@ def query_gemini(payload):
                     parsed.get("stroke_corrections", []), valid_ids
                 ),
             }
-    except (urllib.error.URLError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
+    except (
+        urllib.error.URLError,
+        KeyError,
+        IndexError,
+        TypeError,
+        ValueError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        TimeoutError,
+        OSError,
+    ) as exc:
         print(f"[caligraph-ai-daemon] Gemini fallback: {exc}", file=sys.stderr)
         return fallback_geometric_analysis(payload)
 
@@ -313,7 +338,11 @@ def main():
         print(f"[caligraph-ai-daemon] Listening on {SOCK_PATH} (0600)", flush=True)
 
         while True:
-            conn, _ = srv.accept()
+            try:
+                conn, _ = srv.accept()
+            except OSError as exc:
+                print(f"[caligraph-ai-daemon] accept error: {exc}", file=sys.stderr)
+                continue
             if not sem.acquire(blocking=False):
                 conn.close()
                 print("[caligraph-ai-daemon] busy: dropped excess client", file=sys.stderr)

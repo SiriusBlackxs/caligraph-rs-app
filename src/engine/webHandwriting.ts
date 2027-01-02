@@ -98,8 +98,8 @@ export function sanitizeWebHint(raw: string | null | undefined): string | null {
   if (!cleaned) return null;
   // Reject pure divider lines / punctuation noise
   if (WEB_HINT_PUNCT_ONLY_RE.test(cleaned)) return null;
-  // Reject stray subscript/superscript digits often emitted on noisy strokes
-  if (/[₀-₉⁰-⁹]/.test(cleaned)) return null;
+  // Reject isolated/stray subscript/superscript digits while keeping valid ones like x², m³, H₂O
+  if (/(?<![\p{L}\d₀-₉⁰-⁹])[₀-₉⁰-⁹]+(?![\p{L}\d₀-₉⁰-⁹])/u.test(cleaned)) return null;
   if (cleaned.split(' ').some(hasErraticMixedCase)) return null;
   return cleaned;
 }

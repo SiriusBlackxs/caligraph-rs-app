@@ -259,7 +259,7 @@ export function sanitizeSmartNotes(raw: unknown): SmartNote[] {
     }
     const cleanSourceIds = (n.sourceStrokeIds as unknown[])
       .filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
-      .slice(0, 200);
+      .slice(0, 2000);
     const cleanMarks = Array.isArray(n.eraseMarks)
       ? n.eraseMarks
           .filter(

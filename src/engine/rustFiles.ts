@@ -42,7 +42,7 @@ export const RUST_SOURCE_FILES: RustSourceFile[] = [
   { path: 'src/history.rs', role: 'Stack Undo/Redo (calligrafia -> grezzo, gomma, spostamento selezione)', content: historyRs },
   { path: 'src/ai_bridge.rs', role: 'Bridge Unix Domain Socket JSON non bloccante per motori AI esterni', content: aiBridgeRs },
   { path: 'src/xopp.rs', role: 'Importazione ed esportazione nativa .xopp (XML compresso GZIP compatibile Xournal++)', content: xoppRs },
-  { path: 'ai-daemon/gemini_socket_bridge.py', role: 'Demone companion Linux su /tmp/caligraph-ai.sock per analisi contestuale Gemini', content: aiDaemonPy },
+  { path: 'ai-daemon/gemini_socket_bridge.py', role: 'Demone companion Linux su $XDG_RUNTIME_DIR/caligraph-ai.sock o /tmp/caligraph-ai-<uid>.sock per analisi contestuale Gemini', content: aiDaemonPy },
   { path: 'README.md', role: 'Guida compilazione Linux e specifiche architetturali', content: readmeMd },
 ];
 

@@ -175,7 +175,7 @@ function renderPageToCanvas(
   const worldH = bounds.maxY - bounds.minY;
 
   // Guard maximum canvas bitmap size so huge drawings stay fast & crisp
-  const maxDimPx = 3200;
+  const maxDimPx = 4096;
   const safeScale = Math.min(scale, maxDimPx / Math.max(worldW, worldH, 1));
   const pixelW = Math.max(1, Math.round(worldW * safeScale));
   const pixelH = Math.max(1, Math.round(worldH * safeScale));
@@ -667,9 +667,14 @@ function renderVectorPageToPdf(
     const textY = note.y + centerY + fontSize * 0.28;
     const lines = note.text.split(/\r?\n/);
     const lineHeight = fontSize * 1.18;
+    const angleRad = Number.isFinite(note.angleRad) ? note.angleRad : 0;
+    const sinA = Math.sin(angleRad);
+    const cosA = Math.cos(angleRad);
     for (let li = 0; li < lines.length; li++) {
-      const ly = textY + li * lineHeight;
-      doc.text(lines[li], textX, ly, angleDeg !== 0 ? { angle: angleDeg } : undefined);
+      const dy = li * lineHeight;
+      const lx = textX - sinA * dy;
+      const ly = textY + cosA * dy;
+      doc.text(lines[li], lx, ly, angleDeg !== 0 ? { angle: angleDeg } : undefined);
     }
   }
 }
@@ -689,6 +694,13 @@ export async function exportPagesAsPdf(
   title: string,
 ): Promise<void> {
   if (pages.length === 0) return;
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    try {
+      await document.fonts.ready;
+    } catch {
+      // Proceed with fallback fonts if Font Loading API rejects
+    }
+  }
 
   let doc: jsPDF | null = null;
   for (let i = 0; i < pages.length; i++) {

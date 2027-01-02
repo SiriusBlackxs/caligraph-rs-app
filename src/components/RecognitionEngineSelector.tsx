@@ -401,7 +401,11 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                   <span>
                     Modalità:{' '}
                     <span className="text-neutral-200 font-medium">
-                      {activeLocalState.device === 'wasm' ? 'CPU stabile' : 'GPU WebGPU'}
+                      {activeLocalState.device === 'wasm'
+                        ? 'CPU stabile'
+                        : activeLocalState.device === 'webgpu'
+                          ? 'GPU WebGPU'
+                          : 'Automatica'}
                     </span>
                   </span>
                   {activeLocalState.device === 'wasm' ? (

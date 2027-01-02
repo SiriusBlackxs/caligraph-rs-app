@@ -33,7 +33,7 @@ const PIPELINE_STAGES = [
     index: '05',
     title: 'Undo/Redo a Due Stadi, Bridge AI & Esportazione .xopp',
     detail:
-      'Annullare un tratto calligrafico ripristina prima il tratto grezzo originale, poi lo rimuove al secondo comando. Ogni cluster stabilizzato può essere inoltrato su Unix socket (/tmp/caligraph-ai.sock) e l’intero foglio viene esportato in XML compresso GZIP compatibile con Xournal++.',
+      'Annullare un tratto calligrafico ripristina prima il tratto grezzo originale, poi lo rimuove al secondo comando. Ogni cluster stabilizzato può essere inoltrato su Unix socket ($XDG_RUNTIME_DIR/caligraph-ai.sock o /tmp/caligraph-ai-<uid>.sock) e l’intero foglio viene esportato in XML compresso GZIP compatibile con Xournal++.',
     module: 'src/history.rs · src/ai_bridge.rs · src/xopp.rs',
   },
 ];

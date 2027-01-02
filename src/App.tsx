@@ -740,6 +740,7 @@ export default function App() {
       switchHistoryToPage(target.pages[0].id);
       setActiveNotebookId(target.id);
       setActivePageId(target.pages[0].id);
+      setAiPayloads([]);
       setDocGeneration((g) => g + 1);
       setNotebooksOpen(false);
     },
@@ -772,6 +773,7 @@ export default function App() {
     setNotebooks((prev) => [...prev, nextNb]);
     setActiveNotebookId(nbId);
     setActivePageId(pgId);
+    setAiPayloads([]);
     setImportNotice(null);
     setDocGeneration((g) => g + 1);
   }, [activeNotebook.background, activeNotebook.noteStyle, markUserEdited, notebooks.length, showNotice, switchHistoryToPage]);
@@ -834,6 +836,7 @@ export default function App() {
         switchHistoryToPage(nextActivePgId);
         setActiveNotebookId(nextActiveNbId);
         setActivePageId(nextActivePgId);
+        setAiPayloads([]);
         setDocGeneration((g) => g + 1);
       }
     },
@@ -845,6 +848,7 @@ export default function App() {
       if (pageId === activePageId) return;
       switchHistoryToPage(pageId);
       setActivePageId(pageId);
+      setAiPayloads([]);
       setDocGeneration((g) => g + 1);
     },
     [activePageId, switchHistoryToPage],
@@ -859,24 +863,33 @@ export default function App() {
       });
       return;
     }
-    markUserEdited();
     const pgId = genSafeId('pg');
-    switchHistoryToPage(pgId);
+    let added = false;
     setNotebooks((prev) =>
-      prev.map((nb) =>
-        nb.id === activeNotebook.id && nb.pages.length < MAX_PAGES_PER_NOTEBOOK
-          ? {
-              ...nb,
-              updatedAt: Date.now(),
-              pages: [
-                ...nb.pages,
-                { id: pgId, title: `Pagina ${nb.pages.length + 1}`, strokes: [], smartNotes: [] },
-              ],
-            }
-          : nb,
-      ),
+      prev.map((nb) => {
+        if (nb.id !== activeNotebook.id || nb.pages.length >= MAX_PAGES_PER_NOTEBOOK) return nb;
+        added = true;
+        return {
+          ...nb,
+          updatedAt: Date.now(),
+          pages: [
+            ...nb.pages,
+            { id: pgId, title: `Pagina ${nb.pages.length + 1}`, strokes: [], smartNotes: [] },
+          ],
+        };
+      }),
     );
+    if (!added) {
+      showNotice(`Limite raggiunto: massimo ${MAX_PAGES_PER_NOTEBOOK} pagine per quaderno`, {
+        level: 'error',
+        persistent: true,
+      });
+      return;
+    }
+    markUserEdited();
+    switchHistoryToPage(pgId);
     setActivePageId(pgId);
+    setAiPayloads([]);
     setImportNotice(null);
     setDocGeneration((g) => g + 1);
   }, [activeNotebook, markUserEdited, showNotice, switchHistoryToPage]);
@@ -904,6 +917,7 @@ export default function App() {
       if (nextActivePgId) {
         switchHistoryToPage(nextActivePgId);
         setActivePageId(nextActivePgId);
+        setAiPayloads([]);
         setDocGeneration((g) => g + 1);
       }
     },
@@ -991,6 +1005,7 @@ export default function App() {
         switchHistoryToPage(pages[0].id);
         setActiveNotebookId(nbId);
         setActivePageId(pages[0].id);
+        setAiPayloads([]);
         setDocGeneration((g) => g + 1);
         setNotebooksOpen(false);
         setActiveTab('canvas');
@@ -1031,6 +1046,7 @@ export default function App() {
     switchHistoryToPage(pg.id);
     setActiveNotebookId(nb.id);
     setActivePageId(pg.id);
+    setAiPayloads([]);
     setDocGeneration((g) => g + 1);
     setNotebooksOpen(false);
     setActiveTab('canvas');

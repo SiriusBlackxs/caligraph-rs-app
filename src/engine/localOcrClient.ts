@@ -316,12 +316,20 @@ function hasUsableWebGpuAdapter(): Promise<boolean> {
       };
 
       try {
-        const timeoutPromise = new Promise<boolean>((resolve) => {
-          timerId = setTimeout(() => resolve(false), WEBGPU_PROBE_TIMEOUT_MS);
+        const timeoutPromise = new Promise<'gpu' | 'cpu' | 'timeout'>((resolve) => {
+          timerId = setTimeout(() => resolve('timeout'), WEBGPU_PROBE_TIMEOUT_MS);
         });
-        const ok = await Promise.race([runProbe(), timeoutPromise]);
-        writeSessionWebGpuProbe(ok ? 'gpu' : 'cpu');
-        return ok;
+        const outcome = await Promise.race([
+          runProbe().then((ok): 'gpu' | 'cpu' => (ok ? 'gpu' : 'cpu')),
+          timeoutPromise,
+        ]);
+        if (outcome === 'timeout') {
+          // Transient timeout (e.g. cold GPU process / background tab) should not pin CPU permanently
+          webGpuAdapterPromise = null;
+          return false;
+        }
+        writeSessionWebGpuProbe(outcome);
+        return outcome === 'gpu';
       } catch {
         writeSessionWebGpuProbe('cpu');
         return false;
@@ -395,7 +403,6 @@ const loadGenerations: Partial<Record<LocalEngineId, number>> = {};
 let fallbackInProgress = false;
 
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-let pendingPing: { sessionId: number; pingId: number; timerId: ReturnType<typeof setTimeout> } | null = null;
 
 function notify() {
   const snapshot = cloneStates(states);
@@ -488,13 +495,6 @@ function settleRecognizeResolve(
   job.resolve(val);
 }
 
-function clearPendingPing() {
-  if (pendingPing) {
-    globalThis.clearTimeout(pendingPing.timerId);
-    pendingPing = null;
-  }
-}
-
 function clearLoadTimeout(job: LoadJob | null) {
   if (job && job.timeoutId !== null) {
     globalThis.clearTimeout(job.timeoutId);
@@ -529,7 +529,6 @@ function armLoadWatchdog(job: LoadJob, progress: number) {
 }
 
 function terminateSession(reason?: string) {
-  clearPendingPing();
   const dead = workerSession;
   workerSession = null;
   fallbackInProgress = false;
@@ -613,18 +612,19 @@ function startRecognizeTimeout(job: RecognizeJob, session: WorkerSession) {
       elapsedSec,
       job.isMathOnly,
     ).replace(/…/g, '');
-    job.cancelled = true;
-    activeRecognize = null;
-    syncHeartbeat();
-
     // Async WebGPU hangs still answer ping/pong, so always recycle the wedged worker
-    // and switch automatically to stable CPU mode, retrying the active job on CPU.
+    // and switch automatically to stable CPU mode, retrying the active job on CPU
+    // (keep job.cancelled = false so CPU fallback does not leave the promise hanging).
     if (session.mode === 'webgpu') {
       activeRecognize = null;
+      syncHeartbeat();
       triggerCpuFallback(job.engineId, 'gpu_timeout', null, job);
       return;
     }
 
+    job.cancelled = true;
+    activeRecognize = null;
+    syncHeartbeat();
     const reason = `Timeout riconoscimento locale (${RECOGNITION_ENGINE_MAP[job.engineId].label}, ${phaseLabel}): motore riavviato, i file restano in cache.`;
     settleRecognizeReject(job, new Error(reason));
     terminateSession(reason);
@@ -751,7 +751,6 @@ function triggerCpuFallback(
   // Kill the old WebGPU worker cleanly before creating the pure-CPU WASM worker
   const dead = workerSession;
   workerSession = null;
-  clearPendingPing();
   if (dead) {
     try {
       dead.worker.terminate();
@@ -910,14 +909,6 @@ function createWorkerSession(mode: 'webgpu' | 'wasm'): WorkerSession {
     const reqId = typeof data.requestId === 'number' ? data.requestId : -1;
     const engineId = isValidLocalEngineId(data.engineId) ? data.engineId : undefined;
 
-    if (data.type === 'pong') {
-      const pingId = typeof data.pingId === 'number' ? data.pingId : -1;
-      if (pendingPing && pendingPing.sessionId === session.id && pendingPing.pingId === pingId) {
-        clearPendingPing();
-      }
-      return;
-    }
-
     if (data.type === 'progress' && engineId) {
       if (activeLoad && activeLoad.requestId === reqId) {
         const progress = typeof data.progress === 'number' ? data.progress : 0;
@@ -1027,8 +1018,12 @@ function createWorkerSession(mode: 'webgpu' | 'wasm'): WorkerSession {
       clearLoadTimeout(originLoad);
       const originRecognize =
         activeRecognize && activeRecognize.requestId === reqId ? activeRecognize : null;
-      activeLoad = null;
-      activeRecognize = null;
+      if (originLoad) activeLoad = null;
+      if (originRecognize) activeRecognize = null;
+      if (!originLoad && !originRecognize) {
+        // Unrelated/stale fallback message: avoid clobbering a newer active job
+        return;
+      }
       triggerCpuFallback(engineId, reason, originLoad, originRecognize);
       return;
     }
@@ -1235,6 +1230,7 @@ export async function loadLocalEngine(
   }
   const rawStoredPref = readStorageItem(`${ENGINE_PREFER_CPU_STORAGE_PREFIX}${engineId}`);
   const shouldAutoProbeLinux =
+    engineId !== 'ppocr' &&
     options?.preferCpu === undefined &&
     sessionPreferCpu[engineId] === undefined &&
     isWebGpuSupported() &&
@@ -1243,6 +1239,7 @@ export async function loadLocalEngine(
 
   const preferCpu =
     !isWebGpuSupported() ||
+    (engineId === 'ppocr' && (options?.preferCpu ?? sessionPreferCpu[engineId] ?? true)) ||
     (shouldAutoProbeLinux
       ? false
       : (options?.preferCpu ?? sessionPreferCpu[engineId] ?? readEnginePreferCpu(engineId)));
@@ -1287,7 +1284,11 @@ export async function loadLocalEngine(
 
   const promise = (async () => {
     const adapterAvailable = preferCpu ? false : await hasUsableWebGpuAdapter();
-    if (loadGenerations[engineId] !== startGen) return;
+    if (loadGenerations[engineId] !== startGen) {
+      const abortErr = new Error('Caricamento sostituito da una richiesta più recente.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
 
     const targetMode: 'webgpu' | 'wasm' = preferCpu || !adapterAvailable ? 'wasm' : 'webgpu';
 

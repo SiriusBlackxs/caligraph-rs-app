@@ -793,6 +793,7 @@ export function findMergeableRecentStrokeCluster(
 }
 
 const COMPACT_MATH_TERM_RE = /^[+-]?\d*[a-zA-Z](?:\^\d+)?$/;
+const ITALIAN_SINGLE_VOWEL_PARTICLES = new Set(['a', 'e', 'i', 'o']);
 
 /**
  * When a newly recognized note is mathematical, promotes adjacent algebraic
@@ -812,13 +813,16 @@ export function reconcileNearbyMathNotes(
     if (n.clusterId === anchorNote.clusterId || n.sourceStrokeIds.length === 0) return n;
     const dy = Math.abs(anchorNote.y - n.y);
     const dx = Math.abs(anchorNote.x - n.x);
-    const isNear = (dy <= sameLineTol && dx <= 1100) || (dy <= prevLineMaxGap && dx <= 900);
+    const isNear = (dy <= sameLineTol && dx <= 520) || (dy <= prevLineMaxGap && dx <= 420);
     if (!isNear) return n;
+
+    const trimmed = n.text.trim();
+    if (ITALIAN_SINGLE_VOWEL_PARTICLES.has(trimmed.toLowerCase())) return n;
 
     const looksMath =
       Boolean(n.isMath) ||
-      detectMathExpression(n.text) ||
-      (n.text.trim().length <= 8 && COMPACT_MATH_TERM_RE.test(n.text.trim()));
+      detectMathExpression(trimmed) ||
+      (trimmed.length <= 8 && COMPACT_MATH_TERM_RE.test(trimmed));
     if (!looksMath) return n;
 
     const normalizedText = normalizeMathExpression(n.text);

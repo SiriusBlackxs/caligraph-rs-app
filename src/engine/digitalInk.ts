@@ -304,7 +304,7 @@ export function detectNearbyMathContext(
     if (n.clusterId === clusterId) continue;
     const t = sanitizePlainText(n.text);
     if (!t || t.length > 64) continue;
-    const noteCenterY = n.y - n.fontSize * 0.35;
+    const noteCenterY = n.y;
     const dy = clusterCenterY - noteCenterY;
     const isSameLine = Math.abs(dy) <= sameLineTol && n.x < minX && minX - n.x < 1100;
     const isPrevLine =
@@ -367,6 +367,8 @@ const NUMERIC_RANGE_RE = /^\d{1,4}\s*-\s*\d{1,4}$/;
 const MATH_FUNC_PAREN_RE =
   /^(?:(?:sin|cos|tan|cot|sec|csc|log|ln|exp|sqrt|abs|lim|max|min)\([^()]+\)|[a-zA-Z]\([a-zA-Z0-9,\s+-]+\))$/;
 
+const COMMON_PROSE_CODE_RE = /^(?:[A-Z]{2,}-\d{1,4}|[A-Z]-\d{1,2}|a\(\d+\))$/i;
+
 export function detectMathExpression(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
@@ -375,7 +377,8 @@ export function detectMathExpression(text: string): boolean {
     DATE_SLASH_RE.test(t) ||
     UNIT_OR_ABBR_SLASH_RE.test(t) ||
     NUMERIC_RANGE_RE.test(t) ||
-    COMMON_PROSE_UNIT_RE.test(t)
+    COMMON_PROSE_UNIT_RE.test(t) ||
+    COMMON_PROSE_CODE_RE.test(t)
   ) {
     return false;
   }
@@ -397,7 +400,7 @@ export function detectMathExpression(text: string): boolean {
     }
   }
   if (/(?:\d|\b[a-zA-Z]\b)\s+-\s+(?:\d|\b[a-zA-Z]\b)/.test(t)) return true;
-  if (/(?:[a-zA-Z]-\d|\d-[a-zA-Z])/.test(t)) return true;
+  if (/(?:[a-zA-Z]-\d|\d-[a-zA-Z])/.test(t) && !/^[A-Z]{2,}-\d+$/i.test(t)) return true;
   if (/^[+-]?\d+[a-zA-Z](?:\^\d+)?$/.test(t)) return true;
   if (MATH_FUNC_PAREN_RE.test(t)) return true;
   return false;
@@ -445,7 +448,7 @@ export function sanitizePlainText(raw: string): string {
     .trim();
 }
 
-const KNOWN_MIXED_CASE_RE = /^(?:LaTeX|TeX|iOS|macOS|iPadOS|tvOS|watchOS|eBPF|YouTube|LinkedIn|GitHub|WordPress|OpenAI|PostgreSQL|MySQL|GraphQL|JavaScript|TypeScript|FastAPI|PyTorch|TensorFlow|kHz|MHz|GHz|THz|dBm|dBA|dBV|mAh|kWh|MWh|mWs|NaCl|pH|mRNA|tRNA|cDNA|eV|keV|MeV|GeV|kPa|hPa|MPa|GPa|mL|dL|cL|kB|MB|GB|TB|KiB|MiB|GiB|mHz|mbar|mmHg|kOhm|MOhm)$/;
+const KNOWN_MIXED_CASE_RE = /^(?:LaTeX|TeX|iOS|macOS|iPadOS|tvOS|watchOS|eBPF|YouTube|LinkedIn|GitHub|WordPress|OpenAI|PostgreSQL|MySQL|GraphQL|JavaScript|TypeScript|FastAPI|PyTorch|TensorFlow|WiFi|HTML5|WebGPU|OAuth|SQLite|PhD|kHz|MHz|GHz|THz|dBm|dBA|dBV|mAh|kWh|MWh|mWs|NaCl|pH|mRNA|tRNA|cDNA|eV|keV|MeV|GeV|kPa|hPa|MPa|GPa|mL|dL|cL|kB|MB|GB|TB|KiB|MiB|GiB|mHz|mbar|mmHg|kOhm|MOhm)$/;
 const LEADING_SINGLE_PREFIX_CAMEL_RE = /^(?:i|e)[A-Z][a-zA-Z]{2,}$/;
 const MC_MAC_NAME_RE = /^(?:Mc|Mac)[A-Z][a-z]{2,}$/;
 const CLEAN_CAMEL_CASE_RE = /^\p{Lu}\p{Ll}+\p{Lu}\p{Ll}+$/u;

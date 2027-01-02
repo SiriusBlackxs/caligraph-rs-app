@@ -151,17 +151,20 @@ export function applyPersonalLexiconCorrection(
 ): string {
   if (!text || words.size === 0) return text;
   if (/[=√∫∑\\]/.test(text)) return text;
-  return text.replace(/\p{L}{4,}/gu, (token, offset: number) => {
+  return text.replace(/\p{L}{1,}(?:['’]\p{L}{2,})?/gu, (token, offset: number) => {
     const nextChar = text[offset + token.length];
     if (nextChar === "'" || nextChar === '’') return token;
+    const isApostropheForm = token.includes("'") || token.includes('’');
+    if (!isApostropheForm && token.length < 4) return token;
     const lower = token.normalize('NFC').toLowerCase();
-    if (words.has(lower) || isAlreadyKnown?.(lower)) return token;
+    const apostropheNorm = lower.replace(/’/g, "'");
+    if (words.has(lower) || words.has(apostropheNorm) || isAlreadyKnown?.(lower)) return token;
     const allowFirstLetterSub = lower.length >= 6;
     let uniqueMatch: string | null = null;
     for (const candidate of words) {
       if (candidate.length < 4 || Math.abs(candidate.length - lower.length) > 1) continue;
       if (!allowFirstLetterSub && candidate[0] !== lower[0]) continue;
-      if (isEditDistanceOne(lower, candidate)) {
+      if (isEditDistanceOne(apostropheNorm, candidate.replace(/’/g, "'"))) {
         if (uniqueMatch !== null && uniqueMatch !== candidate) {
           return token;
         }

@@ -225,19 +225,48 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
     return () => window.clearTimeout(timer);
   }, [confirmClear]);
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const container = dialogRef.current;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (showShortcuts) {
-        setShowShortcuts(false);
-      } else {
-        onClose();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (showShortcuts) {
+          setShowShortcuts(false);
+        } else {
+          onClose();
+        }
+        return;
+      }
+      if (e.key === 'Tab' && container) {
+        const focusable = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || !container.contains(active) || active === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || !container.contains(active) || active === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (prev?.isConnected && typeof prev.focus === 'function') prev.focus();
+    };
   }, [onClose, showShortcuts]);
 
   const effectiveSettleDelayMs = resolveEffectiveSettleDelayMs(
@@ -248,9 +277,11 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
+      aria-modal="true"
       aria-label="Impostazioni foglio e scrittura"
-      className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[calc(env(safe-area-inset-top,0px)+104px)] sm:top-full sm:mt-2 mx-auto sm:mx-0 w-auto max-w-[336px] sm:w-[312px] max-h-[calc(100dvh-216px)] sm:max-h-[calc(100vh-120px)] flex flex-col rounded-2xl bg-neutral-900/90 backdrop-blur-md border border-white/10 shadow-2xl z-50 text-xs overflow-hidden"
+      className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[calc(env(safe-area-inset-top,0px)+104px)] sm:top-full sm:mt-2 mx-auto sm:mx-0 w-auto max-w-[336px] sm:w-[312px] max-h-[calc(100dvh-160px)] sm:max-h-[calc(100vh-120px)] flex flex-col rounded-2xl bg-neutral-900/90 backdrop-blur-md border border-white/10 shadow-2xl z-50 text-xs overflow-hidden"
     >
       {/* Header */}
       <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/10 shrink-0">
@@ -575,7 +606,7 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
                   {effectivePointerKind === 'tablet' ? 'Tavoletta' : 'Mouse'}
                 </span>
               </div>
-              <div className="grid grid-cols-3 gap-1">
+              <div role="group" aria-label="Profilo puntatore" className="grid grid-cols-3 gap-1">
                 {(
                   [
                     { id: 'auto', label: 'Auto', title: 'Riconosce mouse o tavoletta grafica' },
@@ -604,7 +635,7 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
             {/* Pressione */}
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-neutral-300">Pressione penna</span>
-              <div className="grid grid-cols-3 gap-1">
+              <div role="group" aria-label="Curva pressione penna" className="grid grid-cols-3 gap-1">
                 {(
                   [
                     { id: 'soft', label: 'Morbida', title: 'Tratti pieni con tocco leggero' },

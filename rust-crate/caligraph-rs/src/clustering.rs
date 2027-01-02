@@ -89,8 +89,7 @@ impl AsyncClusterWorker {
                     }
 
                     let now = Instant::now();
-                    let activity_guard = settle_delay.min(Duration::from_millis(1200));
-                    if now.duration_since(last_activity_at) < activity_guard {
+                    if now.duration_since(last_activity_at) < settle_delay {
                         continue;
                     }
                     let ready_clusters = extract_settled_clusters(&mut pending, now, settle_delay);

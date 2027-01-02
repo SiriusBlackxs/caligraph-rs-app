@@ -483,14 +483,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [detectedPointerKind, setDetectedPointerKind] = useState<ActivePointerKind>('mouse');
   const [cursorTouchHidden, setCursorTouchHidden] = useState<boolean>(false);
   const [newTextPos, setNewTextPos] = useState<{
+    id: number;
     sx: number;
     sy: number;
     wx: number;
     wy: number;
   } | null>(null);
   const [newTextDraft, setNewTextDraft] = useState<string>('');
+  const newTextPosRef = useRef(newTextPos);
+  newTextPosRef.current = newTextPos;
+  const newTextDraftRef = useRef(newTextDraft);
+  newTextDraftRef.current = newTextDraft;
   const newTextInputRef = useRef<HTMLInputElement | null>(null);
-  const newTextCommittedRef = useRef<boolean>(false);
+  const newTextSessionSeqRef = useRef<number>(1);
+  const newTextCommittedIdRef = useRef<number>(-1);
   const pressureCurveRef = useRef<PressureCurveMode>(pressureCurve);
   pressureCurveRef.current = pressureCurve;
   const cursorRootRef = useRef<HTMLDivElement | null>(null);
@@ -749,42 +755,46 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       refXHeight?: number,
       isMath = false,
       preferredColor?: string,
-    ) => {
+    ): SmartNote | null => {
       const firstId = clusterStrokes[0]?.id;
       const strokeMatch =
         firstId !== undefined ? strokesRef.current.find((s) => s.id === firstId) : undefined;
       const color = preferredColor ?? strokeMatch?.color ?? inkRef.current;
-      setSmartNotes((prev) => {
-        const assignedId = allocateNextNoteId(prev);
-        const effectiveIsMath = isMath || detectMathExpression(text);
-        const pageAnchorFontSize = computeMedianNoteFontSize(prev, clusterId);
-        const built = buildSmartNoteFromCluster(
-          assignedId,
-          clusterId,
-          text,
-          clusterStrokes,
-          color,
-          refXHeight,
-          effectiveIsMath,
-          pageAnchorFontSize,
-        );
-        if (!built) return prev;
-        const aligned = alignNoteToSameLineNeighbor(built, prev, noteStyleRef.current);
-        const existingIdx = prev.findIndex((n) => n.clusterId === clusterId);
-        let nextNotes: SmartNote[];
-        if (existingIdx >= 0) {
-          nextNotes = [...prev];
-          nextNotes[existingIdx] = { ...aligned, id: prev[existingIdx].id };
-        } else {
-          nextNotes = [...prev, aligned];
-        }
-        return aligned.isMath ? reconcileNearbyMathNotes(nextNotes, aligned) : nextNotes;
-      });
+      const prev = smartNotesRef.current;
+      const assignedId = allocateNextNoteId(prev);
+      const effectiveIsMath = isMath || detectMathExpression(text);
+      const pageAnchorFontSize = computeMedianNoteFontSize(prev, clusterId);
+      const built = buildSmartNoteFromCluster(
+        assignedId,
+        clusterId,
+        text,
+        clusterStrokes,
+        color,
+        refXHeight,
+        effectiveIsMath,
+        pageAnchorFontSize,
+      );
+      if (!built) return null;
+      const aligned = alignNoteToSameLineNeighbor(built, prev, noteStyleRef.current);
+      const existingIdx = prev.findIndex((n) => n.clusterId === clusterId);
+      const savedNote: SmartNote =
+        existingIdx >= 0 ? { ...aligned, id: prev[existingIdx].id } : aligned;
+      let nextNotes: SmartNote[];
+      if (existingIdx >= 0) {
+        nextNotes = [...prev];
+        nextNotes[existingIdx] = savedNote;
+      } else {
+        nextNotes = [...prev, savedNote];
+      }
+      const reconciled = savedNote.isMath ? reconcileNearbyMathNotes(nextNotes, savedNote) : nextNotes;
+      smartNotesRef.current = reconciled;
+      setSmartNotes(reconciled);
       const nowReveal = performance.now();
       noteRevealStartRef.current.set(clusterId, nowReveal);
       recentClusterTimeRef.current.set(clusterId, nowReveal);
       dirtyRef.current = true;
       scheduleRenderRef.current();
+      return savedNote;
     },
     [allocateNextNoteId, setSmartNotes],
   );
@@ -1273,13 +1283,15 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         clusterAiResultsRef.current.set(clusterId, remappedResult);
         onUpdateClusterPayload(clusterId, remappedResult);
 
-        const hasAutoSpawned = strokesRef.current.some(
-          (s) => s.autoSpawned && s.clusterId === clusterId,
-        );
-        if (hasAutoSpawned) {
-          setStrokes((prev) => prev.filter((s) => !(s.autoSpawned && s.clusterId === clusterId)));
-          historyRef.current.updateBeautifyClusterPoints(clusterId, new Map(), []);
-          markDirty();
+        if (remappedResult.recognized_text) {
+          const hasAutoSpawned = strokesRef.current.some(
+            (s) => s.autoSpawned && s.clusterId === clusterId,
+          );
+          if (hasAutoSpawned) {
+            setStrokes((prev) => prev.filter((s) => !(s.autoSpawned && s.clusterId === clusterId)));
+            historyRef.current.updateBeautifyClusterPoints(clusterId, new Map(), []);
+            markDirty();
+          }
         }
 
         if (latestAiRequestClusterIdRef.current === clusterId) {
@@ -1397,7 +1409,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 clusterAlternativesRef.current.delete(clusterId);
                 const isMath =
                   localRes.isMathModel ||
-                  (localRes.text.length <= 120 && detectMathExpression(localRes.text));
+                  detectMathExpression(localRes.text);
                 const finalText = isMath
                   ? localRes.text
                   : applyPersonalLexiconCorrection(
@@ -1463,7 +1475,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         const webRes = await recognizeWithWebHandwritingCandidates(
           input,
           inputKind,
-          400,
+          1200,
           (w) => isKnownWord(w, personalLexiconRef.current),
           recognitionLangRef.current,
         );
@@ -1768,7 +1780,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       editingNoteCommittedRef.current = false;
       editWordCommittedRef.current = false;
       setEditingNoteId(null);
+      if (newTextPosRef.current) {
+        newTextCommittedIdRef.current = newTextPosRef.current.id;
+      }
+      newTextPosRef.current = null;
+      newTextDraftRef.current = '';
       setNewTextPos(null);
+      setNewTextDraft('');
       setHistoryTick((t) => t + 1);
       markDirty();
     }
@@ -2788,12 +2806,59 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     [historyRef, setSmartNotes, setStrokes],
   );
 
+  const commitNewTextSession = useCallback(
+    (
+      targetPos: { id: number; sx: number; sy: number; wx: number; wy: number },
+      rawDraft: string,
+    ): boolean => {
+      if (newTextCommittedIdRef.current === targetPos.id) return false;
+      newTextCommittedIdRef.current = targetPos.id;
+      if (newTextPosRef.current?.id === targetPos.id) {
+        newTextPosRef.current = null;
+        newTextDraftRef.current = '';
+        setNewTextPos(null);
+        setNewTextDraft('');
+      }
+      const cleaned = rawDraft.replace(/\s+/g, ' ').trim();
+      if (!cleaned) return false;
+      const assignedId = allocateNextNoteId();
+      const note: SmartNote = {
+        id: assignedId,
+        clusterId: assignedId,
+        text: cleaned,
+        x: targetPos.wx,
+        y: targetPos.wy,
+        fontSize: widthRef.current >= 4 ? 42 : widthRef.current <= 2.5 ? 28 : 34,
+        maxWidth: Math.max(240, cleaned.length * 22),
+        angleRad: 0,
+        color: inkRef.current,
+        sourceStrokeIds: [],
+        isMath: detectMathExpression(cleaned),
+      };
+      const nextNotes = [...smartNotesRef.current, note];
+      smartNotesRef.current = nextNotes;
+      setSmartNotes(nextNotes);
+      historyRef.current.push({ type: 'add_smart_note', note });
+      setHistoryTick((t) => t + 1);
+      markDirty();
+      return true;
+    },
+    [allocateNextNoteId, historyRef, markDirty, setSmartNotes],
+  );
+
   const handleClear = useCallback(() => {
     abortInFlightAiAndResetQueue();
     historyRef.current.clear();
     setSelectedIds([]);
     setSelectedNoteId(null);
     setEditingNoteId(null);
+    if (newTextPosRef.current) {
+      newTextCommittedIdRef.current = newTextPosRef.current.id;
+    }
+    newTextPosRef.current = null;
+    newTextDraftRef.current = '';
+    setNewTextPos(null);
+    setNewTextDraft('');
     setStrokes([]);
     setSmartNotes([]);
     onClearNotice?.();
@@ -4265,21 +4330,31 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       true,
     );
     if (toolRef.current === 'text' && e.button === 0 && !isSpaceDownRef.current) {
+      // Keep canvas pointerdown from stealing focus away from the newly mounted inline text input
       e.preventDefault();
+      const prevPos = newTextPosRef.current;
+      if (prevPos) {
+        commitNewTextSession(prevPos, newTextDraftRef.current);
+      }
       const world = screenToWorld(e.clientX, e.clientY);
       const rect = canvasRectRef.current ?? canvasRef.current?.getBoundingClientRect();
       if (rect) {
+        const clampedSx = Math.max(12, Math.min(Math.max(12, rect.width - 236), e.clientX - rect.left));
+        const clampedSy = Math.max(12, Math.min(Math.max(12, rect.height - 56), e.clientY - rect.top - 18));
+        const nextPos = {
+          id: newTextSessionSeqRef.current++,
+          sx: clampedSx,
+          sy: clampedSy,
+          wx: world.x,
+          wy: world.y,
+        };
         setSelectedIds([]);
         setSelectedNoteId(null);
         setEditingNoteId(null);
+        newTextDraftRef.current = '';
         setNewTextDraft('');
-        newTextCommittedRef.current = false;
-        setNewTextPos({
-          sx: Math.max(12, Math.min(rect.width - 260, e.clientX - rect.left)),
-          sy: Math.max(12, Math.min(rect.height - 56, e.clientY - rect.top - 18)),
-          wx: world.x,
-          wy: world.y,
-        });
+        newTextPosRef.current = nextPos;
+        setNewTextPos(nextPos);
       }
       return;
     }
@@ -5150,11 +5225,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (selectMarqueeRef.current) {
       const m = selectMarqueeRef.current;
       selectMarqueeRef.current = null;
+      const hiddenStrokeIds = new Set<number>();
+      if (strengthRef.current === 'strong' && !showOriginalInkRef.current) {
+        for (const n of smartNotesRef.current) {
+          for (const sid of n.sourceStrokeIds) hiddenStrokeIds.add(sid);
+        }
+      }
       const dist = Math.hypot(m.x1 - m.x0, m.y1 - m.y0);
       if (m.lasso && m.lasso.length >= 3) {
         const hits: number[] = [];
         for (const s of strokesRef.current) {
-          if (s.deleted || s.displayPoints.length === 0) continue;
+          if (s.deleted || hiddenStrokeIds.has(s.id) || s.displayPoints.length === 0) continue;
           if (polygonContainsStroke(s.displayPoints, m.lasso)) {
             hits.push(s.id);
           }
@@ -5164,7 +5245,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         const thresh = Math.max(14 / zoomRef.current, 6);
         const hit = [...strokesRef.current]
           .reverse()
-          .find((s) => !s.deleted && hitTestStroke(s.displayPoints, m.x0, m.y0, thresh));
+          .find(
+            (s) =>
+              !s.deleted &&
+              !hiddenStrokeIds.has(s.id) &&
+              hitTestStroke(s.displayPoints, m.x0, m.y0, thresh),
+          );
         setSelectedIds(hit ? [hit.id] : []);
       } else {
         const rx0 = Math.min(m.x0, m.x1);
@@ -5173,7 +5259,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         const ry1 = Math.max(m.y0, m.y1);
         const hits: number[] = [];
         for (const s of strokesRef.current) {
-          if (s.deleted || s.displayPoints.length === 0) continue;
+          if (s.deleted || hiddenStrokeIds.has(s.id) || s.displayPoints.length === 0) continue;
           const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
           if (!(bx1 < rx0 || bx0 > rx1 || by1 < ry0 || by0 > ry1)) {
             hits.push(s.id);
@@ -5492,7 +5578,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   );
 
   const applyPickedColor = useCallback(
-    (hex: string, rememberRecent = false) => {
+    (hex: string, rememberRecent = false, recordUndo = rememberRecent) => {
       const normalized = hex.toLowerCase();
       if (isHighlighter) {
         setHighlighterColor(normalized);
@@ -5536,7 +5622,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           );
           markDirty();
         }
-        if (rememberRecent && (styleChanges.length > 0 || noteColorChange)) {
+        if (recordUndo && (styleChanges.length > 0 || noteColorChange)) {
           historyRef.current.push({
             type: 'style_strokes',
             changes: styleChanges,
@@ -5683,7 +5769,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                     type="button"
                     title={sw.label}
                     aria-label={`Colore ${sw.label}`}
-                    onClick={() => applyPickedColor(sw.value, false)}
+                    onClick={() => applyPickedColor(sw.value, false, true)}
                     className={`w-3.5 h-3.5 rounded-full transition-transform cursor-pointer border ${
                       sw.value === '#18181b' ? 'border-neutral-500/80' : 'border-transparent'
                     } ${
@@ -6092,11 +6178,22 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   setHistoryTick((t) => t + 1);
                 }
               }
-              if (!wasPinching) {
-                finishStroke(ev);
-              } else {
-                activePointerIdRef.current = null;
-              }
+              // On pointercancel (OS gesture / palm cancel), discard in-progress stroke rather than committing it
+              isDrawingRef.current = false;
+              isErasingRef.current = false;
+              isPanningRef.current = false;
+              hlShiftStartRef.current = false;
+              hlSnappedRef.current = false;
+              shapeDragRef.current = null;
+              selectMarqueeRef.current = null;
+              moveSelectionRef.current = null;
+              resizeSelectionRef.current = null;
+              rotateSelectionRef.current = null;
+              rotateNoteRef.current = null;
+              activePointsRef.current = [];
+              activeRawPointsRef.current = [];
+              activePointerIdRef.current = null;
+              markOverlayDirty();
               if (wasPinching || hadDragOrGuides) {
                 markDirty();
               }
@@ -6150,8 +6247,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               setEditingNoteId(hitNote.id);
               setEditingNoteDraft(hitNote.text);
               setEditingNotePos({
-                x: Math.max(12, Math.min(rect.width - 260, sx)),
-                y: Math.max(12, Math.min(rect.height - 52, sy - 20)),
+                x: Math.max(12, Math.min(Math.max(12, rect.width - 216), sx)),
+                y: Math.max(12, Math.min(Math.max(12, rect.height - 52), sy - 20)),
                 fontSize: Math.max(16, Math.min(34, hitNote.fontSize * zoomRef.current * 0.72)),
               });
             }}
@@ -6191,6 +6288,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           {/* Inline Composer for Quick Text Tool (T) */}
           {newTextPos !== null && (
             <form
+              key={newTextPos.id}
               style={{
                 left: `${newTextPos.sx}px`,
                 top: `${newTextPos.sy}px`,
@@ -6198,31 +6296,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               className="absolute z-20"
               onSubmit={(ev) => {
                 ev.preventDefault();
-                if (newTextCommittedRef.current) return;
-                newTextCommittedRef.current = true;
-                const cleaned = newTextDraft.replace(/\s+/g, ' ').trim();
-                const targetPos = newTextPos;
-                setNewTextPos(null);
-                setNewTextDraft('');
-                if (!cleaned) return;
-                const assignedId = allocateNextNoteId();
-                const note: SmartNote = {
-                  id: assignedId,
-                  clusterId: assignedId,
-                  text: cleaned,
-                  x: targetPos.wx,
-                  y: targetPos.wy,
-                  fontSize: baseWidth >= 4 ? 42 : baseWidth <= 2.5 ? 28 : 34,
-                  maxWidth: Math.max(240, cleaned.length * 22),
-                  angleRad: 0,
-                  color: inkColor,
-                  sourceStrokeIds: [],
-                  isMath: detectMathExpression(cleaned),
-                };
-                setSmartNotes((prev) => [...prev, note]);
-                historyRef.current.push({ type: 'add_smart_note', note });
-                setHistoryTick((t) => t + 1);
-                markDirty();
+                commitNewTextSession(newTextPos, newTextDraftRef.current);
               }}
             >
               <input
@@ -6231,54 +6305,36 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 type="text"
                 placeholder="Scrivi titolo o nota..."
                 value={newTextDraft}
-                onChange={(ev) => setNewTextDraft(ev.target.value)}
+                onChange={(ev) => {
+                  const v = ev.target.value;
+                  newTextDraftRef.current = v;
+                  setNewTextDraft(v);
+                }}
                 onKeyDown={(ev) => {
                   if (ev.key === 'Escape') {
                     ev.stopPropagation();
-                    newTextCommittedRef.current = true;
-                    setNewTextPos(null);
-                    setNewTextDraft('');
+                    newTextCommittedIdRef.current = newTextPos.id;
+                    if (newTextPosRef.current?.id === newTextPos.id) {
+                      newTextPosRef.current = null;
+                      newTextDraftRef.current = '';
+                      setNewTextPos(null);
+                      setNewTextDraft('');
+                    }
                   }
                 }}
                 onBlur={() => {
-                  if (newTextCommittedRef.current) return;
-                  newTextCommittedRef.current = true;
-                  const cleaned = newTextDraft.replace(/\s+/g, ' ').trim();
-                  const targetPos = newTextPos;
-                  setNewTextPos(null);
-                  setNewTextDraft('');
-                  if (!cleaned || !targetPos) return;
-                  const assignedId = allocateNextNoteId();
-                  const note: SmartNote = {
-                    id: assignedId,
-                    clusterId: assignedId,
-                    text: cleaned,
-                    x: targetPos.wx,
-                    y: targetPos.wy,
-                    fontSize: baseWidth >= 4 ? 42 : baseWidth <= 2.5 ? 28 : 34,
-                    maxWidth: Math.max(240, cleaned.length * 22),
-                    angleRad: 0,
-                    color: inkColor,
-                    sourceStrokeIds: [],
-                    isMath: detectMathExpression(cleaned),
-                  };
-                  setSmartNotes((prev) => [...prev, note]);
-                  historyRef.current.push({ type: 'add_smart_note', note });
-                  setHistoryTick((t) => t + 1);
-                  markDirty();
+                  commitNewTextSession(newTextPos, newTextDraftRef.current);
                 }}
                 style={{
                   fontFamily:
-                    noteStyle === 'caveat'
-                      ? '"Caveat", cursive'
-                      : noteStyle === 'cormorant'
-                        ? '"Cormorant Garamond", Georgia, serif'
-                        : '"Patrick Hand", "Plus Jakarta Sans", sans-serif',
-                  fontStyle: noteStyle === 'cormorant' ? 'italic' : 'normal',
+                    (NOTE_FONT_OPTIONS.find((o) => o.id === noteStyle) ?? NOTE_FONT_OPTIONS[0]).family,
+                  fontStyle: (NOTE_FONT_OPTIONS.find((o) => o.id === noteStyle) ?? NOTE_FONT_OPTIONS[0]).italic
+                    ? 'italic'
+                    : 'normal',
                   fontSize: '26px',
                   color: inkColor,
                 }}
-                className={`min-w-[220px] px-3 py-1.5 rounded-xl border backdrop-blur-md outline-none shadow-2xl ${
+                className={`min-w-[180px] max-w-[calc(100vw-32px)] px-3 py-1.5 rounded-xl border backdrop-blur-md outline-none shadow-2xl ${
                   background === 'dark'
                     ? 'bg-neutral-900/90 border-amber-400/75 placeholder:text-neutral-500'
                     : 'bg-white/92 border-amber-600/80 placeholder:text-neutral-400'
@@ -6440,10 +6496,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               (id) => localEngineStates[id].status === 'loading',
             );
             const runningEntry =
-              recognitionEngine !== 'auto' &&
-              localEngineStates[recognitionEngine].status === 'running'
-                ? recognitionEngine
-                : null;
+              recognitionEngine !== 'auto'
+                ? localEngineStates[recognitionEngine].status === 'running'
+                  ? recognitionEngine
+                  : null
+                : (LOCAL_ENGINE_IDS.find((id) => localEngineStates[id].status === 'running') ?? null);
             const runningLabel = runningEntry
               ? `${RECOGNITION_ENGINE_MAP[runningEntry].label} · ${localEngineStates[runningEntry].statusText || 'Lettura…'}`
               : null;
@@ -6540,7 +6597,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                           const prevNote = smartNotesRef.current.find(
                             (n) => n.clusterId === cid && n.sourceStrokeIds.length > 0,
                           );
-                          upsertSmartNote(cid, nextText, rawGroup, refXHeight, isMath);
+                          const savedNote = upsertSmartNote(cid, nextText, rawGroup, refXHeight, isMath);
                           if (prevNote && (prevNote.text !== nextText || prevNote.isMath !== isMath)) {
                             historyRef.current.push({
                               type: 'edit_smart_note',
@@ -6552,17 +6609,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                               ...(prevNote.eraseMarks ? { prevEraseMarks: prevNote.eraseMarks } : {}),
                             });
                             setHistoryTick((t) => t + 1);
-                          } else if (!prevNote) {
-                            const created = smartNotesRef.current.find(
-                              (n) => n.clusterId === cid && n.sourceStrokeIds.length > 0,
-                            );
-                            if (created) {
-                              historyRef.current.push({
-                                type: 'add_smart_note',
-                                note: created,
-                              });
-                              setHistoryTick((t) => t + 1);
-                            }
+                          } else if (!prevNote && savedNote) {
+                            historyRef.current.push({
+                              type: 'add_smart_note',
+                              note: savedNote,
+                            });
+                            setHistoryTick((t) => t + 1);
                           }
                         }
                         markDirty();
@@ -6733,6 +6785,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                               seenStrokeIds.add(s.id);
                               return true;
                             });
+                          if (absorbedIds.size > 0) {
+                            const mergedStrokes = strokesRef.current.map((s) =>
+                              s.clusterId !== undefined && absorbedIds.has(s.clusterId)
+                                ? { ...s, clusterId: primary.clusterId }
+                                : s,
+                            );
+                            strokesRef.current = mergedStrokes;
+                            setStrokes(mergedStrokes);
+                            markDirty();
+                          }
                           const xhs = row
                             .map((r) => r.refXHeight)
                             .filter((v): v is number => typeof v === 'number');
