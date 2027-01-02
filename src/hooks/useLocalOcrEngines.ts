@@ -68,7 +68,11 @@ export function useLocalOcrEngines({ onAbortActiveEngine }: UseLocalOcrEnginesOp
 
   const handleDeactivateLocalEngine = useCallback(
     (engine: Exclude<RecognitionEngineId, 'auto'>) => {
-      if (engine === recognitionEngineRef.current) {
+      if (
+        engine === recognitionEngineRef.current ||
+        localEngineStatesRef.current[engine]?.status === 'running' ||
+        localEngineStatesRef.current[engine]?.status === 'loading'
+      ) {
         onAbortRef.current();
       }
       void deactivateLocalEngine(engine);
@@ -77,14 +81,22 @@ export function useLocalOcrEngines({ onAbortActiveEngine }: UseLocalOcrEnginesOp
   );
 
   const handleUnloadLocalEngine = useCallback((engine: Exclude<RecognitionEngineId, 'auto'>) => {
-    if (engine === recognitionEngineRef.current) {
+    if (
+      engine === recognitionEngineRef.current ||
+      localEngineStatesRef.current[engine]?.status === 'running' ||
+      localEngineStatesRef.current[engine]?.status === 'loading'
+    ) {
       onAbortRef.current();
     }
     void unloadLocalEngine(engine);
   }, []);
 
   const handleRestartLocalEngine = useCallback((engine: Exclude<RecognitionEngineId, 'auto'>) => {
-    if (engine === recognitionEngineRef.current) {
+    if (
+      engine === recognitionEngineRef.current ||
+      localEngineStatesRef.current[engine]?.status === 'running' ||
+      localEngineStatesRef.current[engine]?.status === 'loading'
+    ) {
       onAbortRef.current();
     }
     void restartLocalEngine(engine);
@@ -92,7 +104,11 @@ export function useLocalOcrEngines({ onAbortActiveEngine }: UseLocalOcrEnginesOp
 
   const handleSwitchEngineDevice = useCallback(
     (engine: Exclude<RecognitionEngineId, 'auto'>, device: 'webgpu' | 'wasm') => {
-      if (recognitionEngineRef.current === engine) {
+      if (
+        recognitionEngineRef.current === engine ||
+        localEngineStatesRef.current[engine]?.status === 'running' ||
+        localEngineStatesRef.current[engine]?.status === 'loading'
+      ) {
         onAbortRef.current();
       }
       void switchLocalEngineDevice(engine, device).catch(() => {

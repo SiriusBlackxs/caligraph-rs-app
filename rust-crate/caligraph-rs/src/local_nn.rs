@@ -1467,9 +1467,8 @@ pub fn classify_with_local_nn(
             s += (m.q3[off + j] as f64) * hid2[j];
         }
         let mut v = (m.b3[k] as f64) + s * (m.s3[k] as f64);
-        if x_height >= 14.0 {
-            v -= compute_band_logit_penalty(class_band(k), top_above_base, bot_below_base, rel_h);
-        }
+        let band_scale = (x_height / 14.0).clamp(0.25, 1.0);
+        v -= compute_band_logit_penalty(class_band(k), top_above_base, bot_below_base, rel_h) * band_scale;
         logits[k] = v;
         if v > max_l { max_l = v; }
     }

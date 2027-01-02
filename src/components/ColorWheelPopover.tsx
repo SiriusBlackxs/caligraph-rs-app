@@ -192,7 +192,10 @@ export function ColorWheelPopover({
     };
     window.addEventListener('keydown', onKey);
     const raf = window.requestAnimationFrame(() => {
-      container?.querySelector<HTMLElement>('button, input')?.focus();
+      const target =
+        container?.querySelector<HTMLElement>('input[type="text"], [data-color-preset]') ??
+        container?.querySelector<HTMLElement>('button, input');
+      target?.focus();
     });
     return () => {
       window.cancelAnimationFrame(raf);
@@ -211,50 +214,53 @@ export function ColorWheelPopover({
     );
   }, [activeColor]);
 
-  // Draw crisp HSL color wheel at current lightness
+  // Draw crisp HSL color wheel at current lightness (throttled per animation frame)
   useEffect(() => {
-    const canvas = wheelCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const raf = window.requestAnimationFrame(() => {
+      const canvas = wheelCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    const img = ctx.createImageData(WHEEL_SIZE, WHEEL_SIZE);
-    const data = img.data;
-    const l = Math.max(0.08, Math.min(0.95, light));
+      const img = ctx.createImageData(WHEEL_SIZE, WHEEL_SIZE);
+      const data = img.data;
+      const l = Math.max(0.08, Math.min(0.95, light));
 
-    for (let y = 0; y < WHEEL_SIZE; y++) {
-      for (let x = 0; x < WHEEL_SIZE; x++) {
-        const dx = x - WHEEL_RADIUS;
-        const dy = y - WHEEL_RADIUS;
-        const dist = Math.hypot(dx, dy);
-        const idx = (y * WHEEL_SIZE + x) * 4;
-        if (dist > WHEEL_RADIUS) {
-          data[idx + 3] = 0;
-          continue;
+      for (let y = 0; y < WHEEL_SIZE; y++) {
+        for (let x = 0; x < WHEEL_SIZE; x++) {
+          const dx = x - WHEEL_RADIUS;
+          const dy = y - WHEEL_RADIUS;
+          const dist = Math.hypot(dx, dy);
+          const idx = (y * WHEEL_SIZE + x) * 4;
+          if (dist > WHEEL_RADIUS) {
+            data[idx + 3] = 0;
+            continue;
+          }
+          const s = Math.min(1, dist / WHEEL_RADIUS);
+          const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
+          const h = (angle + 360) % 360;
+          const c = (1 - Math.abs(2 * l - 1)) * s;
+          const xx = c * (1 - Math.abs(((h / 60) % 2) - 1));
+          const m = l - c / 2;
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          if (h < 60) { r = c; g = xx; }
+          else if (h < 120) { r = xx; g = c; }
+          else if (h < 180) { g = c; b = xx; }
+          else if (h < 240) { g = xx; b = c; }
+          else if (h < 300) { r = xx; b = c; }
+          else { r = c; b = xx; }
+          const edgeAlpha = dist > WHEEL_RADIUS - 1.5 ? Math.max(0, (WHEEL_RADIUS - dist) / 1.5) : 1;
+          data[idx] = Math.round((r + m) * 255);
+          data[idx + 1] = Math.round((g + m) * 255);
+          data[idx + 2] = Math.round((b + m) * 255);
+          data[idx + 3] = Math.round(edgeAlpha * 255);
         }
-        const s = Math.min(1, dist / WHEEL_RADIUS);
-        const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
-        const h = (angle + 360) % 360;
-        const c = (1 - Math.abs(2 * l - 1)) * s;
-        const xx = c * (1 - Math.abs(((h / 60) % 2) - 1));
-        const m = l - c / 2;
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        if (h < 60) { r = c; g = xx; }
-        else if (h < 120) { r = xx; g = c; }
-        else if (h < 180) { g = c; b = xx; }
-        else if (h < 240) { g = xx; b = c; }
-        else if (h < 300) { r = xx; b = c; }
-        else { r = c; b = xx; }
-        const edgeAlpha = dist > WHEEL_RADIUS - 1.5 ? Math.max(0, (WHEEL_RADIUS - dist) / 1.5) : 1;
-        data[idx] = Math.round((r + m) * 255);
-        data[idx + 1] = Math.round((g + m) * 255);
-        data[idx + 2] = Math.round((b + m) * 255);
-        data[idx + 3] = Math.round(edgeAlpha * 255);
       }
-    }
-    ctx.putImageData(img, 0, 0);
+      ctx.putImageData(img, 0, 0);
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, [light]);
 
   const pickAtEvent = useCallback(
@@ -293,7 +299,7 @@ export function ColorWheelPopover({
       role="dialog"
       aria-modal="true"
       aria-label={isHighlighter ? 'Colori e opzioni evidenziatore' : 'Ruota colori e stile tratto'}
-      className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[104px] sm:top-full sm:mt-2 mx-auto sm:mx-0 w-auto max-w-[296px] sm:w-[264px] max-h-[calc(100dvh-216px)] sm:max-h-[calc(100vh-140px)] overflow-y-auto rounded-2xl border border-white/10 bg-neutral-900/90 backdrop-blur-md shadow-2xl p-3.5 z-50 text-xs text-neutral-200"
+      className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[calc(env(safe-area-inset-top,0px)+104px)] sm:top-full sm:mt-2 mx-auto sm:mx-0 w-auto max-w-[296px] sm:w-[264px] max-h-[calc(100dvh-216px)] sm:max-h-[calc(100vh-140px)] overflow-y-auto rounded-2xl border border-white/10 bg-neutral-900/90 backdrop-blur-md shadow-2xl p-3.5 z-50 text-xs text-neutral-200"
     >
       <div className="flex items-center justify-between mb-2.5">
         <span className="font-semibold text-neutral-100">
@@ -374,6 +380,20 @@ export function ColorWheelPopover({
               const nextL = Number((e.currentTarget as HTMLInputElement).value) / 100;
               onSelectColor(hslToHex(hue, sat, nextL), true);
             }}
+            onKeyUp={(e) => {
+              if (
+                e.key === 'ArrowLeft' ||
+                e.key === 'ArrowRight' ||
+                e.key === 'ArrowUp' ||
+                e.key === 'ArrowDown' ||
+                e.key === 'Home' ||
+                e.key === 'End' ||
+                e.key === 'Enter'
+              ) {
+                const nextL = Number((e.currentTarget as HTMLInputElement).value) / 100;
+                onSelectColor(hslToHex(hue, sat, nextL), true);
+              }
+            }}
             className="w-full h-2.5 rounded-full appearance-none cursor-pointer accent-amber-400 border border-neutral-700"
             style={{
               background: `linear-gradient(to right, ${hslToHex(hue, sat, 0.1)}, ${hslToHex(hue, sat, 0.5)}, ${hslToHex(hue, sat, 0.95)})`,
@@ -431,6 +451,7 @@ export function ColorWheelPopover({
                 type="button"
                 title={sw.label}
                 aria-label={`Colore ${sw.label}`}
+                data-color-preset="true"
                 onClick={() => onSelectColor(sw.value, false)}
                 className={`${isHighlighter ? 'w-full h-7' : 'w-7 h-7'} rounded-lg border transition-transform cursor-pointer ${
                   active

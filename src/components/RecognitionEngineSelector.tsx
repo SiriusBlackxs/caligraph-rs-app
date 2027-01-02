@@ -105,7 +105,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
           contextAiEnabled ? 'opacity-100' : 'opacity-50'
         }`}
       >
-        {RECOGNITION_ENGINES.map((engine) => {
+        {RECOGNITION_ENGINES.map((engine, idx) => {
           const Icon = ENGINE_ICONS[engine.id];
           const isSelected = selectedEngine === engine.id;
           const localState = engine.id === 'auto' ? null : localStates[engine.id];
@@ -120,7 +120,33 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
               type="button"
               role="radio"
               aria-checked={isSelected}
+              tabIndex={isSelected ? 0 : -1}
               onClick={() => onSelectEngine(engine.id)}
+              onKeyDown={(e) => {
+                if (
+                  e.key !== 'ArrowRight' &&
+                  e.key !== 'ArrowLeft' &&
+                  e.key !== 'ArrowDown' &&
+                  e.key !== 'ArrowUp'
+                ) {
+                  return;
+                }
+                e.preventDefault();
+                const count = RECOGNITION_ENGINES.length;
+                const delta =
+                  e.key === 'ArrowRight'
+                    ? 1
+                    : e.key === 'ArrowLeft'
+                      ? -1
+                      : e.key === 'ArrowDown'
+                        ? 2
+                        : -2;
+                const nextIdx = (idx + delta + count) % count;
+                onSelectEngine(RECOGNITION_ENGINES[nextIdx].id);
+                e.currentTarget.parentElement
+                  ?.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+                  [nextIdx]?.focus();
+              }}
               className={`group flex flex-col items-start gap-1 px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer min-w-0 ${
                 isSelected
                   ? 'bg-amber-500/12 border-amber-500/65 text-amber-100'
@@ -347,35 +373,6 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                     Attivo solo in RAM (cache browser non salvata o spazio insufficiente): ricaricando la pagina o dopo un reset GPU dovrai riscaricarlo.
                   </p>
                 )}
-                {onSwitchEngineDevice && activeLocalState.status === 'ready' && activeLocalId !== 'ppocr' && (
-                  <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-neutral-400">
-                    <span>
-                      Modalità:{' '}
-                      <span className="text-neutral-200 font-medium">
-                        {activeLocalState.device === 'wasm' ? 'CPU stabile' : 'GPU WebGPU'}
-                      </span>
-                    </span>
-                    {activeLocalState.device === 'wasm' ? (
-                      isWebGpuSupported() && (
-                        <button
-                          type="button"
-                          onClick={() => onSwitchEngineDevice(activeLocalId, 'webgpu')}
-                          className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
-                        >
-                          Prova GPU
-                        </button>
-                      )
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onSwitchEngineDevice(activeLocalId, 'wasm')}
-                        className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
-                      >
-                        Passa a CPU
-                      </button>
-                    )}
-                  </div>
-                )}
               </div>
             )}
 
@@ -394,6 +391,40 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
                 </button>
               </div>
             )}
+
+            {onSwitchEngineDevice &&
+              activeLocalId !== 'ppocr' &&
+              (activeLocalState.status === 'ready' ||
+                activeLocalState.status === 'cached' ||
+                activeLocalState.status === 'error') && (
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-neutral-400">
+                  <span>
+                    Modalità:{' '}
+                    <span className="text-neutral-200 font-medium">
+                      {activeLocalState.device === 'wasm' ? 'CPU stabile' : 'GPU WebGPU'}
+                    </span>
+                  </span>
+                  {activeLocalState.device === 'wasm' ? (
+                    isWebGpuSupported() && (
+                      <button
+                        type="button"
+                        onClick={() => onSwitchEngineDevice(activeLocalId, 'webgpu')}
+                        className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
+                      >
+                        Prova GPU
+                      </button>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onSwitchEngineDevice(activeLocalId, 'wasm')}
+                      className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted cursor-pointer whitespace-nowrap"
+                    >
+                      Passa a CPU
+                    </button>
+                  )}
+                </div>
+              )}
 
             {activeLocalState.status === 'unsupported' && (
               <p className="text-[11px] text-amber-200/80 leading-snug">
@@ -419,7 +450,7 @@ export const RecognitionEngineSelector: React.FC<RecognitionEngineSelectorProps>
             <div className="flex items-center justify-between gap-2 text-[10.5px]">
               <span className="text-neutral-400">Avvio OCR</span>
               {isHeavyEngine && recognitionTriggerMode === 'auto' && (
-                <span className="text-amber-300/80">Consigliato: Pausa lunga</span>
+                <span className="text-amber-300/80">Consigliato: Pausa</span>
               )}
             </div>
             <div

@@ -6,7 +6,7 @@ import { isSafeBgDataUrl } from './limits';
 import { buildRibbonContour, drawRibbonOnCanvas } from './ribbon';
 import {
   drawSmartNoteOnCanvas,
-  estimateSmartNoteBounds,
+  getRotatedSmartNoteWorldBounds,
   resolveNoteFontCss,
 } from './smartNotes';
 import type {
@@ -56,6 +56,16 @@ function getBackgroundHex(bg: CanvasBackground): string {
   return '#fcfbf7';
 }
 
+export function computeBgImageFitRect(
+  naturalWidth: number,
+  naturalHeight: number,
+): { drawW: number; drawH: number; fitScale: number } {
+  const safeW = Math.max(1, naturalWidth);
+  const safeH = Math.max(1, naturalHeight);
+  const fitScale = Math.min(920 / safeW, 680 / safeH, 1.5);
+  return { drawW: safeW * fitScale, drawH: safeH * fitScale, fitScale };
+}
+
 function computePageBounds(
   strokes: readonly CanvasStroke[],
   smartNotes: readonly SmartNote[],
@@ -101,7 +111,7 @@ function computePageBounds(
   for (const n of smartNotes) {
     const isStandalone = n.sourceStrokeIds.length === 0;
     if (!isStandalone && (showOriginalInk || strength !== 'strong')) continue;
-    const b = estimateSmartNoteBounds(n, noteStyle);
+    const b = getRotatedSmartNoteWorldBounds(n, noteStyle);
     minX = Math.min(minX, b.minX);
     minY = Math.min(minY, b.minY);
     maxX = Math.max(maxX, b.maxX);
@@ -109,9 +119,9 @@ function computePageBounds(
   }
 
   if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
-    const fitScale = Math.min(920 / bgImg.naturalWidth, 680 / bgImg.naturalHeight, 1.5);
-    const halfW = bgImg.naturalWidth * fitScale * 0.5;
-    const halfH = bgImg.naturalHeight * fitScale * 0.5;
+    const { drawW, drawH } = computeBgImageFitRect(bgImg.naturalWidth, bgImg.naturalHeight);
+    const halfW = drawW * 0.5;
+    const halfH = drawH * 0.5;
     minX = Math.min(minX, -halfW);
     minY = Math.min(minY, -halfH);
     maxX = Math.max(maxX, halfW);
@@ -228,9 +238,7 @@ function renderPageToCanvas(
   const centerY = -bounds.minY;
 
   if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
-    const fitScale = Math.min(920 / bgImg.naturalWidth, 680 / bgImg.naturalHeight, 1.5);
-    const drawW = bgImg.naturalWidth * fitScale;
-    const drawH = bgImg.naturalHeight * fitScale;
+    const { drawW, drawH } = computeBgImageFitRect(bgImg.naturalWidth, bgImg.naturalHeight);
     ctx.save();
     ctx.globalAlpha = background === 'dark' ? 0.9 : 0.96;
     ctx.drawImage(bgImg, centerX - drawW * 0.5, centerY - drawH * 0.5, drawW, drawH);
@@ -470,9 +478,7 @@ function renderVectorPageToPdf(
 
   // 3. Optional imported background image/PDF raster page
   if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0 && isSafeBgDataUrl(backgroundImage)) {
-    const fitScale = Math.min(920 / bgImg.naturalWidth, 680 / bgImg.naturalHeight, 1.5);
-    const drawW = bgImg.naturalWidth * fitScale;
-    const drawH = bgImg.naturalHeight * fitScale;
+    const { drawW, drawH } = computeBgImageFitRect(bgImg.naturalWidth, bgImg.naturalHeight);
     setDocOpacity(doc, background === 'dark' ? 0.9 : 0.96);
     try {
       doc.addImage(
@@ -600,10 +606,54 @@ function renderVectorPageToPdf(
     }
   }
 
-  // 6. Selectable vector SmartNote text nodes
+  // 6. Selectable vector SmartNote text nodes (rasterized transparently when eraseMarks or non-WinAnsi Unicode glyphs exist)
+  const WIN_ANSI_SAFE_RE = /^[\t\n\r\u0020-\u00ff€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]*$/;
   for (const note of smartNotes) {
     const isStandalone = note.sourceStrokeIds.length === 0;
     if (!isStandalone && (showOriginalInk || strength !== 'strong')) continue;
+    const hasEraseMarks = Boolean(note.eraseMarks && note.eraseMarks.length > 0);
+    const needsUnicodeRaster = !WIN_ANSI_SAFE_RE.test(note.text);
+
+    if ((hasEraseMarks || needsUnicodeRaster) && typeof document !== 'undefined') {
+      const wb = getRotatedSmartNoteWorldBounds(note, noteStyle);
+      const pad = Math.max(16, note.fontSize * 0.45);
+      const boxLeft = wb.minX - pad;
+      const boxTop = wb.minY - pad;
+      const boxW = Math.max(24, wb.maxX - wb.minX + pad * 2);
+      const boxH = Math.max(24, wb.maxY - wb.minY + pad * 2);
+      const rasterScale = Math.min(3, 2048 / Math.max(boxW, boxH, 1));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.ceil(boxW * rasterScale));
+      c.height = Math.max(1, Math.ceil(boxH * rasterScale));
+      const cCtx = c.getContext('2d');
+      if (cCtx) {
+        cCtx.scale(rasterScale, rasterScale);
+        drawSmartNoteOnCanvas(
+          cCtx,
+          note,
+          noteStyle,
+          1,
+          0,
+          0,
+          -boxLeft,
+          -boxTop,
+          background === 'dark',
+          false,
+        );
+        try {
+          const dataUrl = c.toDataURL('image/png');
+          setDocOpacity(doc, 1);
+          doc.addImage(dataUrl, 'PNG', boxLeft + centerX, boxTop + centerY, boxW, boxH, undefined, 'FAST');
+          c.width = 0;
+          c.height = 0;
+          continue;
+        } catch {
+          c.width = 0;
+          c.height = 0;
+        }
+      }
+    }
+
     const defaultColor = background === 'dark' ? '#f8fafc' : '#111827';
     const [r, g, b] = parseColorToRgb(note.color || defaultColor, background === 'dark' ? [248, 250, 252] : [17, 24, 39]);
     const pdfFont = resolveNotePdfFont(noteStyle, Boolean(note.isMath));

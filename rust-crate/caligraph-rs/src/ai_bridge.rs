@@ -125,9 +125,9 @@ pub fn spawn_unix_socket_bridge(socket_path: impl Into<PathBuf>) -> AiRecognizer
                 if let Ok(mut line) = serde_json::to_string(&payload) {
                     line.push('\n');
                     if stream.write_all(line.as_bytes()).is_ok() {
-                        let mut reader = BufReader::new(stream);
+                        let mut reader = BufReader::new(stream).take(256 * 1024);
                         let mut resp_line = String::new();
-                        if matches!(reader.read_line(&mut resp_line), Ok(n) if n > 0) {
+                        if matches!(reader.read_line(&mut resp_line), Ok(n) if n > 0 && n < 256 * 1024) {
                             if let Ok(parsed) = serde_json::from_str::<AiRecognitionResult>(&resp_line) {
                                 let _ = res_tx.send(parsed);
                             }

@@ -166,7 +166,7 @@ export function drawRibbonOnCanvas(
   }
   if (screenPts.length === 0) return 0;
 
-  const isHl = Boolean(options?.isHighlighter || alpha < 0.72);
+  const isHl = Boolean(options?.isHighlighter);
   const lineStyle = options?.lineStyle ?? 'solid';
 
   ctx.save();
@@ -216,7 +216,7 @@ export function drawRibbonOnCanvas(
     sumP += screenPts[i].pressure;
   }
   const avgP = sumP / Math.max(screenPts.length, 1);
-  const isUniformPressure = isUniformPressureStroke(screenPts, 0.045);
+  const isUniformPressure = isUniformPressureStroke(points, 0.045);
 
   if (lineStyle !== 'solid' || isUniformPressure) {
     const strokeW = Math.max(baseWidth * avgP * zoom, lineStyle === 'solid' ? 0.9 : 1.1);

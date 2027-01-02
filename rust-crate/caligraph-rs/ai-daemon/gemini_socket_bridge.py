@@ -11,8 +11,10 @@ import json
 import os
 import re
 import socket
+import stat
 import statistics
 import sys
+import threading
 import urllib.error
 import urllib.request
 
@@ -31,7 +33,14 @@ GEMINI_MODEL = (
     _RAW_MODEL if re.fullmatch(r"[a-zA-Z0-9._-]{3,64}", _RAW_MODEL) else "gemini-2.5-flash"
 )
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_CONCURRENT_CLIENTS = 8
 CLIENT_TIMEOUT_SEC = 10.0
+try:
+    GEMINI_TIMEOUT_SEC = max(
+        1.0, min(15.0, float(os.environ.get("CALIGRAPH_GEMINI_TIMEOUT_SEC", "4.0")))
+    )
+except ValueError:
+    GEMINI_TIMEOUT_SEC = 4.0
 ALLOWED_ROLES = {
     "x_height",
     "ascender",
@@ -139,6 +148,25 @@ def sanitize_corrections(raw_list, valid_ids):
     return cleaned
 
 
+def uniform_resample_points(pts, max_points=24):
+    valid = [
+        p
+        for p in pts
+        if isinstance(p, (list, tuple))
+        and len(p) >= 2
+        and isinstance(p[0], (int, float))
+        and isinstance(p[1], (int, float))
+    ]
+    n = len(valid)
+    if n <= max_points:
+        return [[round(p[0], 1), round(p[1], 1)] for p in valid]
+    step = (n - 1) / float(max_points - 1)
+    return [
+        [round(valid[round(i * step)][0], 1), round(valid[round(i * step)][1], 1)]
+        for i in range(max_points)
+    ]
+
+
 def query_gemini(payload):
     if not GEMINI_API_KEY:
         return fallback_geometric_analysis(payload)
@@ -166,7 +194,7 @@ def query_gemini(payload):
                 "min_y": round(y0, 1),
                 "max_x": round(x1, 1),
                 "max_y": round(y1, 1),
-                "points": [[round(p[0], 1), round(p[1], 1)] for p in pts[:20]],
+                "points": uniform_resample_points(pts, 24),
             }
         )
 
@@ -203,7 +231,7 @@ def query_gemini(payload):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT_SEC) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             text = data["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(text)
@@ -221,11 +249,59 @@ def query_gemini(payload):
         return fallback_geometric_analysis(payload)
 
 
+def safe_unlink_socket(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISSOCK(st.st_mode):
+        os.unlink(path)
+    else:
+        raise RuntimeError(f"Refusing to remove non-socket path: {path}")
+
+
+def handle_client(conn, sem):
+    try:
+        with conn:
+            conn.settimeout(CLIENT_TIMEOUT_SEC)
+            buf = bytearray()
+            too_large = False
+            try:
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    if len(buf) + len(chunk) > MAX_REQUEST_BYTES:
+                        too_large = True
+                        break
+                    buf.extend(chunk)
+            except socket.timeout:
+                print("[caligraph-ai-daemon] client read timeout", file=sys.stderr)
+                return
+
+            if too_large:
+                print("[caligraph-ai-daemon] payload exceeded limit", file=sys.stderr)
+                return
+            line = bytes(buf).split(b"\n", 1)[0]
+            if not line.strip():
+                return
+            try:
+                payload = json.loads(line.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    return
+                result = query_gemini(payload)
+                conn.sendall((json.dumps(result) + "\n").encode("utf-8"))
+            except Exception as exc:
+                print(f"[caligraph-ai-daemon] error: {exc}", file=sys.stderr)
+    finally:
+        sem.release()
+
+
 def main():
-    if os.path.exists(SOCK_PATH):
-        os.unlink(SOCK_PATH)
+    safe_unlink_socket(SOCK_PATH)
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sem = threading.BoundedSemaphore(MAX_CONCURRENT_CLIENTS)
     try:
         old_umask = os.umask(0o077)
         try:
@@ -233,45 +309,23 @@ def main():
         finally:
             os.umask(old_umask)
         os.chmod(SOCK_PATH, 0o600)
-        srv.listen(8)
+        srv.listen(16)
         print(f"[caligraph-ai-daemon] Listening on {SOCK_PATH} (0600)", flush=True)
 
         while True:
             conn, _ = srv.accept()
-            with conn:
-                conn.settimeout(CLIENT_TIMEOUT_SEC)
-                buf = bytearray()
-                too_large = False
-                try:
-                    while not buf.endswith(b"\n"):
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        if len(buf) + len(chunk) > MAX_REQUEST_BYTES:
-                            too_large = True
-                            break
-                        buf.extend(chunk)
-                except socket.timeout:
-                    print("[caligraph-ai-daemon] client read timeout", file=sys.stderr)
-                    continue
-
-                if too_large:
-                    print("[caligraph-ai-daemon] payload exceeded limit", file=sys.stderr)
-                    continue
-                if not buf.strip():
-                    continue
-                try:
-                    payload = json.loads(buf.decode("utf-8"))
-                    if not isinstance(payload, dict):
-                        continue
-                    result = query_gemini(payload)
-                    conn.sendall((json.dumps(result) + "\n").encode("utf-8"))
-                except Exception as exc:
-                    print(f"[caligraph-ai-daemon] error: {exc}", file=sys.stderr)
+            if not sem.acquire(blocking=False):
+                conn.close()
+                print("[caligraph-ai-daemon] busy: dropped excess client", file=sys.stderr)
+                continue
+            t = threading.Thread(target=handle_client, args=(conn, sem), daemon=True)
+            t.start()
     finally:
         srv.close()
-        if os.path.exists(SOCK_PATH):
-            os.unlink(SOCK_PATH)
+        try:
+            safe_unlink_socket(SOCK_PATH)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

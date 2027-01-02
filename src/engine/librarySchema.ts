@@ -91,10 +91,18 @@ function sanitizeStrokePoints(raw: unknown): StrokePoint[] | null {
  * Validates and rebuilds a stroke array copying only explicitly allowlisted
  * fields so arbitrary extra JSON properties never enter app state or IndexedDB.
  */
-export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
-  if (!Array.isArray(raw) || raw.length > MAX_STROKES_PER_PAGE) return null;
+export function sanitizeStrokeArray(
+  raw: unknown,
+  onTruncated?: (dropped: number) => void,
+): CanvasStroke[] | null {
+  if (!Array.isArray(raw)) return null;
+  const source =
+    raw.length > MAX_STROKES_PER_PAGE ? raw.slice(0, MAX_STROKES_PER_PAGE) : raw;
+  if (raw.length > MAX_STROKES_PER_PAGE) {
+    onTruncated?.(raw.length - MAX_STROKES_PER_PAGE);
+  }
   const out: CanvasStroke[] = [];
-  for (const s of raw) {
+  for (const s of source) {
     if (!s || typeof s !== 'object') continue;
     const item = s as Partial<CanvasStroke>;
     if (
@@ -317,7 +325,9 @@ export function parseSavedLibraryPayload(raw: unknown): SavedLibraryV2 | null {
     for (let idx = 0; idx < nb.pages.length && cleanPages.length < MAX_PAGES_PER_NOTEBOOK; idx++) {
       const pg = nb.pages[idx];
       if (!pg || typeof pg !== 'object') continue;
-      const cleanStrokes = sanitizeStrokeArray(pg.strokes);
+      const cleanStrokes = sanitizeStrokeArray(pg.strokes, (dropped) => {
+        console.warn(`[librarySchema] Pagina troncata: scartati ${dropped} tratti oltre il limite.`);
+      });
       if (!cleanStrokes) continue;
 
       let pgId = isSafeId(pg.id) ? pg.id : genSafeId('pg');

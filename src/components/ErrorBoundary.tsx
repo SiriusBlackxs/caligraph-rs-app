@@ -21,7 +21,10 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     const msg = error?.message || 'Errore imprevisto durante il rendering.';
-    const isChunkError = /dynamically imported module|chunk|loading css|failed to fetch/i.test(msg);
+    const isChunkError =
+      /dynamically imported module|loading chunk|chunkloaderror|loading css chunk|importing a module script failed/i.test(
+        msg,
+      );
     return {
       hasError: true,
       errorMessage: msg,

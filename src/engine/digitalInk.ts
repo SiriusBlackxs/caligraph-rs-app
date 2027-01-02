@@ -245,7 +245,7 @@ export function findPreviousLineContext(
 
   const sameLine = usable
     .filter((n) => {
-      const noteCenterY = n.y - n.fontSize * 0.35;
+      const noteCenterY = n.y;
       if (Math.abs(noteCenterY - clusterCenterY) > sameLineTol) return false;
       return n.x < minX && minX - n.x < 1100;
     })
@@ -256,7 +256,7 @@ export function findPreviousLineContext(
   if (sameLine.length < 3) {
     const aboveCandidates = usable
       .filter((n) => {
-        const noteCenterY = n.y - n.fontSize * 0.35;
+        const noteCenterY = n.y;
         const dy = clusterCenterY - noteCenterY;
         if (dy <= sameLineTol || dy > prevLineMaxGap) return false;
         const dx = minX - n.x;
@@ -265,9 +265,9 @@ export function findPreviousLineContext(
       .sort((a, b) => b.y - a.y);
 
     if (aboveCandidates.length > 0) {
-      const anchorY = aboveCandidates[0].y - aboveCandidates[0].fontSize * 0.35;
+      const anchorY = aboveCandidates[0].y;
       prevLine = aboveCandidates
-        .filter((n) => Math.abs(n.y - n.fontSize * 0.35 - anchorY) <= sameLineTol)
+        .filter((n) => Math.abs(n.y - anchorY) <= sameLineTol)
         .sort((a, b) => a.x - b.x)
         .slice(-4);
     }

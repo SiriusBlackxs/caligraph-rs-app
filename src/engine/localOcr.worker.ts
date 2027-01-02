@@ -583,7 +583,8 @@ function createProgressTracker(
         },
         sessionId,
       );
-      if (sec >= 120 && !stalled && stallHandler) {
+      const stallLimitSec = configuredWasmMode === 'webgpu' ? 40 : 75;
+      if (sec >= stallLimitSec && !stalled && stallHandler) {
         stalled = true;
         stop();
         stallHandler();
@@ -1101,12 +1102,14 @@ async function handleRecognize(msg: RecognizeMessage) {
           post({ type: 'recognized', requestId, engineId, text: '', elapsedMs: Date.now() - t0, cancelled: true }, sessionId);
           return;
         }
+        const safeText = decoded.confidence < 0.25 ? '' : decoded.text;
         post(
           {
             type: 'recognized',
             requestId,
             engineId,
-            text: decoded.text,
+            text: safeText,
+            confidence: decoded.confidence,
             elapsedMs: Date.now() - t0,
           },
           sessionId,
@@ -1266,9 +1269,9 @@ async function handleRecognize(msg: RecognizeMessage) {
       {
         promptLength,
         eosTokenIds: new Set(eosIds),
-        repeatPenalty: 1.08,
-        minCountForPenalty: 2,
-        noRepeatNgramSize: isMathOnly ? 5 : 4,
+        repeatPenalty: 1.05,
+        minCountForPenalty: 3,
+        noRepeatNgramSize: isMathOnly ? 6 : 5,
         windowSize: 64,
       },
       () => {

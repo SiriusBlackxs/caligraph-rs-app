@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, Sparkles, Trash2 } from 'lucide-react';
 import type { AiClusterPayload } from '../engine/types';
 
@@ -26,6 +26,10 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
 
   const safeIdx = payloads.length > 0 ? Math.min(selectedIdx, payloads.length - 1) : 0;
   const selected = payloads[safeIdx] ?? null;
+  const formattedJson = useMemo(
+    () => (selected ? JSON.stringify(selected, null, 2) : ''),
+    [selected],
+  );
 
   const handleCopy = () => {
     if (!selected) return;
@@ -36,7 +40,7 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
       return;
     }
     navigator.clipboard
-      .writeText(JSON.stringify(selected, null, 2))
+      .writeText(formattedJson)
       .then(() => {
         setCopyError(false);
         setCopied(true);
@@ -98,7 +102,7 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
           <div className="lg:col-span-4 min-w-0 border border-neutral-800 rounded-xl bg-neutral-900/40 divide-y divide-neutral-800">
             {payloads.map((p, idx) => (
               <button
-                key={`${p.cluster_id}-${p.timestamp_ms}`}
+                key={`${p.cluster_id}-${p.timestamp_ms}-${idx}`}
                 type="button"
                 onClick={() => setSelectedIdx(idx)}
                 className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
@@ -184,7 +188,7 @@ export const AiBridgeView: React.FC<AiBridgeViewProps> = ({
             )}
 
             <pre className="p-4 text-xs font-mono text-neutral-200 overflow-x-auto max-h-[520px] leading-relaxed tabular-nums">
-              {JSON.stringify(selected, null, 2)}
+              {formattedJson}
             </pre>
           </div>
         </div>

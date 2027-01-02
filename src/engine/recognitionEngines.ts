@@ -803,9 +803,9 @@ export function applyGeneratedOnlyLoopGuard(
   const start = Math.max(promptLen, sequenceIds.length - windowSize);
   const genLen = sequenceIds.length - start;
   const eos = options.eosTokenIds;
-  const basePenalty = options.repeatPenalty ?? 1.08;
-  const minCount = Math.max(1, options.minCountForPenalty ?? 2);
-  const ngramSize = options.noRepeatNgramSize ?? 4;
+  const basePenalty = options.repeatPenalty ?? 1.05;
+  const minCount = Math.max(1, options.minCountForPenalty ?? 3);
+  const ngramSize = options.noRepeatNgramSize ?? 5;
 
   if (genLen < minCount && (ngramSize < 3 || genLen < ngramSize)) {
     return { nanDetected: false };
@@ -829,8 +829,8 @@ export function applyGeneratedOnlyLoopGuard(
       if (count < minCount) continue;
       const logit = logitsData[tok];
       if (!Number.isFinite(logit)) continue;
-      // Progressive penalty: gentle on 2nd occurrence, stronger on 3rd+ to break greedy loops cleanly
-      const effectivePenalty = Math.min(2.0, basePenalty + (count - minCount) * 0.06);
+      // Progressive penalty: gentle on repeated digits/LaTeX tokens, stronger on runaway loops
+      const effectivePenalty = Math.min(1.6, basePenalty + (count - minCount) * 0.05);
       logitsData[tok] = logit < 0 ? logit * effectivePenalty : logit / effectivePenalty;
     }
   }
@@ -850,7 +850,11 @@ export function applyGeneratedOnlyLoopGuard(
       if (!match) continue;
       const banned = generated[i + prefixLen];
       if (banned >= 0 && banned < len && !eos.has(banned)) {
-        logitsData[banned] = -Infinity;
+        const cur = logitsData[banned];
+        if (Number.isFinite(cur)) {
+          // Finite soft ban avoids deadlocking legitimate repeated math/numeric patterns
+          logitsData[banned] = cur < 0 ? cur * 2.5 - 4.0 : cur - 6.0;
+        }
       }
     }
   }
@@ -1098,6 +1102,7 @@ export function decodeBase64DataUrl(
   const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
   if (!match) return null;
   const mimeType = match[1].toLowerCase();
+  if (mimeType === 'image/svg+xml' || mimeType.includes('svg')) return null;
   const base64 = match[2].replace(/\s+/g, '');
   if (!base64 || typeof atob !== 'function') return null;
   try {

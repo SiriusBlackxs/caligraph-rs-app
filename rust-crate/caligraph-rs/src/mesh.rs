@@ -206,7 +206,13 @@ pub fn build_highlighter_mesh(
             let fx = screen[i + 1].x - screen[i].x;
             let fy = screen[i + 1].y - screen[i].y;
             let fl = (fx * fx + fy * fy).sqrt().max(1e-4);
-            (bx / bl + fx / fl, by / bl + fy / fl)
+            let sum_x = bx / bl + fx / fl;
+            let sum_y = by / bl + fy / fl;
+            if (sum_x * sum_x + sum_y * sum_y).sqrt() < 1e-3 {
+                (fx / fl, fy / fl)
+            } else {
+                (sum_x, sum_y)
+            }
         };
         let len = (tangent.0 * tangent.0 + tangent.1 * tangent.1).sqrt().max(1e-4);
         tangent.0 /= len;

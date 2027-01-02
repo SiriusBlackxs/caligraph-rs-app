@@ -179,7 +179,13 @@ export function estimateReferenceXHeight(
   }
 
   const wideMedian = wideNormalHeights.length >= 2 ? medianOf(wideNormalHeights) : null;
-  const minAcceptedH = maxRawH >= 24 ? Math.max(14, maxRawH * 0.25) : 10;
+  const sortedCandH = candidates.map((c) => c.h).sort((a, b) => a - b);
+  const p85H =
+    sortedCandH.length > 0
+      ? sortedCandH[Math.min(sortedCandH.length - 1, Math.floor(sortedCandH.length * 0.85))]
+      : maxRawH;
+  const refHighH = Math.max(p85H, sortedCandH.length < 4 ? maxRawH : 0);
+  const minAcceptedH = refHighH >= 24 ? Math.max(14, refHighH * 0.28) : 10;
   const normalizedHeights: number[] = [];
 
   for (const item of candidates) {

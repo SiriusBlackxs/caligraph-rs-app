@@ -79,6 +79,7 @@ import { useCanvasPreferences } from '../hooks/useCanvasPreferences';
 import { describeEmptyOcrResult } from '../engine/latexFormat';
 import { recognizeWithWebHandwritingCandidates } from '../engine/webHandwriting';
 import {
+  MIN_PINCH_ZOOM,
   computePinchCameraUpdate,
   computePinchSnapshot,
   shouldRejectPalmTouch,
@@ -92,7 +93,6 @@ import {
   computeMedianNoteFontSize,
   dedupeSmartNoteIds,
   drawSmartNoteOnCanvas,
-  estimateSmartNoteBounds,
   findMergeableRecentCluster,
   findMergeableRecentStrokeCluster,
   getRotatedSmartNoteWorldBounds,
@@ -1010,7 +1010,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           });
         return;
       }
-      if (!/^image\/(?:png|jpeg|webp)$/i.test(file.type)) {
+      const isSupportedImageType =
+        /^image\/(?:png|jpeg|webp)$/i.test(file.type) ||
+        (!file.type && /\.(?:png|jpe?g|webp)$/i.test(file.name));
+      if (!isSupportedImageType) {
         setContextStatus('Usa immagini PNG, JPEG o WebP');
         return;
       }
@@ -1348,6 +1351,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               input,
             );
             const cachedOcr = cacheSig ? localOcrCacheRef.current.get(cacheSig) : undefined;
+            if (cacheSig && cachedOcr) {
+              // Refresh insertion order for true LRU eviction
+              localOcrCacheRef.current.delete(cacheSig);
+              localOcrCacheRef.current.set(cacheSig, cachedOcr);
+            }
             try {
               const localRes = cachedOcr
                 ? {
@@ -1548,12 +1556,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         .catch((err: unknown) => {
           if (isStaleRequest()) return;
           const isAbort = err instanceof Error && err.name === 'AbortError';
+          const isExplicitCancel =
+            isAbort &&
+            err instanceof Error &&
+            /annullat|sostituit|interrott/i.test(err.message);
           const timeoutSec = Math.round(timeoutMs / 1000);
-          const msg = isAbort
-            ? `Timeout riconoscimento (${timeoutSec}s)`
-            : err instanceof Error
-              ? err.message
-              : 'Errore riconoscimento';
+          const msg = isExplicitCancel
+            ? 'Riconoscimento annullato'
+            : isAbort
+              ? `Timeout riconoscimento (${timeoutSec}s)`
+              : err instanceof Error
+                ? err.message
+                : 'Errore riconoscimento';
           onUpdateClusterPayload(clusterId, undefined, msg);
 
           if (latestAiRequestClusterIdRef.current === clusterId) {
@@ -1563,9 +1577,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             setContextStatus(
               hasPrevNote
                 ? `${msg} — nota precedente non aggiornata`
-                : isAbort
-                  ? 'Riconoscimento lento — tratto mantenuto'
-                  : `${msg} — tratto mantenuto`,
+                : isExplicitCancel
+                  ? null
+                  : isAbort
+                    ? 'Riconoscimento lento — tratto mantenuto'
+                    : `${msg} — tratto mantenuto`,
             );
           }
         })
@@ -1581,6 +1597,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   const handleStrengthChange = useCallback(
     (nextStrength: BeautifyStrength) => {
+      strengthRef.current = nextStrength;
       setStrength(nextStrength);
       const calMod = calligraphyModRef.current;
       if (!calMod) {
@@ -1737,6 +1754,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   useEffect(() => {
     if (docGeneration > 0) {
       abortInFlightAiAndResetQueue();
+      pendingStrokesCommitRef.current = null;
+      pendingNotesCommitRef.current = null;
       resizeSelectionRef.current = null;
       rotateSelectionRef.current = null;
       rotateNoteRef.current = null;
@@ -1819,31 +1838,62 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           setInkColor('#18181b');
         }
 
-        setStrokes((prev) =>
-          prev.map((s) => {
-            if (s.tool === 'highlighter') return s;
-            if (!willBeDark && s.color === '#f4f4f5') return { ...s, color: '#18181b' };
-            if (willBeDark && s.color === '#18181b') return { ...s, color: '#f4f4f5' };
-            if (!willBeDark && s.color === '#f59e0b') return { ...s, color: '#b45309' };
-            if (willBeDark && s.color === '#b45309') return { ...s, color: '#f59e0b' };
-            return s;
-          }),
-        );
-        setSmartNotes((prev) =>
-          prev.map((n) => {
-            if (!willBeDark && n.color === '#f4f4f5') return { ...n, color: '#18181b' };
-            if (willBeDark && n.color === '#18181b') return { ...n, color: '#f4f4f5' };
-            if (!willBeDark && (n.color === '#fbbf24' || n.color === '#f59e0b')) {
-              return { ...n, color: '#b45309' };
-            }
-            if (willBeDark && n.color === '#b45309') return { ...n, color: '#fbbf24' };
-            return n;
-          }),
-        );
+        const mapInkColor = (color: string, isNote: boolean): string => {
+          if (!willBeDark && color === '#f4f4f5') return '#18181b';
+          if (willBeDark && color === '#18181b') return '#f4f4f5';
+          if (!willBeDark && (color === '#f59e0b' || (isNote && color === '#fbbf24'))) {
+            return '#b45309';
+          }
+          if (willBeDark && color === '#b45309') return isNote ? '#fbbf24' : '#f59e0b';
+          return color;
+        };
+
+        const strokeColorChanges: Array<{ id: number; prevColor: string; nextColor: string }> = [];
+        for (const s of strokesRef.current) {
+          if (s.deleted || s.tool === 'highlighter') continue;
+          const mapped = mapInkColor(s.color, false);
+          if (mapped !== s.color) {
+            strokeColorChanges.push({ id: s.id, prevColor: s.color, nextColor: mapped });
+          }
+        }
+        const noteColorChanges: Array<{ id: number; prevColor: string; nextColor: string }> = [];
+        for (const n of smartNotesRef.current) {
+          const mapped = mapInkColor(n.color, true);
+          if (mapped !== n.color) {
+            noteColorChanges.push({ id: n.id, prevColor: n.color, nextColor: mapped });
+          }
+        }
+
+        if (strokeColorChanges.length > 0) {
+          const scMap = new Map(strokeColorChanges.map((c) => [c.id, c.nextColor]));
+          setStrokes((prev) =>
+            prev.map((s) => {
+              const c = scMap.get(s.id);
+              return c ? { ...s, color: c } : s;
+            }),
+          );
+        }
+        if (noteColorChanges.length > 0) {
+          const ncMap = new Map(noteColorChanges.map((c) => [c.id, c.nextColor]));
+          setSmartNotes((prev) =>
+            prev.map((n) => {
+              const c = ncMap.get(n.id);
+              return c ? { ...n, color: c } : n;
+            }),
+          );
+        }
+        historyRef.current.push({
+          type: 'theme_change',
+          prevBackground: background,
+          nextBackground: nextBg,
+          strokeColorChanges,
+          noteColorChanges,
+        });
+        setHistoryTick((t) => t + 1);
         markDirty();
       }
     },
-    [background, inkColor, setBackground, setSmartNotes, setStrokes],
+    [background, historyRef, inkColor, setBackground, setSmartNotes, setStrokes],
   );
 
   // Two-stage, Move & Eraser Undo / Redo
@@ -1960,6 +2010,34 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             : s,
         ),
       );
+    } else if (action.type === 'move_smart_note') {
+      setSmartNotes((prev) =>
+        prev.map((n) =>
+          n.id === action.id ? { ...n, x: action.prevX, y: action.prevY } : n,
+        ),
+      );
+      markDirty();
+    } else if (action.type === 'theme_change') {
+      setBackground(action.prevBackground);
+      if (action.strokeColorChanges.length > 0) {
+        const scMap = new Map(action.strokeColorChanges.map((c) => [c.id, c.prevColor]));
+        setStrokes((prev) =>
+          prev.map((s) => {
+            const c = scMap.get(s.id);
+            return c ? { ...s, color: c } : s;
+          }),
+        );
+      }
+      if (action.noteColorChanges.length > 0) {
+        const ncMap = new Map(action.noteColorChanges.map((c) => [c.id, c.prevColor]));
+        setSmartNotes((prev) =>
+          prev.map((n) => {
+            const c = ncMap.get(n.id);
+            return c ? { ...n, color: c } : n;
+          }),
+        );
+      }
+      markDirty();
     } else if (action.type === 'rotate_smart_note') {
       setSmartNotes((prev) =>
         prev.map((n) =>
@@ -2033,7 +2111,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       markDirty();
     }
     setHistoryTick((t) => t + 1);
-  }, [historyRef, setSmartNotes, setStrokes]);
+  }, [historyRef, setBackground, setSmartNotes, setStrokes]);
 
   const handleRedo = useCallback(() => {
     const action = historyRef.current.popRedo();
@@ -2142,6 +2220,34 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             : s,
         ),
       );
+    } else if (action.type === 'move_smart_note') {
+      setSmartNotes((prev) =>
+        prev.map((n) =>
+          n.id === action.id ? { ...n, x: action.nextX, y: action.nextY } : n,
+        ),
+      );
+      markDirty();
+    } else if (action.type === 'theme_change') {
+      setBackground(action.nextBackground);
+      if (action.strokeColorChanges.length > 0) {
+        const scMap = new Map(action.strokeColorChanges.map((c) => [c.id, c.nextColor]));
+        setStrokes((prev) =>
+          prev.map((s) => {
+            const c = scMap.get(s.id);
+            return c ? { ...s, color: c } : s;
+          }),
+        );
+      }
+      if (action.noteColorChanges.length > 0) {
+        const ncMap = new Map(action.noteColorChanges.map((c) => [c.id, c.nextColor]));
+        setSmartNotes((prev) =>
+          prev.map((n) => {
+            const c = ncMap.get(n.id);
+            return c ? { ...n, color: c } : n;
+          }),
+        );
+      }
+      markDirty();
     } else if (action.type === 'rotate_smart_note') {
       setSmartNotes((prev) =>
         prev.map((n) =>
@@ -2211,7 +2317,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       markDirty();
     }
     setHistoryTick((t) => t + 1);
-  }, [historyRef, setSmartNotes, setStrokes]);
+  }, [historyRef, setBackground, setSmartNotes, setStrokes]);
 
   const handleDeleteSelection = useCallback(() => {
     const ids = selectedIdsRef.current;
@@ -2708,8 +2814,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         return;
       }
       if (e.code === 'Space') {
-        e.preventDefault();
-        setIsSpaceDown(true);
+        const target = e.target;
+        const isInteractive =
+          target instanceof HTMLButtonElement ||
+          target instanceof HTMLAnchorElement ||
+          (target instanceof HTMLElement &&
+            (target.getAttribute('role') === 'button' ||
+              target.getAttribute('role') === 'radio' ||
+              target.getAttribute('role') === 'tab'));
+        if (!isInteractive) {
+          e.preventDefault();
+          setIsSpaceDown(true);
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
@@ -2719,6 +2835,26 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       ) {
         e.preventDefault();
         handleRedo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+        const allIds = strokesRef.current
+          .filter((s) => !s.deleted && s.displayPoints.length > 0)
+          .map((s) => s.id);
+        if (allIds.length > 0) {
+          e.preventDefault();
+          setTool('select');
+          setSelectedNoteId(null);
+          setSelectedIds(allIds);
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'x') {
+        if (handleCopySelection()) {
+          e.preventDefault();
+          if (selectedIdsRef.current.length > 0) {
+            handleDeleteSelection();
+          } else if (selectedNoteIdRef.current !== null) {
+            const targetNote = smartNotesRef.current.find((n) => n.id === selectedNoteIdRef.current);
+            if (targetNote) deleteSmartNote(targetNote);
+          }
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
         if (handleCopySelection()) e.preventDefault();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') {
@@ -2776,6 +2912,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     const onBlur = () => {
       setIsSpaceDown(false);
       if (
+        isDrawingRef.current ||
+        shapeDragRef.current ||
         isErasingRef.current ||
         rotateNoteRef.current ||
         rotateSelectionRef.current ||
@@ -4034,6 +4172,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           hitTestSmartNote(n, wx, wy, noteStyleRef.current, 6),
       );
       if (hitNote) {
+        flushPendingTransformsToReact();
         deleteSmartNote(hitNote);
       }
     }
@@ -4060,6 +4199,38 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         // Synthetic or automated pointer events may not have a capturable OS pointerId
       }
       if (touchPointersRef.current.size >= 2) {
+        // Commit any active single-pointer edit cleanly before switching to two-finger pinch
+        if (dragNoteRef.current) {
+          const dn = dragNoteRef.current;
+          const moved = smartNotesRef.current.find((n) => n.id === dn.noteId);
+          dragNoteRef.current = null;
+          flushPendingTransformsToReact();
+          if (
+            moved &&
+            Math.hypot(moved.x - dn.startNoteX, moved.y - dn.startNoteY) > 0.5
+          ) {
+            historyRef.current.push({
+              type: 'move_smart_note',
+              id: moved.id,
+              prevX: dn.startNoteX,
+              prevY: dn.startNoteY,
+              nextX: moved.x,
+              nextY: moved.y,
+            });
+            setHistoryTick((t) => t + 1);
+          }
+        } else if (
+          isDrawingRef.current ||
+          isErasingRef.current ||
+          shapeDragRef.current ||
+          moveSelectionRef.current ||
+          resizeSelectionRef.current ||
+          rotateSelectionRef.current ||
+          rotateNoteRef.current
+        ) {
+          finishStrokeRef.current?.();
+          flushPendingTransformsToReact();
+        }
         const pts = Array.from(touchPointersRef.current.values());
         pinchStateRef.current = computePinchSnapshot(pts[0], pts[1]);
         isDrawingRef.current = false;
@@ -4681,7 +4852,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
     // Hold Shift while highlighting to snap to a ruler-straight horizontal or vertical line
     if (
-      (e.shiftKey || hlShiftStartRef.current) &&
+      (e.shiftKey || hlShiftStartRef.current || hlSnappedRef.current) &&
       toolRef.current === 'highlighter' &&
       activeRawPointsRef.current.length > 0
     ) {
@@ -5216,7 +5387,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
     const factor = e.deltaY < 0 ? 1.09 : 0.92;
     const prevZoom = zoomRef.current;
-    const nextZoom = Math.min(Math.max(prevZoom * factor, 0.3), 4);
+    const nextZoom = Math.min(Math.max(prevZoom * factor, MIN_PINCH_ZOOM), 4);
     const scale = nextZoom / prevZoom;
     const prevPan = panRef.current;
 
@@ -5247,11 +5418,23 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       maxY = Math.max(maxY, by1);
     }
     for (const n of smartNotesRef.current) {
-      const b = estimateSmartNoteBounds(n, noteStyleRef.current);
+      const b = getRotatedSmartNoteWorldBounds(n, noteStyleRef.current);
       minX = Math.min(minX, b.minX);
       minY = Math.min(minY, b.minY);
       maxX = Math.max(maxX, b.maxX);
       maxY = Math.max(maxY, b.maxY);
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+      const bgImg = bgImageElRef.current;
+      if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
+        const fitScale = Math.min(920 / bgImg.naturalWidth, 680 / bgImg.naturalHeight, 1.5);
+        const halfW = bgImg.naturalWidth * fitScale * 0.5;
+        const halfH = bgImg.naturalHeight * fitScale * 0.5;
+        minX = -halfW;
+        maxX = halfW;
+        minY = -halfH;
+        maxY = halfH;
+      }
     }
     if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
       setZoom(1);
@@ -5833,6 +6016,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   pinchStateRef.current = null;
                 }
               }
+              const completedDragNote = dragNoteRef.current;
               dragNoteRef.current = null;
               activeGuidesRef.current = null;
               syncCustomCursor(ev.clientX, ev.clientY, ev.pointerType, false, 0.5, true);
@@ -5840,6 +6024,26 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 flushCameraToReact();
               }
               flushPendingTransformsToReact();
+              if (completedDragNote) {
+                const movedNote = smartNotesRef.current.find((n) => n.id === completedDragNote.noteId);
+                if (
+                  movedNote &&
+                  Math.hypot(
+                    movedNote.x - completedDragNote.startNoteX,
+                    movedNote.y - completedDragNote.startNoteY,
+                  ) > 0.5
+                ) {
+                  historyRef.current.push({
+                    type: 'move_smart_note',
+                    id: movedNote.id,
+                    prevX: completedDragNote.startNoteX,
+                    prevY: completedDragNote.startNoteY,
+                    nextX: movedNote.x,
+                    nextY: movedNote.y,
+                  });
+                  setHistoryTick((t) => t + 1);
+                }
+              }
               if (!wasPinching) {
                 finishStroke(ev);
               } else {
@@ -5860,6 +6064,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                   pinchStateRef.current = null;
                 }
               }
+              const cancelledDragNote = dragNoteRef.current;
               dragNoteRef.current = null;
               activeGuidesRef.current = null;
               syncCustomCursor(null, null, ev.pointerType, false, 0.5, false);
@@ -5867,6 +6072,26 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 flushCameraToReact();
               }
               flushPendingTransformsToReact();
+              if (cancelledDragNote) {
+                const movedNote = smartNotesRef.current.find((n) => n.id === cancelledDragNote.noteId);
+                if (
+                  movedNote &&
+                  Math.hypot(
+                    movedNote.x - cancelledDragNote.startNoteX,
+                    movedNote.y - cancelledDragNote.startNoteY,
+                  ) > 0.5
+                ) {
+                  historyRef.current.push({
+                    type: 'move_smart_note',
+                    id: movedNote.id,
+                    prevX: cancelledDragNote.startNoteX,
+                    prevY: cancelledDragNote.startNoteY,
+                    nextX: movedNote.x,
+                    nextY: movedNote.y,
+                  });
+                  setHistoryTick((t) => t + 1);
+                }
+              }
               if (!wasPinching) {
                 finishStroke(ev);
               } else {
@@ -5910,7 +6135,9 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 for (const sid of dotIdsToDrop) {
                   pendingClustersRef.current.delete(sid);
                 }
-                setStrokes((prev) => prev.filter((s) => !dotIdsToDrop.has(s.id)));
+                setStrokes((prev) =>
+                  prev.map((s) => (dotIdsToDrop.has(s.id) ? { ...s, deleted: true } : s)),
+                );
                 markDirty();
               }
 
@@ -6241,7 +6468,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               <div
                 className={`pointer-events-none absolute ${
                   showMobilePill
-                    ? 'bottom-16 left-3 right-3 flex sm:bottom-3 sm:left-4 sm:right-72'
+                    ? `${hasSelectionDock ? 'bottom-[152px]' : 'bottom-16'} left-3 right-3 flex sm:bottom-3 sm:left-4 sm:right-72`
                     : 'hidden sm:flex bottom-3 left-4 right-72'
                 } items-center gap-2 whitespace-nowrap text-xs tabular-nums ${
                   editingWord ? 'flex-wrap overflow-visible' : 'overflow-hidden'
@@ -6325,6 +6552,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                               ...(prevNote.eraseMarks ? { prevEraseMarks: prevNote.eraseMarks } : {}),
                             });
                             setHistoryTick((t) => t + 1);
+                          } else if (!prevNote) {
+                            const created = smartNotesRef.current.find(
+                              (n) => n.clusterId === cid && n.sourceStrokeIds.length > 0,
+                            );
+                            if (created) {
+                              historyRef.current.push({
+                                type: 'add_smart_note',
+                                note: created,
+                              });
+                              setHistoryTick((t) => t + 1);
+                            }
                           }
                         }
                         markDirty();
@@ -6605,7 +6843,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 type="button"
                 aria-label="Riduci zoom"
                 title="Riduci zoom"
-                onClick={() => setZoom((z) => Math.max(0.25, Number((z / 1.15).toFixed(2))))}
+                onClick={() => {
+                  const prevZ = zoomRef.current;
+                  const nextZ = Math.max(MIN_PINCH_ZOOM, Number((prevZ / 1.15).toFixed(2)));
+                  const scale = nextZ / prevZ;
+                  setZoom(nextZ);
+                  setPan((p) => ({ x: p.x * scale, y: p.y * scale }));
+                }}
                 className={`p-1.5 sm:p-1 rounded-lg sm:rounded-md transition-colors cursor-pointer ${
                   background === 'dark'
                     ? 'hover:text-white hover:bg-neutral-800'
@@ -6634,7 +6878,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                 type="button"
                 aria-label="Aumenta zoom"
                 title="Aumenta zoom"
-                onClick={() => setZoom((z) => Math.min(4, Number((z * 1.15).toFixed(2))))}
+                onClick={() => {
+                  const prevZ = zoomRef.current;
+                  const nextZ = Math.min(4, Number((prevZ * 1.15).toFixed(2)));
+                  const scale = nextZ / prevZ;
+                  setZoom(nextZ);
+                  setPan((p) => ({ x: p.x * scale, y: p.y * scale }));
+                }}
                 className={`p-1.5 sm:p-1 rounded-lg sm:rounded-md transition-colors cursor-pointer ${
                   background === 'dark'
                     ? 'hover:text-white hover:bg-neutral-800'

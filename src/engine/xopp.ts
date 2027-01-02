@@ -119,6 +119,160 @@ function resolveBgAttrs(bg: CanvasBackground): { bgStyle: string; bgColor: strin
   return { bgStyle: 'plain', bgColor: '#ffffffff' };
 }
 
+function decodeB64Prefix(b64: string, maxBytes: number): Uint8Array | null {
+  if (typeof atob !== 'function') return null;
+  const maxChars = Math.min(b64.length, Math.ceil(maxBytes / 3) * 4);
+  const alignedLen = maxChars - (maxChars % 4);
+  if (alignedLen < 4) return null;
+  try {
+    const bin = atob(b64.slice(0, alignedLen));
+    const out = new Uint8Array(Math.min(bin.length, maxBytes));
+    for (let i = 0; i < out.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function readImageDimensionsFromB64(
+  mime: 'image/png' | 'image/jpeg' | 'image/webp',
+  b64: string,
+): { width: number; height: number } | null {
+  const maxBytes = mime === 'image/jpeg' ? 65536 : 64;
+  const bytes = decodeB64Prefix(b64, maxBytes);
+  if (!bytes) return null;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  if (mime === 'image/png') {
+    if (bytes.length < 24) return null;
+    if (bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) return null;
+    const width = dv.getUint32(16, false);
+    const height = dv.getUint32(20, false);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  if (mime === 'image/jpeg') {
+    if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+    let offset = 2;
+    while (offset + 9 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+      if (offset >= bytes.length) break;
+      const marker = bytes[offset++];
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (offset + 2 > bytes.length) break;
+      const segLen = dv.getUint16(offset, false);
+      if (segLen < 2) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 7 <= bytes.length) {
+        const height = dv.getUint16(offset + 3, false);
+        const width = dv.getUint16(offset + 5, false);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      offset += segLen;
+    }
+    return null;
+  }
+
+  // WebP
+  if (bytes.length < 30) return null;
+  const isRiff =
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  if (!isRiff) return null;
+  const fourcc = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+  if (fourcc === 'VP8X') {
+    const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+    const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (fourcc === 'VP8L' && bytes[20] === 0x2f) {
+    const b0 = bytes[21];
+    const b1 = bytes[22];
+    const b2 = bytes[23];
+    const b3 = bytes[24];
+    const width = 1 + (((b1 & 0x3f) << 8) | b0);
+    const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (fourcc === 'VP8 ' && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+    const width = dv.getUint16(26, true) & 0x3fff;
+    const height = dv.getUint16(28, true) & 0x3fff;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  return null;
+}
+
+function validateBackgroundImageForXopp(backgroundImage?: string): {
+  b64: string;
+  worldRect: ImportedImageBounds | null;
+} | null {
+  if (!backgroundImage) return null;
+  const marker = ';base64,';
+  const b64Idx = backgroundImage.indexOf(marker);
+  if (b64Idx === -1) return null;
+  let mime: 'image/png' | 'image/jpeg' | 'image/webp' | null = null;
+  if (backgroundImage.startsWith('data:image/png;base64,')) mime = 'image/png';
+  else if (backgroundImage.startsWith('data:image/jpeg;base64,')) mime = 'image/jpeg';
+  else if (backgroundImage.startsWith('data:image/webp;base64,')) mime = 'image/webp';
+  if (!mime) return null;
+
+  const rawB64 = backgroundImage.slice(b64Idx + marker.length);
+  let valid = rawB64.length > 0;
+  const chunks: string[] = [];
+  let segStart = 0;
+  for (let i = 0; i < rawB64.length; i++) {
+    const c = rawB64.charCodeAt(i);
+    const isWs = c === 32 || c === 10 || c === 13 || c === 9;
+    if (isWs) {
+      if (i > segStart) chunks.push(rawB64.slice(segStart, i));
+      segStart = i + 1;
+      continue;
+    }
+    const isB64 =
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 43 ||
+      c === 47 ||
+      c === 61;
+    if (!isB64) {
+      valid = false;
+      break;
+    }
+  }
+  if (!valid) return null;
+  if (segStart < rawB64.length) chunks.push(rawB64.slice(segStart));
+  const b64 = chunks.length === 1 ? chunks[0] : chunks.join('');
+  if (b64.length === 0) return null;
+
+  const dims = readImageDimensionsFromB64(mime, b64);
+  if (!dims) return { b64, worldRect: null };
+  const safeW = Math.max(1, dims.width);
+  const safeH = Math.max(1, dims.height);
+  const fitScale = Math.min(920 / safeW, 680 / safeH, 1.5);
+  const drawW = safeW * fitScale;
+  const drawH = safeH * fitScale;
+  return {
+    b64,
+    worldRect: {
+      left: -drawW * 0.5,
+      top: -drawH * 0.5,
+      right: drawW * 0.5,
+      bottom: drawH * 0.5,
+    },
+  };
+}
+
 function buildXoppPageXml(
   strokes: readonly CanvasStroke[],
   bg: CanvasBackground,
@@ -156,10 +310,20 @@ function buildXoppPageXml(
       ),
   );
 
+  const bgValidated = validateBackgroundImageForXopp(backgroundImage);
+
   let minX = 0;
   let minY = 0;
   let maxX = 595.276;
   let maxY = 841.89;
+
+  if (bgValidated?.worldRect) {
+    const r = bgValidated.worldRect;
+    if (r.left < minX) minX = r.left;
+    if (r.top < minY) minY = r.top;
+    if (r.right > maxX) maxX = r.right;
+    if (r.bottom > maxY) maxY = r.bottom;
+  }
 
   for (const s of active) {
     for (const p of s.displayPoints) {
@@ -188,48 +352,20 @@ function buildXoppPageXml(
     '<layer>',
   ];
 
-  if (backgroundImage) {
-    const marker = ';base64,';
-    const b64Idx = backgroundImage.indexOf(marker);
-    if (
-      b64Idx !== -1 &&
-      (backgroundImage.startsWith('data:image/png;base64,') ||
-        backgroundImage.startsWith('data:image/jpeg;base64,') ||
-        backgroundImage.startsWith('data:image/webp;base64,'))
-    ) {
-      const rawB64 = backgroundImage.slice(b64Idx + marker.length);
-      let valid = rawB64.length > 0;
-      const chunks: string[] = [];
-      let segStart = 0;
-      for (let i = 0; i < rawB64.length; i++) {
-        const c = rawB64.charCodeAt(i);
-        const isWs = c === 32 || c === 10 || c === 13 || c === 9;
-        if (isWs) {
-          if (i > segStart) chunks.push(rawB64.slice(segStart, i));
-          segStart = i + 1;
-          continue;
-        }
-        const isB64 =
-          (c >= 65 && c <= 90) ||
-          (c >= 97 && c <= 122) ||
-          (c >= 48 && c <= 57) ||
-          c === 43 ||
-          c === 47 ||
-          c === 61;
-        if (!isB64) {
-          valid = false;
-          break;
-        }
-      }
-      if (valid) {
-        if (segStart < rawB64.length) chunks.push(rawB64.slice(segStart));
-        const b64 = chunks.length === 1 ? chunks[0] : chunks.join('');
-        if (b64.length > 0) {
-          lines.push(
-            `<image left="0" top="0" right="${pageW.toFixed(2)}" bottom="${pageH.toFixed(2)}">${b64}</image>`,
-          );
-        }
-      }
+  if (bgValidated) {
+    if (bgValidated.worldRect) {
+      const r = bgValidated.worldRect;
+      const left = (r.left - minX).toFixed(2);
+      const top = (r.top - minY).toFixed(2);
+      const right = (r.right - minX).toFixed(2);
+      const bottom = (r.bottom - minY).toFixed(2);
+      lines.push(
+        `<image left="${left}" top="${top}" right="${right}" bottom="${bottom}">${bgValidated.b64}</image>`,
+      );
+    } else {
+      lines.push(
+        `<image left="0" top="0" right="${pageW.toFixed(2)}" bottom="${pageH.toFixed(2)}">${bgValidated.b64}</image>`,
+      );
     }
   }
 
@@ -275,6 +411,11 @@ function buildXoppPageXml(
       Number.isFinite(n.angleRad) && Math.abs(n.angleRad) >= 0.005
         ? ` angle="${n.angleRad.toFixed(4)}"`
         : '';
+    if (n.eraseMarks && n.eraseMarks.length > 0) {
+      lines.push(
+        `<!-- Warning: ${n.eraseMarks.length} erase mark(s) on this note are not preserved in Xournal++ text -->`,
+      );
+    }
     lines.push(
       `<text font="Sans" size="${size.toFixed(1)}" x="${tx}" y="${ty}" color="${rgba}"${angleAttr}>${escapeXml(n.text)}</text>`,
     );
@@ -529,10 +670,25 @@ function centerPageContent(
     }
   }
   for (const n of smartNotes) {
-    if (n.x < minX) minX = n.x;
-    if (n.y < minY) minY = n.y;
-    if (n.x > maxX) maxX = n.x;
-    if (n.y > maxY) maxY = n.y;
+    if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
+    const estW = Math.max(n.fontSize * 0.58 * Math.min(n.text.length, 48), Math.min(n.maxWidth || 0, 1200));
+    const estH = Math.max(n.fontSize * 1.15, 16);
+    const cos = Math.cos(n.angleRad || 0);
+    const sin = Math.sin(n.angleRad || 0);
+    const corners: Array<[number, number]> = [
+      [0, -estH * 0.85],
+      [estW, -estH * 0.85],
+      [0, estH * 0.25],
+      [estW, estH * 0.25],
+    ];
+    for (const [lx, ly] of corners) {
+      const wx = n.x + lx * cos - ly * sin;
+      const wy = n.y + lx * sin + ly * cos;
+      if (wx < minX) minX = wx;
+      if (wy < minY) minY = wy;
+      if (wx > maxX) maxX = wx;
+      if (wy > maxY) maxY = wy;
+    }
   }
   if (imageBounds) {
     if (imageBounds.left < minX) minX = imageBounds.left;
@@ -556,6 +712,12 @@ function centerPageContent(
   for (const n of smartNotes) {
     n.x -= cx;
     n.y -= cy;
+  }
+  if (imageBounds) {
+    imageBounds.left -= cx;
+    imageBounds.right -= cx;
+    imageBounds.top -= cy;
+    imageBounds.bottom -= cy;
   }
 }
 
@@ -660,7 +822,7 @@ function parseXoppXml(xml: string, startStrokeId = 100): ImportedXoppDocument {
       if (/^#[0-9a-f]{8}$/.test(trimmedColor)) {
         const alphaByte = Number.parseInt(trimmedColor.slice(7, 9), 16);
         if (Number.isFinite(alphaByte)) {
-          importedOpacity = Math.max(0.18, Math.min(0.65, Number((alphaByte / 255).toFixed(2))));
+          importedOpacity = Math.max(0.18, Math.min(0.95, Number((alphaByte / 255).toFixed(2))));
         }
       }
     }

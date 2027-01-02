@@ -41,9 +41,9 @@ const SUBSCRIPT_MAP: Readonly<Record<string, string>> = {
 const SYMBOL_COMMANDS: ReadonlyArray<[RegExp, string]> = [
   [/\\times(?![a-zA-Z])/g, '×'],
   [/\\cdot(?![a-zA-Z])/g, '·'],
-  [/\\div/g, '÷'],
-  [/\\pm/g, '±'],
-  [/\\mp/g, '∓'],
+  [/\\div(?![a-zA-Z])/g, '÷'],
+  [/\\pm(?![a-zA-Z])/g, '±'],
+  [/\\mp(?![a-zA-Z])/g, '∓'],
   [/\\(?:neq|ne)(?![a-zA-Z])/g, '≠'],
   [/\\(?:leq|le)(?![a-zA-Z])/g, '≤'],
   [/\\(?:geq|ge)(?![a-zA-Z])/g, '≥'],
@@ -126,7 +126,7 @@ function replaceCommandWithTwoGroups(
   let out = src;
   let searchFrom = 0;
   let guard = 0;
-  while (guard++ < 16) {
+  while (guard++ < 32) {
     const idx = findCommandIndex(out, command, searchFrom);
     if (idx < 0) break;
     let cursor = idx + command.length;
@@ -158,7 +158,7 @@ function replaceCommandWithOneGroup(
   let out = src;
   let searchFrom = 0;
   let guard = 0;
-  while (guard++ < 20) {
+  while (guard++ < 40) {
     const idx = findCommandIndex(out, command, searchFrom);
     if (idx < 0) break;
     let cursor = idx + command.length;
@@ -202,7 +202,7 @@ function replaceSqrtWithOptionalRoot(src: string, depth: number): string {
   let out = src;
   let searchFrom = 0;
   let guard = 0;
-  while (guard++ < 16) {
+  while (guard++ < 32) {
     const idx = findCommandIndex(out, '\\sqrt', searchFrom);
     if (idx < 0) break;
     let cursor = idx + 5;
@@ -251,12 +251,18 @@ export function latexToReadableMath(raw: string, depth = 0): string {
   let s = raw.trim();
   if (!s) return '';
 
-  // Strip surrounding math delimiters ($...$, $$...$$, \(...\), \[...\], incl. doubled \[ from TexTeller3)
+  // Strip outer math delimiters only when they wrap the ENTIRE string cleanly
+  if (s.startsWith('$$') && s.endsWith('$$') && s.length >= 4 && s.indexOf('$$', 2) === s.length - 2) {
+    s = s.slice(2, -2);
+  } else if (s.startsWith('$') && s.endsWith('$') && s.length >= 2 && s.indexOf('$', 1) === s.length - 1) {
+    s = s.slice(1, -1);
+  } else if (s.startsWith('\\(') && s.endsWith('\\)') && s.length >= 4 && s.indexOf('\\)', 2) === s.length - 2) {
+    s = s.slice(2, -2);
+  } else if (/^(?:\\\[)+\s*([\s\S]*?)\s*(?:\\\])+$/.test(s)) {
+    const inner = s.replace(/^(?:\\\[)+\s*/, '').replace(/\s*(?:\\\])+$/, '');
+    if (!inner.includes('\\]')) s = inner;
+  }
   s = s
-    .replace(/^\$\$([\s\S]*?)\$\$$/, '$1')
-    .replace(/^\$([\s\S]*?)\$$/, '$1')
-    .replace(/^\\\(([\s\S]*?)\\\)$/, '$1')
-    .replace(/^(?:\\\[)+\s*([\s\S]*?)\s*(?:\\\])+$/, '$1')
     .replace(/\\(?:left|right|displaystyle|textstyle|quad|qquad)(?![a-zA-Z])/g, ' ')
     .replace(/\\[,;:!]/g, ' ');
 
@@ -341,15 +347,22 @@ export function latexToReadableMath(raw: string, depth = 0): string {
         if (/[eE]/.test(prev) && /\d/.test(beforePrev) && /\d/.test(next)) {
           return match;
         }
-        const leftWord = full.slice(Math.max(0, offset - 12), offset + 1).match(/[a-zA-Z]+$/)?.[0] ?? '';
-        const rightWord = full.slice(offset + match.length).match(/^[a-zA-Z]+/)?.[0] ?? '';
+        const leftWord =
+          full.slice(Math.max(0, offset - 12), offset + 1).match(/\p{L}+$/u)?.[0] ?? '';
+        const rightWord = full.slice(offset + match.length).match(/^\p{L}+/u)?.[0] ?? '';
         if (leftWord.length >= 2 && rightWord.length >= 2) {
           return match;
         }
       }
       return `${prev} - `;
     })
-    .replace(/\s*\/\s*/g, '/')
+    .replace(/(\S)\s*\/\s*(\S)/g, (match, left: string, right: string) => {
+      // Preserve spaced prose slashes like "e / o" or "km / h" when already surrounded by spaces
+      if (/\s/.test(match) && /[a-zA-ZàèéìòùÀÈÉÌÒÙ]/.test(left) && /[a-zA-ZàèéìòùÀÈÉÌÒÙ]/.test(right)) {
+        return `${left} / ${right}`;
+      }
+      return `${left}/${right}`;
+    })
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -366,8 +379,8 @@ const LAYOUT_MARKER_RE = /<\/?(?:figure|figcaption|table|thead|tbody|tr|td|th|di
 const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\([^)]*\)/g;
 const PURE_NOISE_RE = /^[\s|_—–/\\.,:;'"`~^*#<>()[\]{}-]+$/;
 const REPEATED_CHAR_LOOP_RE = /([^0-9.\-_=*])\1{8,}/;
-const REPEATED_WORD_LOOP_RE = /\b(\w{2,16})(?:[\s,.;:]+?\1){4,}\b/i;
-const REPEATED_PHRASE_LOOP_RE = /\b(\w+\s+\w+(?:\s+\w+)?)(?:[\s,.;:]+?\1){3,}\b/i;
+const REPEATED_WORD_LOOP_RE = /(?<!\p{L})(\p{L}{2,16})(?:[\s,.;:]+?\1){4,}(?!\p{L})/iu;
+const REPEATED_PHRASE_LOOP_RE = /(?<!\p{L})(\p{L}+\s+\p{L}+(?:\s+\p{L}+)?)(?:[\s,.;:]+?\1){3,}(?!\p{L})/iu;
 const VLM_CAPTION_HALLUCINATION_RE =
   /(?:(?:^|<figure[^>]*>|\n)\s*type\s*:\s*(?:other|image|figure|illustration|drawing|sketch|logo|icon|chart|diagram|photo|hand|object)\b|^(?:the|this)\s+image\s+(?:shows|depicts|contains|displays|features|is)\b|^it\s+appears\s+to\s+be\b|\blikely\s+a\s+(?:hand|drawing|sketch|symbol|logo|doodle)\b|\bstylized\s+(?:hand|figure|drawing|logo|icon)\b|^description\s*:\s*(?:the|this|a|an)\b|^no\s+(?:readable\s+)?text\s+(?:found|detected|present|visible)\.?$|^i(?:\s+am|'m)\s+sorry\b|^i\s+cannot\s+(?:read|transcribe|see|identify)\b|^non\s+c['’]è\s+testo\b|^impossibile\s+leggere\b)/i;
 

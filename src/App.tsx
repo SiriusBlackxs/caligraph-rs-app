@@ -67,6 +67,7 @@ function readTabFromHash(): ActiveTab {
 
 const LEGACY_STORAGE_KEY = 'caligraph_rs_notebook_v1';
 const STORAGE_KEY_V2 = 'caligraph_rs_notebooks_v2';
+const STORAGE_KEY_V2_FALLBACK_TS = 'caligraph_rs_notebooks_v2_fallback_ts';
 
 interface NoticeState {
   message: string;
@@ -279,7 +280,9 @@ export default function App() {
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const exportTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pdfImportingRef = useRef<boolean>(false);
+  const xoppImportingRef = useRef<boolean>(false);
   const xoppBusyRef = useRef<boolean>(false);
+  const skipNextAutosaveRef = useRef<boolean>(false);
   const quotaWarnedRef = useRef<boolean>(false);
   const idbReadyRef = useRef<boolean>(false);
   const userEditedBeforeIdbRef = useRef<boolean>(false);
@@ -407,7 +410,26 @@ export default function App() {
         });
         return;
       }
-      const restored = res.data ? parseSavedLibraryPayload(res.data) : null;
+      const restoredIdb = res.data ? parseSavedLibraryPayload(res.data) : null;
+      let restored = restoredIdb;
+      let usingNewerFallback = false;
+      try {
+        const fallbackTsRaw = window.localStorage.getItem(STORAGE_KEY_V2_FALLBACK_TS);
+        const fallbackTs = fallbackTsRaw ? Number(fallbackTsRaw) : 0;
+        const rawFallback = window.localStorage.getItem(STORAGE_KEY_V2);
+        if (Number.isFinite(fallbackTs) && fallbackTs > 0 && rawFallback) {
+          const parsedFallback = parseSavedLibraryPayload(JSON.parse(rawFallback));
+          const maxIdbUpdatedAt = restoredIdb
+            ? restoredIdb.notebooks.reduce((m, nb) => Math.max(m, nb.updatedAt || 0), 0)
+            : 0;
+          if (parsedFallback && fallbackTs > maxIdbUpdatedAt) {
+            restored = parsedFallback;
+            usingNewerFallback = true;
+          }
+        }
+      } catch {
+        // Ignore private-mode storage read errors
+      }
       if (restored && userEditedBeforeIdbRef.current) {
         // Never overwrite an existing IndexedDB library with an early pre-hydration edit
         showNotice('Quaderni locali caricati in ritardo: ricarica la pagina per ripristinarli senza sovrascriverli', {
@@ -419,7 +441,11 @@ export default function App() {
       if (restored) {
         resetAllHistories();
         pageHistoriesRef.current.set(restored.activePageId, historyRef.current);
-        seedSelectiveSaveCache(saveCacheRef.current, restored.notebooks);
+        if (!usingNewerFallback) {
+          seedSelectiveSaveCache(saveCacheRef.current, restored.notebooks);
+        } else {
+          invalidateSelectiveSaveCache(saveCacheRef.current);
+        }
         setNotebooks(restored.notebooks);
         setActiveNotebookId(restored.activeNotebookId);
         setActivePageId(restored.activePageId);
@@ -427,14 +453,27 @@ export default function App() {
         setSettleDelayMs(restored.settleDelayMs);
         setAiPayloads([]);
         setDocGeneration((g) => g + 1);
-        if (res.missingPageIds && res.missingPageIds.length > 0) {
+        if (usingNewerFallback) {
+          showNotice(
+            'Ripristinate le ultime modifiche dal salvataggio temporaneo locale (eventuali sfondi PDF potrebbero mancare).',
+            { level: 'error', persistent: true },
+          );
+        } else if (res.missingPageIds && res.missingPageIds.length > 0) {
           showNotice(
             `${res.missingPageIds.length === 1 ? '1 pagina aveva' : `${res.missingPageIds.length} pagine avevano`} tratti mancanti nell’archivio locale ed è stata aperta vuota. Controlla o esporta un backup.`,
+            { level: 'error', persistent: true },
+          );
+        } else if (res.missingBgPageIds && res.missingBgPageIds.length > 0) {
+          showNotice(
+            `${res.missingBgPageIds.length === 1 ? '1 immagine di sfondo mancava' : `${res.missingBgPageIds.length} immagini di sfondo mancavano`} nell’archivio locale. Verifica o ripristina un backup.`,
             { level: 'error', persistent: true },
           );
         }
       }
       idbReadyRef.current = true;
+      if (usingNewerFallback && restored) {
+        saveSchedulerRef.current?.schedule(restored);
+      }
       if (!restored && !userEditedBeforeIdbRef.current) {
         void import('./engine/sampleData').then(({ createDemoStrokes }) => {
           if (cancelled || userEditedBeforeIdbRef.current) return;
@@ -466,66 +505,92 @@ export default function App() {
     null,
   );
   if (!saveSchedulerRef.current) {
-    saveSchedulerRef.current = createSaveScheduler<SavedLibraryV2>((persisted) => {
-      if (!idbReadyRef.current) return Promise.resolve(true);
-      return saveLibrarySelectiveToIdb(persisted, saveCacheRef.current).then((ok) => {
-        if (ok) {
-          quotaWarnedRef.current = false;
-          try {
-            window.localStorage.removeItem(STORAGE_KEY_V2);
-          } catch {
-            // Ignore private-mode storage removal errors
-          }
-          return true;
-        }
-        try {
-          // Omit backgroundImage in localStorage fallback to avoid blowing the ~5 MB quota
-          const droppedBg = persisted.notebooks.some((nb) =>
-            nb.pages.some((pg) => Boolean(pg.backgroundImage)),
-          );
-          const compact: SavedLibraryV2 = {
-            ...persisted,
-            notebooks: persisted.notebooks.map((nb) => ({
-              ...nb,
-              pages: nb.pages.map((pg) => {
-                const { backgroundImage: _bg, ...rest } = pg;
-                return {
-                  ...rest,
-                  strokes: pg.strokes.some((s) => s.deleted)
-                    ? pg.strokes.filter((s) => !s.deleted)
-                    : pg.strokes,
-                };
-              }),
-            })),
-          };
-          window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(compact));
-          if (droppedBg && !quotaWarnedRef.current) {
-            quotaWarnedRef.current = true;
-            showNotice(
-              'Archivio locale non disponibile: tratti salvati temporaneamente, ma immagini e PDF di sfondo non vengono salvati. Usa Backup JSON.',
-              { level: 'error', persistent: true },
-            );
-          } else if (!droppedBg) {
+    saveSchedulerRef.current = createSaveScheduler<SavedLibraryV2>(
+      (persisted) => {
+        if (!idbReadyRef.current) return Promise.resolve(true);
+        return saveLibrarySelectiveToIdb(persisted, saveCacheRef.current).then((ok) => {
+          if (ok) {
             quotaWarnedRef.current = false;
+            try {
+              window.localStorage.removeItem(STORAGE_KEY_V2);
+              window.localStorage.removeItem(STORAGE_KEY_V2_FALLBACK_TS);
+            } catch {
+              // Ignore private-mode storage removal errors
+            }
+            return true;
           }
-          return true;
-        } catch {
-          if (!quotaWarnedRef.current) {
-            quotaWarnedRef.current = true;
-            showNotice('Spazio locale pieno: usa Backup JSON per salvare i quaderni', {
-              level: 'error',
-              persistent: true,
-            });
+          try {
+            // Omit backgroundImage in localStorage fallback to avoid blowing the ~5 MB quota
+            const droppedBg = persisted.notebooks.some((nb) =>
+              nb.pages.some((pg) => Boolean(pg.backgroundImage)),
+            );
+            const fallbackTs = Math.max(
+              Date.now(),
+              ...persisted.notebooks.map((nb) => nb.updatedAt || 0),
+            );
+            const compact: SavedLibraryV2 = {
+              ...persisted,
+              notebooks: persisted.notebooks.map((nb) => ({
+                ...nb,
+                pages: nb.pages.map((pg) => {
+                  const { backgroundImage: _bg, ...rest } = pg;
+                  return {
+                    ...rest,
+                    strokes: pg.strokes.some((s) => s.deleted)
+                      ? pg.strokes.filter((s) => !s.deleted)
+                      : pg.strokes,
+                  };
+                }),
+              })),
+            };
+            window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(compact));
+            window.localStorage.setItem(STORAGE_KEY_V2_FALLBACK_TS, String(fallbackTs));
+            if (droppedBg && !quotaWarnedRef.current) {
+              quotaWarnedRef.current = true;
+              showNotice(
+                'Archivio locale non disponibile: tratti salvati temporaneamente, ma immagini e PDF di sfondo non vengono salvati. Usa Backup JSON.',
+                { level: 'error', persistent: true },
+              );
+            } else if (!droppedBg) {
+              quotaWarnedRef.current = false;
+            }
+            return true;
+          } catch {
+            if (!quotaWarnedRef.current) {
+              quotaWarnedRef.current = true;
+              showNotice('Spazio locale pieno: usa Backup JSON per salvare i quaderni', {
+                level: 'error',
+                persistent: true,
+              });
+            }
+            return false;
           }
-          return false;
-        }
-      });
-    }, 350);
+        });
+      },
+      350,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        maxRetries: 5,
+        onRetryExhausted: () => {
+          showNotice(
+            'Salvataggio automatico non riuscito dopo più tentativi: esporta subito un Backup JSON per non perdere le modifiche.',
+            { level: 'error', persistent: true },
+          );
+        },
+      },
+    );
   }
 
   // Persist multi-notebook library selectively per page to IndexedDB (with safe localStorage fallback)
   useEffect(() => {
     if (!idbReadyRef.current) return;
+    if (skipNextAutosaveRef.current) {
+      skipNextAutosaveRef.current = false;
+      return;
+    }
     const persisted: SavedLibraryV2 = {
       activeNotebookId: activeNotebook.id,
       activePageId: activePage.id,
@@ -745,18 +810,30 @@ export default function App() {
 
   const handleDeleteNotebook = useCallback(
     (notebookId: string) => {
-      const currentList = notebooksRef.current;
-      if (currentList.length <= 1) return;
-      const targetNb = currentList.find((n) => n.id === notebookId);
-      if (!targetNb) return;
-      for (const pg of targetNb.pages) pageHistoriesRef.current.delete(pg.id);
+      let nextActiveNbId: string | null = null;
+      let nextActivePgId: string | null = null;
+      let deletedPageIds: string[] = [];
+      let didDelete = false;
+      setNotebooks((prev) => {
+        if (prev.length <= 1) return prev;
+        const targetNb = prev.find((n) => n.id === notebookId);
+        if (!targetNb) return prev;
+        didDelete = true;
+        deletedPageIds = targetNb.pages.map((pg) => pg.id);
+        const remaining = prev.filter((n) => n.id !== notebookId);
+        if (notebookId === activeNotebook.id) {
+          nextActiveNbId = remaining[0].id;
+          nextActivePgId = remaining[0].pages[0].id;
+        }
+        return remaining;
+      });
+      if (!didDelete) return;
+      for (const pgId of deletedPageIds) pageHistoriesRef.current.delete(pgId);
       markUserEdited();
-      const remaining = currentList.filter((n) => n.id !== notebookId);
-      setNotebooks(remaining);
-      if (notebookId === activeNotebook.id) {
-        switchHistoryToPage(remaining[0].pages[0].id);
-        setActiveNotebookId(remaining[0].id);
-        setActivePageId(remaining[0].pages[0].id);
+      if (nextActiveNbId && nextActivePgId) {
+        switchHistoryToPage(nextActivePgId);
+        setActiveNotebookId(nextActiveNbId);
+        setActivePageId(nextActivePgId);
         setDocGeneration((g) => g + 1);
       }
     },
@@ -806,28 +883,31 @@ export default function App() {
 
   const handleDeletePage = useCallback(
     (pageId: string) => {
-      const currentNb = notebooksRef.current.find((n) => n.id === activeNotebook.id) ?? activeNotebook;
-      if (currentNb.pages.length <= 1) return;
-      const curIdx = currentNb.pages.findIndex((p) => p.id === activePage.id);
-      const nextPages = currentNb.pages.filter((p) => p.id !== pageId);
-      if (nextPages.length === currentNb.pages.length) return;
+      let didDelete = false;
+      let nextActivePgId: string | null = null;
+      setNotebooks((prev) =>
+        prev.map((nb) => {
+          if (nb.id !== activeNotebook.id || nb.pages.length <= 1) return nb;
+          const curIdx = nb.pages.findIndex((p) => p.id === activePage.id);
+          const nextPages = nb.pages.filter((p) => p.id !== pageId);
+          if (nextPages.length === nb.pages.length) return nb;
+          didDelete = true;
+          if (pageId === activePage.id) {
+            nextActivePgId = nextPages[Math.min(Math.max(0, curIdx), nextPages.length - 1)].id;
+          }
+          return { ...nb, updatedAt: Date.now(), pages: nextPages };
+        }),
+      );
+      if (!didDelete) return;
       pageHistoriesRef.current.delete(pageId);
       markUserEdited();
-      setNotebooks((prev) =>
-        prev.map((nb) =>
-          nb.id === activeNotebook.id
-            ? { ...nb, updatedAt: Date.now(), pages: nextPages }
-            : nb,
-        ),
-      );
-      if (pageId === activePage.id) {
-        const nextId = nextPages[Math.min(Math.max(0, curIdx), nextPages.length - 1)].id;
-        switchHistoryToPage(nextId);
-        setActivePageId(nextId);
+      if (nextActivePgId) {
+        switchHistoryToPage(nextActivePgId);
+        setActivePageId(nextActivePgId);
         setDocGeneration((g) => g + 1);
       }
     },
-    [activeNotebook, activePage.id, markUserEdited, switchHistoryToPage],
+    [activeNotebook.id, activePage.id, markUserEdited, switchHistoryToPage],
   );
 
   const handleImportPdfFile = useCallback(
@@ -880,26 +960,35 @@ export default function App() {
           smartNotes: [],
           backgroundImage: pg.dataUrl,
         }));
-        switchHistoryToPage(pages[0].id);
         const title = sanitizeNotebookTitle(file.name.replace(/\.pdf$/i, ''), 'PDF annotato');
-        setNotebooks((prev) =>
-          prev.length >= MAX_NOTEBOOKS
-            ? prev
-            : [
-                ...prev,
-                {
-                  id: nbId,
-                  title,
-                  updatedAt: Date.now(),
-                  background: 'paper',
-                  mode: 'freehand',
-                  strength: 'weak',
-                  noteStyle: 'caveat',
-                  showOriginalInk: false,
-                  pages,
-                },
-              ],
-        );
+        let added = false;
+        setNotebooks((prev) => {
+          if (prev.length >= MAX_NOTEBOOKS) return prev;
+          added = true;
+          return [
+            ...prev,
+            {
+              id: nbId,
+              title,
+              updatedAt: Date.now(),
+              background: 'paper',
+              mode: 'freehand',
+              strength: 'weak',
+              noteStyle: 'caveat',
+              showOriginalInk: false,
+              pages,
+            },
+          ];
+        });
+        if (!added) {
+          showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+            level: 'error',
+            persistent: true,
+          });
+          return;
+        }
+        markUserEdited();
+        switchHistoryToPage(pages[0].id);
         setActiveNotebookId(nbId);
         setActivePageId(pages[0].id);
         setDocGeneration((g) => g + 1);
@@ -949,7 +1038,11 @@ export default function App() {
 
   const handleImportXoppFile = useCallback(
     async (file: File) => {
-      if (notebooks.length >= MAX_NOTEBOOKS) {
+      if (xoppImportingRef.current) {
+        showNotice('Importazione .xopp già in corso…');
+        return;
+      }
+      if (notebooksRef.current.length >= MAX_NOTEBOOKS) {
         showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
           level: 'error',
           persistent: true,
@@ -960,6 +1053,7 @@ export default function App() {
         showNotice('File .xopp troppo grande (limite 15 MB)', { level: 'error', persistent: true });
         return;
       }
+      xoppImportingRef.current = true;
       try {
         const [{ importXoppGzip }, buf] = await Promise.all([
           import('./engine/xopp'),
@@ -981,7 +1075,6 @@ export default function App() {
           });
           return;
         }
-        markUserEdited();
         const nbId = genSafeId('nb');
         const importedPages: NotebookPage[] = doc.pages.map((pg, idx) => ({
           id: genSafeId('pg'),
@@ -990,29 +1083,38 @@ export default function App() {
           smartNotes: pg.smartNotes,
           ...(pg.backgroundImage ? { backgroundImage: pg.backgroundImage } : {}),
         }));
-        switchHistoryToPage(importedPages[0].id);
         const importedTitle = sanitizeNotebookTitle(
           file.name.replace(/\.(xopp|xoj|xml)$/i, ''),
           'Importato',
         );
-        setNotebooks((prev) =>
-          prev.length >= MAX_NOTEBOOKS
-            ? prev
-            : [
-                ...prev,
-                {
-                  id: nbId,
-                  title: importedTitle,
-                  updatedAt: Date.now(),
-                  background: doc.background,
-                  mode: 'freehand',
-                  strength: 'weak',
-                  noteStyle: 'caveat',
-                  showOriginalInk: false,
-                  pages: importedPages,
-                },
-              ],
-        );
+        let added = false;
+        setNotebooks((prev) => {
+          if (prev.length >= MAX_NOTEBOOKS) return prev;
+          added = true;
+          return [
+            ...prev,
+            {
+              id: nbId,
+              title: importedTitle,
+              updatedAt: Date.now(),
+              background: doc.background,
+              mode: 'freehand',
+              strength: 'weak',
+              noteStyle: 'caveat',
+              showOriginalInk: false,
+              pages: importedPages,
+            },
+          ];
+        });
+        if (!added) {
+          showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
+            level: 'error',
+            persistent: true,
+          });
+          return;
+        }
+        markUserEdited();
+        switchHistoryToPage(importedPages[0].id);
         setActiveNotebookId(nbId);
         setActivePageId(importedPages[0].id);
         setAiPayloads([]);
@@ -1033,9 +1135,11 @@ export default function App() {
           level: 'error',
           persistent: true,
         });
+      } finally {
+        xoppImportingRef.current = false;
       }
     },
-    [markUserEdited, notebooks.length, showNotice, switchHistoryToPage],
+    [markUserEdited, setActiveTab, showNotice, switchHistoryToPage],
   );
 
   const handleExportXopp = useCallback(async () => {
@@ -1191,6 +1295,7 @@ export default function App() {
             return;
           }
           saveCacheRef.current = nextCache;
+          skipNextAutosaveRef.current = true;
         } else {
           // Explicit user restore before hydration finishes: allow saving the restored backup safely
           idbReadyRef.current = true;

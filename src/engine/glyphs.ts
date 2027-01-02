@@ -2434,13 +2434,14 @@ export function classifyStrokeCandidates(
   const diag = Math.hypot(w, h);
   if (diag < 5.5) return [];
 
-  // Baseline punctuation dot vs comma vs floating i-dot/accent
-  if (h < 12 && w < 15) {
-    if (maxY >= baselineY - 0.35 * xHeight) {
-      if (h >= 5 && h >= w * 1.15 && maxY >= baselineY - 0.12 * xHeight) {
+  // Baseline punctuation dot vs comma vs floating i-dot/accent (scaled to xHeight)
+  const refH = Math.max(xHeight, 10);
+  if (h < Math.max(8, refH * 0.48) && w < Math.max(10, refH * 0.6)) {
+    if (maxY >= baselineY - 0.35 * refH) {
+      if (h >= Math.max(3.5, refH * 0.2) && h >= w * 1.15 && maxY >= baselineY - 0.12 * refH) {
         return [{ glyph: ',', role: 'x_height', score: 0.12, heightClass: 'x_height', nnProb: 0.92 }];
       }
-      if (h < 9 && w < 12) {
+      if (h < Math.max(6, refH * 0.36) && w < Math.max(8, refH * 0.48)) {
         return [{ glyph: '.', role: 'x_height', score: 0.12, heightClass: 'x_height', nnProb: 0.92 }];
       }
     }
@@ -2732,26 +2733,25 @@ export function classifyStrokeCandidates(
       else if (tpl.glyph === 'D') adjusted -= 0.04;
     }
 
-    if (xHeight >= 14) {
-      if (tpl.heightClass === 'x_height') {
-        if (isClearlyXHeight) adjusted -= 0.025;
-        if (isNormalTall && 'cosvwxznidam'.includes(tpl.glyph)) adjusted += 0.12;
-        if (isGiantOutlier) adjusted -= 0.04;
-        if (isClearlyDescender) adjusted += 0.09;
-      } else if (tpl.heightClass === 'tall') {
-        if (isNormalTall) adjusted -= 0.025;
-        else if (isClearlyXHeight || relH < 1.24) adjusted += 'COSVWXZNMPKhl0GQ'.includes(tpl.glyph) ? 0.14 : 0.08;
-        if (isGiantOutlier && tpl.glyph !== '∫') adjusted += 0.12;
-        if (tpl.glyph === '∫') {
-          if (relH >= 2.25 && topAboveBase >= 1.55 && botBelowBase >= 0.45 && aspect <= 0.46) adjusted -= 0.04;
-          else if (relH < 2.20 || botBelowBase < 0.32 || aspect > 0.48) adjusted += 0.16;
-        }
-        if (isClearlyDescender && !'f∫J'.includes(tpl.glyph)) adjusted += 0.09;
-      } else if (tpl.heightClass === 'descender') {
-        if (isClearlyDescender) adjusted -= 0.035;
-        else if (botBelowBase < 0.12) adjusted += 0.10;
-        if (tpl.glyph === 'j' && topAboveBase >= 1.35) adjusted += 0.14;
+    const bandScale = xHeight >= 14 ? 1 : Math.max(0.25, xHeight / 14);
+    if (tpl.heightClass === 'x_height') {
+      if (isClearlyXHeight) adjusted -= 0.025 * bandScale;
+      if (isNormalTall && 'cosvwxznidam'.includes(tpl.glyph)) adjusted += 0.12 * bandScale;
+      if (isGiantOutlier) adjusted -= 0.04 * bandScale;
+      if (isClearlyDescender) adjusted += 0.09 * bandScale;
+    } else if (tpl.heightClass === 'tall') {
+      if (isNormalTall) adjusted -= 0.025 * bandScale;
+      else if (isClearlyXHeight || relH < 1.24) adjusted += ('COSVWXZNMPKhl0GQ'.includes(tpl.glyph) ? 0.14 : 0.08) * bandScale;
+      if (isGiantOutlier && tpl.glyph !== '∫') adjusted += 0.12 * bandScale;
+      if (tpl.glyph === '∫') {
+        if (relH >= 2.25 && topAboveBase >= 1.55 && botBelowBase >= 0.45 && aspect <= 0.46) adjusted -= 0.04 * bandScale;
+        else if (relH < 2.20 || botBelowBase < 0.32 || aspect > 0.48) adjusted += 0.16 * bandScale;
       }
+      if (isClearlyDescender && !'f∫J'.includes(tpl.glyph)) adjusted += 0.09 * bandScale;
+    } else if (tpl.heightClass === 'descender') {
+      if (isClearlyDescender) adjusted -= 0.035 * bandScale;
+      else if (botBelowBase < 0.12) adjusted += 0.10 * bandScale;
+      if (tpl.glyph === 'j' && topAboveBase >= 1.35) adjusted += 0.14 * bandScale;
     }
 
     const score = Math.max(0, adjusted);
@@ -2820,7 +2820,7 @@ export function classifyStrokeCandidates(
       const dtw = dtwBestByGlyph.get(ch);
       if (prob < 0.015 && dtw === undefined) continue;
       // Giant outliers (>2.05x xHeight or >1.96 cap limit) must never classify as capitals or tall digits
-      if (isGiantOutlier && ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) continue;
+      if (isGiantOutlier && ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || 'ÀÁÈÉÌÍÒÓÙÚ'.includes(ch))) continue;
       // Closed loops (winding >= 5.2 & closure <= 0.24) cannot match open single curves like 's'/'c'/'r'/'z'/'v'/'w'
       if (isClosedLoop && 'sczrvwniuSCZRVWN'.includes(ch)) continue;
       const nnDist = 0.032 + 0.24 * Math.pow(1 - Math.min(prob, 1), 0.72);
@@ -2899,7 +2899,7 @@ export function classifyStrokeCandidates(
 
   for (const [ch, dtw] of dtwBestByGlyph.entries()) {
     if (seen.has(ch) || ch in ACCENT_TO_BASE_VOWEL) continue;
-    if (isGiantOutlier && ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) continue;
+    if (isGiantOutlier && ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || 'ÀÁÈÉÌÍÒÓÙÚ'.includes(ch))) continue;
     if (isClosedLoop && 'sczrvwniuSCZRVWN'.includes(ch)) continue;
     const def = GLYPH_TABLE[ch];
     const p = effectiveNnProbs?.get(ch) ?? getNnClassProb(nn, ch);

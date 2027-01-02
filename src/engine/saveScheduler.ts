@@ -30,12 +30,15 @@ export function createSaveScheduler<T>(
     globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>),
   maxDelayMs = Math.max(delayMs, 1500),
   now: () => number = () => Date.now(),
+  options?: { maxRetries?: number; onRetryExhausted?: () => void },
 ): SaveScheduler<T> {
+  const maxRetries = options?.maxRetries ?? 5;
   let timerId: number | null = null;
   let pendingSnapshot: T | null = null;
   let firstDirtyAt: number | null = null;
   let dirty = false;
-  let inFlight = false;
+  let inFlightCount = 0;
+  let retryCount = 0;
   let disposed = false;
 
   const cancel = () => {
@@ -43,6 +46,20 @@ export function createSaveScheduler<T>(
       clearTimer(timerId);
       timerId = null;
     }
+  };
+
+  const scheduleRetryTimer = () => {
+    if (disposed || timerId !== null || !dirty || pendingSnapshot === null) return;
+    if (retryCount >= maxRetries) {
+      options?.onRetryExhausted?.();
+      return;
+    }
+    retryCount += 1;
+    const backoffMs = Math.min(Math.max(delayMs, 200) * 2 ** (retryCount - 1), 30_000);
+    timerId = setTimer(() => {
+      timerId = null;
+      flush();
+    }, backoffMs);
   };
 
   const restoreFailedSnapshot = (failed: T) => {
@@ -55,6 +72,7 @@ export function createSaveScheduler<T>(
         firstDirtyAt = now();
       }
     }
+    scheduleRetryTimer();
   };
 
   const flush = (): boolean => {
@@ -77,24 +95,29 @@ export function createSaveScheduler<T>(
     }
 
     if (isPromiseLike(result)) {
-      inFlight = true;
+      inFlightCount += 1;
       result.then(
         (outcome) => {
-          inFlight = false;
+          inFlightCount = Math.max(0, inFlightCount - 1);
           if (outcome === false) {
             restoreFailedSnapshot(snapshot);
-          } else if (dirty && pendingSnapshot !== null && timerId === null && !disposed) {
-            timerId = setTimer(() => {
-              timerId = null;
-              flush();
-            }, delayMs);
+          } else {
+            retryCount = 0;
+            if (dirty && pendingSnapshot !== null && timerId === null && !disposed) {
+              timerId = setTimer(() => {
+                timerId = null;
+                flush();
+              }, delayMs);
+            }
           }
         },
         () => {
-          inFlight = false;
+          inFlightCount = Math.max(0, inFlightCount - 1);
           restoreFailedSnapshot(snapshot);
         },
       );
+    } else {
+      retryCount = 0;
     }
     return true;
   };
@@ -107,6 +130,7 @@ export function createSaveScheduler<T>(
     }
     pendingSnapshot = snapshot;
     dirty = true;
+    retryCount = 0;
     cancel();
 
     const elapsed = t - firstDirtyAt;
@@ -127,15 +151,15 @@ export function createSaveScheduler<T>(
     pendingSnapshot = null;
     firstDirtyAt = null;
     dirty = false;
-    inFlight = false;
+    inFlightCount = 0;
   };
 
   return {
     schedule,
     flush,
     hasPending: () => dirty,
-    isSaving: () => inFlight,
-    hasUncommitted: () => dirty || inFlight,
+    isSaving: () => inFlightCount > 0,
+    hasUncommitted: () => dirty || inFlightCount > 0,
     dispose,
   };
 }

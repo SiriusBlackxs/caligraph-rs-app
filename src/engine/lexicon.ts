@@ -110,7 +110,7 @@ const RAW_WORDS =
   'indicare indice indifferente indirizzo individuo indovinare indugio industria industriale ' +
   'inevitabile infatti infanzia inferiore infinito influenza informare informazione inganno ' +
   'ingegnere ingegno ingresso inizio iniziare innamorare innocente inoltre inquieto inserire ' +
-  'insieme insistere insolito insomma installare instante integro integrale intelligente ' +
+  'insieme insistere insolito insomma installare integro integrale intelligente ' +
   'intelligenza intendere intenso intenzione interessante interessare interesse interno ' +
   'intero interpretare interrogare interrompere intervallo intervento intorno introdurre ' +
   'inutile invadere invece inventare inverno inverso investire inviare invidia invitare ' +
@@ -295,7 +295,7 @@ const RAW_WORDS =
   'voglio voi volano volare volante volere volgere volo volontà volpe volta volte ' +
   'voltare volto volume votare voto vuoto ' +
   'zaino zampa zanzara zappa zattera zebra zero zia zio zitto zoccolo zolfo zolla zona zone zucchero zuppa ' +
-  'è può cioè perchè perche cioe gia piu puo cosi finche poiche citta caffe ' +
+  'è può cioè perché poiché perche cioe gia piu puo cosi finche poiche citta caffe ' +
   'about above across after again against almost alone along already also always among another answer ' +
   'any around away back balance because become been before began begin behind being below between ' +
   'beyond black blue board body book both box bring build built business call came care carry case ' +
@@ -442,7 +442,19 @@ function isLowerLetter(ch: string): boolean {
 function isUpperLetter(ch: string): boolean {
   if (ch.length !== 1) return false;
   const code = ch.charCodeAt(0);
-  return code >= 65 && code <= 90;
+  if (code >= 65 && code <= 90) return true;
+  return (
+    ch === 'À' ||
+    ch === 'Á' ||
+    ch === 'È' ||
+    ch === 'É' ||
+    ch === 'Ì' ||
+    ch === 'Í' ||
+    ch === 'Ò' ||
+    ch === 'Ó' ||
+    ch === 'Ù' ||
+    ch === 'Ú'
+  );
 }
 
 interface BeamPath {
@@ -488,7 +500,12 @@ export function decodeWordFromCandidates(
   }
 
   // Do not alter math/symbolic clusters containing operators or unambiguous numbers
-  const hasOperator = rawBest.some((g) => /[=+\-*/()∫?!]/.test(g));
+  // Trailing sentence punctuation (? or !) after letters is prose, not math
+  const hasOperator = rawBest.some((g, idx) => {
+    if (/[=+\-*/()∫]/.test(g)) return true;
+    if ((g === '?' || g === '!') && idx !== rawBest.length - 1) return true;
+    return false;
+  });
   const hasUnambiguousDigit = prunedPerSlot.some(
     (slot, idx) =>
       /[0-9]/.test(rawBest[idx] ?? '') &&

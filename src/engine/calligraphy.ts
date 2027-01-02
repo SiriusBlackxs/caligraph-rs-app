@@ -27,105 +27,44 @@ export interface PendingStrokeEntry {
   completedAtMs: number;
 }
 
-import { boundingBox } from './geometry';
-export { boundingBox };
-
-function boxesNearWord(
-  a: [number, number, number, number],
-  b: [number, number, number, number],
-): boolean {
-  const margin = 60;
-  const nearStandard = !(
-    a[2] + margin < b[0] ||
-    b[2] + margin < a[0] ||
-    a[3] + margin < b[1] ||
-    b[3] + margin < a[1]
-  );
-  if (nearStandard) return true;
-
-  const maxH = Math.max(a[3] - a[1], b[3] - b[1], 24);
-  const maxXGap = Math.min(Math.max(maxH * 1.15, 86), 280);
-  const xGap = Math.max(b[0] - a[2], a[0] - b[2], 0);
-  if (xGap > maxXGap) return false;
-  const yOverlap = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
-  const aCy = 0.5 * (a[1] + a[3]);
-  const bCy = 0.5 * (b[1] + b[3]);
-  return yOverlap >= -24 || Math.abs(aCy - bCy) <= Math.max(maxH * 0.75, 40);
-}
-
-export function extractSettledClusterGroups(
-  pending: Map<number, PendingStrokeEntry>,
-  nowMs: number,
-  settleDelayMs: number,
-): PendingStrokeEntry[][] {
-  const items = Array.from(pending.values());
-  const n = items.length;
-  if (n === 0) return [];
-
-  const boxes = items.map((s) => boundingBox(s.points));
-  const visited = new Array<boolean>(n).fill(false);
-  const ready: PendingStrokeEntry[][] = [];
-
-  for (let i = 0; i < n; i++) {
-    if (visited[i]) continue;
-    const stack = [i];
-    const component: number[] = [];
-    visited[i] = true;
-
-    while (stack.length > 0) {
-      const u = stack.pop()!;
-      component.push(u);
-      for (let v = 0; v < n; v++) {
-        if (!visited[v] && boxesNearWord(boxes[u], boxes[v])) {
-          visited[v] = true;
-          stack.push(v);
-        }
-      }
-    }
-
-    let newest = 0;
-    for (const idx of component) {
-      if (items[idx].completedAtMs > newest) newest = items[idx].completedAtMs;
-    }
-
-    if (nowMs - newest >= settleDelayMs) {
-      const group: PendingStrokeEntry[] = [];
-      for (const idx of component) {
-        const item = items[idx];
-        if (pending.delete(item.id)) {
-          group.push(item);
-        }
-      }
-      group.sort((a, b) => a.id - b.id);
-      ready.push(group);
-    }
-  }
-
-  return ready;
-}
+import { boundingBox, extractSettledClusterGroups } from './geometry';
+export { boundingBox, extractSettledClusterGroups };
 
 function rdpSimplify(points: readonly StrokePoint[], epsilon: number): StrokePoint[] {
-  if (points.length <= 2) return [...points];
+  const n = points.length;
+  if (n <= 2) return [...points];
 
-  const first = points[0];
-  const last = points[points.length - 1];
-  let maxDist = 0;
-  let index = 0;
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  const stack: Array<[number, number]> = [[0, n - 1]];
 
-  for (let i = 1; i < points.length - 1; i++) {
-    const d = perpendicularDistance(points[i], first, last);
-    if (d > maxDist) {
-      maxDist = d;
-      index = i;
+  while (stack.length > 0) {
+    const [start, end] = stack.pop()!;
+    if (end - start <= 1) continue;
+    const first = points[start];
+    const last = points[end];
+    let maxDist = 0;
+    let index = start;
+    for (let i = start + 1; i < end; i++) {
+      const d = perpendicularDistance(points[i], first, last);
+      if (d > maxDist) {
+        maxDist = d;
+        index = i;
+      }
+    }
+    if (maxDist > epsilon) {
+      keep[index] = 1;
+      stack.push([index, end]);
+      stack.push([start, index]);
     }
   }
 
-  if (maxDist > epsilon) {
-    const left = rdpSimplify(points.slice(0, index + 1), epsilon);
-    const right = rdpSimplify(points.slice(index), epsilon);
-    return [...left.slice(0, -1), ...right];
+  const out: StrokePoint[] = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) out.push(points[i]);
   }
-  return [first, last];
+  return out;
 }
 
 function perpendicularDistance(p: StrokePoint, a: StrokePoint, b: StrokePoint): number {
@@ -2601,10 +2540,10 @@ function beautifyClusterInternal(
           const minLH = Math.min(...letterHeights);
           const maxLH = Math.max(...letterHeights);
           const uniformLetterHeights = maxLH <= Math.max(minLH * 1.38, minLH + 12);
-          const upperCount = letterSlots.filter((m) => /^[A-Z]$/.test(extSlots[m.slotIdx].glyph)).length;
+          const upperCount = letterSlots.filter((m) => /^[A-ZÀÁÈÉÌÍÒÓÙÚ]$/.test(extSlots[m.slotIdx].glyph)).length;
           const strictUpperSlots = letterSlots.filter((m) => {
             const g = extSlots[m.slotIdx].glyph;
-            return /^[A-Z]$/.test(g) && !lookalikeCaps.has(g);
+            return /^[A-ZÀÁÈÉÌÍÒÓÙÚ]$/.test(g) && !lookalikeCaps.has(g);
           });
           const hasOnlyUpper = upperCount === letterSlots.length;
           const isAllCaps =
@@ -2621,7 +2560,7 @@ function beautifyClusterInternal(
               if (slot.fromHint) continue;
               const upper = slot.glyph.toUpperCase();
               if (
-                /^[a-z]$/.test(slot.glyph) &&
+                /^[a-zàáèéìíòóùú]$/.test(slot.glyph) &&
                 lookalikeCaps.has(upper) &&
                 hasGlyphTemplate(upper) &&
                 m.h >= maxLH * 0.72
@@ -2637,7 +2576,7 @@ function beautifyClusterInternal(
             for (let li = 0; li < letterSlots.length; li++) {
               const m = letterSlots[li];
               const slot = extSlots[m.slotIdx];
-              if (slot.fromHint || !/^[A-Z]$/.test(slot.glyph)) continue;
+              if (slot.fromHint || !/^[A-ZÀÁÈÉÌÍÒÓÙÚ]$/.test(slot.glyph)) continue;
               // Never downgrade a geometrically verified top-bar 'T' into lowercase 't'
               if (slot.glyph === 'T' && slot.fromMulti) continue;
 
@@ -3225,8 +3164,8 @@ export function synthesizeClusterWordsFromAi(
     const trimmedSpanText = span.text.trim();
     const isAllCapsSpan =
       trimmedSpanText.length >= 2 &&
-      /[A-Z]/.test(trimmedSpanText) &&
-      !/[a-zàèéìòù]/.test(trimmedSpanText);
+      /[A-ZÀÁÈÉÌÍÒÓÙÚ]/.test(trimmedSpanText) &&
+      !/[a-zàáèéìíòóùú]/.test(trimmedSpanText);
     const localMetrics = estimateWordMetrics(
       spanStrokes,
       hintMap,
@@ -3290,7 +3229,7 @@ export function synthesizeClusterWordsFromAi(
     if (/^\p{L}{2,}$/u.test(wordText) && /\p{Lu}/u.test(wordText) && /\p{Ll}/u.test(wordText)) {
       const upperIndices: number[] = [];
       for (let ci = 0; ci < wordText.length; ci++) {
-        if (/[A-Z]/.test(wordText[ci])) upperIndices.push(ci);
+        if (/[A-ZÀÁÈÉÌÍÒÓÙÚ]/.test(wordText[ci])) upperIndices.push(ci);
       }
       const hasInternalUpper = upperIndices.some((ci) => ci > 0);
       const heights = spanStrokes.map((s) => {

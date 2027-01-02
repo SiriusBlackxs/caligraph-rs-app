@@ -14,6 +14,7 @@ export interface RenderPdfOptions {
   maxPages?: number;
   maxEdgePx?: number;
   jpegQuality?: number;
+  signal?: AbortSignal;
   onProgress?: (current: number, total: number) => void;
   onTruncated?: (totalPdfPages: number, importedPages: number) => void;
 }
@@ -29,8 +30,16 @@ export async function renderPdfFileToImages(
   const maxPages = options.maxPages ?? 25;
   const maxEdgePx = options.maxEdgePx ?? 1350;
   const jpegQuality = options.jpegQuality ?? 0.8;
+  const signal = options.signal;
+
+  if (signal?.aborted) {
+    throw new DOMException('Importazione PDF annullata', 'AbortError');
+  }
 
   const buffer = await file.arrayBuffer();
+  if (signal?.aborted) {
+    throw new DOMException('Importazione PDF annullata', 'AbortError');
+  }
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
   const pdf = await loadingTask.promise;
 
@@ -42,6 +51,9 @@ export async function renderPdfFileToImages(
     const results: RenderedPdfPage[] = [];
 
     for (let pageNum = 1; pageNum <= total; pageNum++) {
+      if (signal?.aborted) {
+        throw new DOMException('Importazione PDF annullata', 'AbortError');
+      }
       options.onProgress?.(pageNum, total);
       const page = await pdf.getPage(pageNum);
       const canvas = document.createElement('canvas');
@@ -59,11 +71,22 @@ export async function renderPdfFileToImages(
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        await page.render({
+        const renderTask = page.render({
           canvas,
           canvasContext: ctx,
           viewport,
-        }).promise;
+        });
+        if (signal) {
+          const onAbort = () => renderTask.cancel();
+          signal.addEventListener('abort', onAbort, { once: true });
+          try {
+            await renderTask.promise;
+          } finally {
+            signal.removeEventListener('abort', onAbort);
+          }
+        } else {
+          await renderTask.promise;
+        }
 
         const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
         results.push({

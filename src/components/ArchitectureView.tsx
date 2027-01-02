@@ -12,7 +12,7 @@ const PIPELINE_STAGES = [
     index: '02',
     title: 'One Euro Filter & Predizione Cinematica 144Hz+',
     detail:
-      'Ogni campione attraversa un filtro adattivo One Euro (min_cutoff = 1.3 Hz, beta = 0.035) per sopprimere il micro-tremolio della mano senza ritardo. predict_next_frame stima 1 frame di anticipo tramite velocità e accelerazione smorzata.',
+      'Ogni campione attraversa un filtro adattivo One Euro (default Rust: min_cutoff = 1.3 Hz, beta = 0.035; taratura attiva web: minCutoff = 3.4 Hz, beta = 0.045) per sopprimere il micro-tremolio della mano senza ritardo. predict_next_frame stima 1 frame di anticipo tramite velocità e accelerazione smorzata.',
     module: 'src/filters.rs · src/prediction.rs',
   },
   {

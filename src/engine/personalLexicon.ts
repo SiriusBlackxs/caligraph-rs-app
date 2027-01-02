@@ -151,7 +151,9 @@ export function applyPersonalLexiconCorrection(
 ): string {
   if (!text || words.size === 0) return text;
   if (/[=√∫∑\\]/.test(text)) return text;
-  return text.replace(/\p{L}{4,}/gu, (token) => {
+  return text.replace(/\p{L}{4,}/gu, (token, offset: number) => {
+    const nextChar = text[offset + token.length];
+    if (nextChar === "'" || nextChar === '’') return token;
     const lower = token.normalize('NFC').toLowerCase();
     if (words.has(lower) || isAlreadyKnown?.(lower)) return token;
     const allowFirstLetterSub = lower.length >= 6;

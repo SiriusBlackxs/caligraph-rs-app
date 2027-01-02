@@ -6,6 +6,7 @@ import {
   type RecognitionEngineId,
   type RecognitionTriggerMode,
 } from './recognitionEngines';
+import { ERASER_SIZE_OPTIONS } from './eraser';
 import type {
   ArrowStyle,
   EraserMode,
@@ -55,7 +56,7 @@ export interface UserPreferences {
   recognitionTriggerMode: RecognitionTriggerMode;
 }
 
-const VALID_ERASER_RADII = new Set([8, 16, 26, 40]);
+const VALID_ERASER_RADII = new Set(ERASER_SIZE_OPTIONS.map((o) => o.radius));
 const VALID_HIGHLIGHTER_WIDTHS = new Set([14, 22, 30, 40]);
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 export const MAX_RECENT_COLORS = 6;

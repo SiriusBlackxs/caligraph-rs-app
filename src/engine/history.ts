@@ -46,18 +46,22 @@ export class HistoryStack {
     updatedById: Map<number, StrokePoint[]>,
     spawnedStrokes?: CanvasStroke[],
   ): void {
-    for (let i = this.undoStack.length - 1; i >= 0; i--) {
-      const action = this.undoStack[i];
-      if (action.type === 'beautify_cluster' && action.clusterId === clusterId) {
-        for (const ch of action.changes) {
-          const nextPts = updatedById.get(ch.id);
-          if (nextPts) ch.beautifiedPoints = nextPts;
-        }
-        if (spawnedStrokes !== undefined) {
-          action.spawnedStrokes = spawnedStrokes;
+    const patchStack = (stack: HistoryAction[]) => {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        const action = stack[i];
+        if (action.type === 'beautify_cluster' && action.clusterId === clusterId) {
+          for (const ch of action.changes) {
+            const nextPts = updatedById.get(ch.id);
+            if (nextPts) ch.beautifiedPoints = nextPts;
+          }
+          if (spawnedStrokes !== undefined) {
+            action.spawnedStrokes = spawnedStrokes;
+          }
         }
       }
-    }
+    };
+    patchStack(this.undoStack);
+    patchStack(this.redoStack);
   }
 
   counts(): { undo: number; redo: number } {

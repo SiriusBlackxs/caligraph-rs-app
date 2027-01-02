@@ -219,7 +219,7 @@ export const CanvasCursor: React.FC<CanvasCursorProps> = React.memo(
               </g>
             ) : tool === 'eraser' ? (
               <g>
-                <g ref={pressureGroupRef}>
+                <g>
                   <circle
                     r={eraseRadius}
                     fill={

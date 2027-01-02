@@ -18,6 +18,8 @@ pub struct VelocityPressureEstimator {
     pub min_pressure: f32,
     pub max_pressure: f32,
     smoothed_pressure: f32,
+    flat_default_count: u32,
+    has_native_pressure: bool,
 }
 
 impl VelocityPressureEstimator {
@@ -27,11 +29,15 @@ impl VelocityPressureEstimator {
             min_pressure: 0.24,
             max_pressure: 0.92,
             smoothed_pressure: 0.65,
+            flat_default_count: 0,
+            has_native_pressure: false,
         }
     }
 
     pub fn reset(&mut self) {
         self.smoothed_pressure = 0.65;
+        self.flat_default_count = 0;
+        self.has_native_pressure = false;
     }
 
     /// Computes pressure from native pressure if available (> 0.0 and non-flat),
@@ -46,10 +52,20 @@ impl VelocityPressureEstimator {
         t_s: f64,
     ) -> (f32, bool) {
         if let Some(p) = native_pressure {
-            if p > 0.001 && (p - 0.5).abs() > 0.0005 {
-                let clamped = p.clamp(0.08, 1.0);
-                self.smoothed_pressure = clamped;
-                return (clamped, false);
+            if p > 0.001 {
+                if (p - 0.5).abs() > 0.001 {
+                    self.has_native_pressure = true;
+                    self.flat_default_count = 0;
+                    let clamped = p.clamp(0.08, 1.0);
+                    self.smoothed_pressure = clamped;
+                    return (clamped, false);
+                }
+                self.flat_default_count = self.flat_default_count.saturating_add(1);
+                if self.has_native_pressure && self.flat_default_count <= 4 {
+                    let clamped = p.clamp(0.08, 1.0);
+                    self.smoothed_pressure = clamped;
+                    return (clamped, false);
+                }
             }
         }
 

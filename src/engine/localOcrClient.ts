@@ -85,7 +85,7 @@ interface RecognizeJob {
   clusterId?: number;
   maxNewTokens?: number;
   timeoutId: ReturnType<typeof setTimeout> | null;
-  resolve: (value: { text: string; elapsedMs: number }) => void;
+  resolve: (value: { text: string; elapsedMs: number; confidence?: number }) => void;
   reject: (err: Error) => void;
 }
 
@@ -477,7 +477,10 @@ function settleRecognizeReject(job: RecognizeJob, err: Error) {
   job.reject(err);
 }
 
-function settleRecognizeResolve(job: RecognizeJob, val: { text: string; elapsedMs: number }) {
+function settleRecognizeResolve(
+  job: RecognizeJob,
+  val: { text: string; elapsedMs: number; confidence?: number },
+) {
   clearJobTimeout(job);
   detachAbort(job);
   if (job.settled) return;
@@ -631,12 +634,7 @@ function startRecognizeTimeout(job: RecognizeJob, session: WorkerSession) {
 
 function armCancelGraceTimeout(job: RecognizeJob, session: WorkerSession) {
   clearJobTimeout(job);
-  const graceMs = Math.max(
-    CANCEL_ABORT_GRACE_MS,
-    session.mode === 'wasm'
-      ? getEngineRecognizeTimeoutMs(job.engineId, LOCAL_RECOGNITION_TIMEOUT_MS)
-      : CANCEL_ABORT_GRACE_MS,
-  );
+  const graceMs = session.mode === 'wasm' ? 2_500 : CANCEL_ABORT_GRACE_MS;
   job.timeoutId = globalThis.setTimeout(() => {
     job.timeoutId = null;
     if (activeRecognize !== job || fallbackInProgress) return;
@@ -1038,12 +1036,20 @@ function createWorkerSession(mode: 'webgpu' | 'wasm'): WorkerSession {
     if (data.type === 'recognized' && engineId) {
       const text = typeof data.text === 'string' ? data.text : '';
       const elapsedMs = typeof data.elapsedMs === 'number' ? data.elapsedMs : 0;
+      const confidence =
+        typeof data.confidence === 'number' && Number.isFinite(data.confidence)
+          ? data.confidence
+          : undefined;
       if (activeRecognize && activeRecognize.requestId === reqId) {
         const job = activeRecognize;
         activeRecognize = null;
         syncHeartbeat();
         if (!job.cancelled) {
-          settleRecognizeResolve(job, { text, elapsedMs });
+          settleRecognizeResolve(job, {
+            text,
+            elapsedMs,
+            ...(confidence !== undefined ? { confidence } : {}),
+          });
         }
         restoreReadyStatusAfterJob(engineId);
         pumpRecognizeQueue();
@@ -1256,9 +1262,12 @@ export async function loadLocalEngine(
     inFlightLoadPromise = null;
   }
 
-  // Cancel any in-flight load of another model cleanly
+  // Cancel any in-flight load of another model cleanly and clear its 'loading' UI state
   if (activeLoad && activeLoad.engineId !== engineId) {
+    const displacedEngine = activeLoad.engineId;
     terminateSession('Caricamento sostituito da un altro modello.');
+    inFlightLoadPromise = null;
+    resetReadyStateToCached(displacedEngine, undefined, 'Disattivato · RAM libera');
   }
 
   // Always start a fresh worker when switching from one loaded engine to another
@@ -1603,6 +1612,7 @@ export async function recognizeWithLocalEngine(
   rawText: string;
   elapsedMs: number;
   isMathModel: boolean;
+  confidence?: number;
   truncatedByLength?: boolean;
 }> {
   if (!isLocalEngineReady(engineId)) {
@@ -1617,7 +1627,7 @@ export async function recognizeWithLocalEngine(
   const isMathModel = Boolean(RECOGNITION_ENGINE_MAP[engineId].isMathOnly);
   const requestId = requestSeq++;
 
-  const res = await new Promise<{ text: string; elapsedMs: number }>((resolve, reject) => {
+  const res = await new Promise<{ text: string; elapsedMs: number; confidence?: number }>((resolve, reject) => {
     const job: RecognizeJob = {
       requestId,
       engineId,
@@ -1726,6 +1736,7 @@ export async function recognizeWithLocalEngine(
     rawText,
     elapsedMs: res.elapsedMs ?? 0,
     isMathModel,
+    ...(res.confidence !== undefined ? { confidence: res.confidence } : {}),
     ...(truncatedByLength ? { truncatedByLength: true } : {}),
   };
 }
@@ -1746,65 +1757,97 @@ export async function recognizeStrokesWithOverlapSplit(
   rawText: string;
   elapsedMs: number;
   isMathModel: boolean;
+  confidence?: number;
   truncatedByLength?: boolean;
   chunkCount: number;
 } | null> {
-  const device = getLocalEngineDevice(engineId);
-  const chunks = planHorizontalOcrChunks(strokes, engineId, device);
-  if (chunks.length <= 1) {
-    const pixelImage = renderStrokesForOcrPixels(strokes, engineId);
-    if (!pixelImage) return null;
-    const res = await recognizeWithLocalEngine(
-      engineId,
-      pixelImage,
-      language,
-      signal,
-      maxExpectedChars,
-      options,
-    );
-    return { ...res, chunkCount: 1 };
-  }
-
   let totalElapsedMs = 0;
   let isMathModel = Boolean(RECOGNITION_ENGINE_MAP[engineId].isMathOnly);
-  const chunkTexts: string[] = [];
-  const rawTexts: string[] = [];
-  let truncatedByLength = false;
 
-  for (let i = 0; i < chunks.length; i++) {
-    if (signal?.aborted) {
-      const abortErr = new Error('Richiesta annullata.');
-      abortErr.name = 'AbortError';
-      throw abortErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const initialDevice = getLocalEngineDevice(engineId);
+    const chunks = planHorizontalOcrChunks(strokes, engineId, initialDevice);
+    if (chunks.length <= 1) {
+      const pixelImage = renderStrokesForOcrPixels(strokes, engineId);
+      if (!pixelImage) return null;
+      const res = await recognizeWithLocalEngine(
+        engineId,
+        pixelImage,
+        language,
+        signal,
+        maxExpectedChars,
+        options,
+      );
+      totalElapsedMs += res.elapsedMs;
+      return { ...res, elapsedMs: totalElapsedMs, chunkCount: 1 };
     }
-    const pixelImage = renderStrokesForOcrPixels(chunks[i], engineId);
-    if (!pixelImage) continue;
-    const chunkMaxChars =
-      typeof maxExpectedChars === 'number'
-        ? Math.max(48, Math.ceil((maxExpectedChars * 1.15) / chunks.length))
-        : undefined;
-    const chunkRes = await recognizeWithLocalEngine(
-      engineId,
-      pixelImage,
-      language,
-      signal,
-      chunkMaxChars,
-      options,
-    );
-    totalElapsedMs += chunkRes.elapsedMs;
-    isMathModel = chunkRes.isMathModel;
-    if (chunkRes.truncatedByLength) truncatedByLength = true;
-    if (chunkRes.text) chunkTexts.push(chunkRes.text);
-    if (chunkRes.rawText) rawTexts.push(chunkRes.rawText);
+
+    const chunkTexts: string[] = [];
+    const rawTexts: string[] = [];
+    let truncatedByLength = false;
+    let confSum = 0;
+    let confCount = 0;
+    let backendChanged = false;
+
+    for (let i = 0; i < chunks.length; i++) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Richiesta annullata.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      const pixelImage = renderStrokesForOcrPixels(chunks[i], engineId);
+      if (!pixelImage) continue;
+      const chunkMaxChars =
+        typeof maxExpectedChars === 'number'
+          ? Math.max(48, Math.ceil((maxExpectedChars * 1.15) / chunks.length))
+          : undefined;
+      const chunkMaxTokens =
+        typeof options?.maxNewTokens === 'number'
+          ? Math.max(32, Math.ceil((options.maxNewTokens * 1.15) / chunks.length))
+          : undefined;
+      const chunkRes = await recognizeWithLocalEngine(
+        engineId,
+        pixelImage,
+        language,
+        signal,
+        chunkMaxChars,
+        chunkMaxTokens !== undefined
+          ? { ...options, maxNewTokens: chunkMaxTokens }
+          : options,
+      );
+      totalElapsedMs += chunkRes.elapsedMs;
+      isMathModel = chunkRes.isMathModel;
+      if (chunkRes.truncatedByLength) truncatedByLength = true;
+      if (chunkRes.confidence !== undefined) {
+        confSum += chunkRes.confidence;
+        confCount += 1;
+      }
+      if (chunkRes.text) chunkTexts.push(chunkRes.text);
+      if (chunkRes.rawText) rawTexts.push(chunkRes.rawText);
+
+      // If WebGPU fell back to CPU WASM mid-line, restart the full line cleanly on CPU
+      const nowDevice = getLocalEngineDevice(engineId);
+      if (attempt === 0 && initialDevice && nowDevice && nowDevice !== initialDevice) {
+        backendChanged = true;
+        break;
+      }
+    }
+
+    if (backendChanged) {
+      continue;
+    }
+
+    const stitched = stitchOverlappingOcrChunks(chunkTexts);
+    return {
+      text: stitched,
+      rawText: rawTexts.join(' | '),
+      elapsedMs: totalElapsedMs,
+      isMathModel,
+      ...(confCount > 0 ? { confidence: confSum / confCount } : {}),
+      ...(truncatedByLength ? { truncatedByLength: true } : {}),
+      chunkCount: chunks.length,
+    };
   }
 
-  const stitched = stitchOverlappingOcrChunks(chunkTexts);
-  return {
-    text: stitched,
-    rawText: rawTexts.join(' | '),
-    elapsedMs: totalElapsedMs,
-    isMathModel,
-    ...(truncatedByLength ? { truncatedByLength: true } : {}),
-    chunkCount: chunks.length,
-  };
+  return null;
 }

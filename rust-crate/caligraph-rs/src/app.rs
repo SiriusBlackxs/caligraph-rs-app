@@ -55,6 +55,7 @@ pub struct CanvasStroke {
     pub cluster_id: Option<ClusterId>,
     pub semantic_hint: Option<StrokeSemanticHint>,
     pub deleted: bool,
+    pub mesh_rev: u64,
 }
 
 pub struct CaligraphApp {
@@ -96,6 +97,8 @@ pub struct CaligraphApp {
     history: HistoryStack,
     transcript: Vec<String>,
     status_toast: Option<(String, Instant)>,
+    last_stroke_t_s: f64,
+    mesh_cache: HashMap<StrokeId, (u64, f32, f32, f32, Color32, egui::Mesh)>,
 }
 
 impl CaligraphApp {
@@ -152,6 +155,8 @@ impl CaligraphApp {
             history: HistoryStack::default(),
             transcript: Vec::new(),
             status_toast: None,
+            last_stroke_t_s: 0.0,
+            mesh_cache: HashMap::new(),
         }
     }
 
@@ -228,6 +233,7 @@ impl CaligraphApp {
                         s.display_points = new_pts;
                         s.is_beautified = true;
                         s.cluster_id = Some(evt.cluster_id);
+                        s.mesh_rev = s.mesh_rev.wrapping_add(1);
                     }
                 }
             }
@@ -264,6 +270,7 @@ impl CaligraphApp {
                     if !group.is_empty() {
                         let ex: HashSet<StrokeId> = group.iter().map(|(id, _)| *id).collect();
                         let ref_x_h = self.compute_page_ref_x_height(Some(&ex));
+                        let mut ai_changes = Vec::new();
                         for (id, new_pts) in beautify_cluster_with_context(
                             &group,
                             self.strength,
@@ -271,9 +278,17 @@ impl CaligraphApp {
                             ref_x_h,
                         ) {
                             if let Some(&idx) = self.stroke_index.get(&id) {
-                                self.strokes[idx].display_points = new_pts;
-                                self.strokes[idx].is_beautified = true;
+                                let s = &mut self.strokes[idx];
+                                ai_changes.push((id, s.display_points.clone(), new_pts.clone()));
+                                s.display_points = new_pts;
+                                s.is_beautified = true;
+                                s.mesh_rev = s.mesh_rev.wrapping_add(1);
                             }
+                        }
+                        if !ai_changes.is_empty() {
+                            self.history.push(HistoryAction::BeautifyCluster {
+                                changes: ai_changes,
+                            });
                         }
                         if let Some(txt) = res.recognized_text {
                             if !txt.trim().is_empty() {
@@ -331,12 +346,15 @@ impl CaligraphApp {
         self.worker.set_strength(strength);
 
         // Live-recompute already beautified clusters so changing Debole/Medio/Forte shows immediately
-        let mut by_cluster: HashMap<ClusterId, (Vec<(StrokeId, Vec<StrokePoint>)>, Vec<StrokeSemanticHint>)> =
+        let mut by_cluster: HashMap<(bool, u64), (Vec<(StrokeId, Vec<StrokePoint>)>, Vec<StrokeSemanticHint>)> =
             HashMap::new();
         for s in &self.strokes {
             if !s.deleted && s.is_beautified && s.mode == DrawMode::Calligraphy && s.tool == StrokeTool::Pen {
-                let cid = s.cluster_id.unwrap_or(0);
-                let entry = by_cluster.entry(cid).or_default();
+                let key = match s.cluster_id {
+                    Some(cid) => (true, cid),
+                    None => (false, s.id),
+                };
+                let entry = by_cluster.entry(key).or_default();
                 entry.0.push((s.id, s.raw_points.clone()));
                 if let Some(h) = s.semantic_hint {
                     entry.1.push(h);
@@ -345,12 +363,21 @@ impl CaligraphApp {
         }
         let page_ref = self.compute_page_ref_x_height(None);
         self.worker.set_reference_x_height(page_ref);
+        let mut strength_changes = Vec::new();
         for (_, (group, hints)) in by_cluster {
             for (id, new_pts) in beautify_cluster_with_context(&group, strength, &hints, page_ref) {
                 if let Some(&idx) = self.stroke_index.get(&id) {
-                    self.strokes[idx].display_points = new_pts;
+                    let s = &mut self.strokes[idx];
+                    strength_changes.push((id, s.display_points.clone(), new_pts.clone()));
+                    s.display_points = new_pts;
+                    s.mesh_rev = s.mesh_rev.wrapping_add(1);
                 }
             }
+        }
+        if !strength_changes.is_empty() {
+            self.history.push(HistoryAction::BeautifyCluster {
+                changes: strength_changes,
+            });
         }
     }
 
@@ -360,6 +387,7 @@ impl CaligraphApp {
         }
         self.strokes.clear();
         self.stroke_index.clear();
+        self.mesh_cache.clear();
         self.selected_ids.clear();
         self.history = HistoryStack::default();
         self.transcript.clear();
@@ -395,6 +423,7 @@ impl CaligraphApp {
                             p.x -= dx;
                             p.y -= dy;
                         }
+                        self.strokes[idx].mesh_rev = self.strokes[idx].mesh_rev.wrapping_add(1);
                     }
                 }
             }
@@ -403,6 +432,7 @@ impl CaligraphApp {
                     if let Some(&idx) = self.stroke_index.get(&id) {
                         self.strokes[idx].display_points = raw_pts;
                         self.strokes[idx].is_beautified = false;
+                        self.strokes[idx].mesh_rev = self.strokes[idx].mesh_rev.wrapping_add(1);
                     }
                 }
             }
@@ -438,6 +468,7 @@ impl CaligraphApp {
                             p.x += dx;
                             p.y += dy;
                         }
+                        self.strokes[idx].mesh_rev = self.strokes[idx].mesh_rev.wrapping_add(1);
                     }
                 }
             }
@@ -446,6 +477,7 @@ impl CaligraphApp {
                     if let Some(&idx) = self.stroke_index.get(&id) {
                         self.strokes[idx].display_points = beautified_pts;
                         self.strokes[idx].is_beautified = true;
+                        self.strokes[idx].mesh_rev = self.strokes[idx].mesh_rev.wrapping_add(1);
                     }
                 }
             }
@@ -477,6 +509,7 @@ impl CaligraphApp {
             cluster_id: None,
             semantic_hint: None,
             deleted: false,
+            mesh_rev: 0,
         };
         let idx = self.strokes.len();
         self.strokes.push(stroke);
@@ -520,7 +553,11 @@ impl CaligraphApp {
         match tool {
             StrokeTool::Pen => color,
             StrokeTool::Highlighter => {
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 102)
+                if color.a() < 255 {
+                    color
+                } else {
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 102)
+                }
             }
         }
     }
@@ -537,49 +574,68 @@ impl CaligraphApp {
             .add_filter("Xournal++", &["xopp", "xoj"])
             .pick_file()
         {
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(doc) = import_xopp_gzip(&bytes) {
-                    self.clear_canvas();
-                    self.set_background(doc.background);
-                    for s in doc.strokes {
-                        let [r, g, b] = Self::parse_hex_rgb(&s.color_hex);
-                        let color = Color32::from_rgb(r, g, b);
-                        let id = self.next_stroke_id;
-                        self.next_stroke_id += 1;
-                        let idx = self.strokes.len();
-                        self.strokes.push(CanvasStroke {
-                            id,
-                            mode: DrawMode::Freehand,
-                            tool: s.tool,
-                            color,
-                            base_width: s.base_width,
-                            raw_points: s.points.clone(),
-                            display_points: s.points,
-                            is_beautified: false,
-                            cluster_id: None,
-                            semantic_hint: None,
-                            deleted: false,
-                        });
-                        self.stroke_index.insert(id, idx);
+            match fs::read(&path) {
+                Ok(bytes) => match import_xopp_gzip(&bytes) {
+                    Ok(doc) => {
+                        self.clear_canvas();
+                        self.set_background(doc.background);
+                        for s in doc.strokes {
+                            let [r, g, b, a] = Self::parse_hex_rgba(&s.color_hex);
+                            let color = Color32::from_rgba_unmultiplied(r, g, b, a);
+                            let id = self.next_stroke_id;
+                            self.next_stroke_id += 1;
+                            let idx = self.strokes.len();
+                            self.strokes.push(CanvasStroke {
+                                id,
+                                mode: DrawMode::Freehand,
+                                tool: s.tool,
+                                color,
+                                base_width: s.base_width,
+                                raw_points: s.points.clone(),
+                                display_points: s.points,
+                                is_beautified: false,
+                                cluster_id: None,
+                                semantic_hint: None,
+                                deleted: false,
+                                mesh_rev: 0,
+                            });
+                            self.stroke_index.insert(id, idx);
+                        }
+                        let mut msg = format!("Aperto: {}", path.display());
+                        if doc.skipped_text_count > 0 || doc.skipped_image_count > 0 {
+                            msg.push_str(&format!(
+                                " (ignorati: {} testi, {} immagini)",
+                                doc.skipped_text_count, doc.skipped_image_count
+                            ));
+                        }
+                        self.status_toast = Some((msg, Instant::now()));
                     }
-                    self.status_toast = Some((
-                        format!("Aperto: {}", path.display()),
-                        Instant::now(),
-                    ));
+                    Err(err) => {
+                        self.status_toast =
+                            Some((format!("Errore import .xopp: {err}"), Instant::now()));
+                    }
+                },
+                Err(err) => {
+                    self.status_toast = Some((format!("Errore lettura file: {err}"), Instant::now()));
                 }
             }
         }
     }
 
-    fn parse_hex_rgb(hex: &str) -> [u8; 3] {
+    fn parse_hex_rgba(hex: &str) -> [u8; 4] {
         let clean = hex.trim_start_matches('#');
         if clean.len() >= 6 {
             let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(24);
             let g = u8::from_str_radix(&clean[2..4], 16).unwrap_or(24);
             let b = u8::from_str_radix(&clean[4..6], 16).unwrap_or(27);
-            return [r, g, b];
+            let a = if clean.len() >= 8 {
+                u8::from_str_radix(&clean[6..8], 16).unwrap_or(255)
+            } else {
+                255
+            };
+            return [r, g, b, a];
         }
-        [24, 24, 27]
+        [24, 24, 27, 255]
     }
 
     fn delete_selection(&mut self) {
@@ -643,8 +699,8 @@ impl CaligraphApp {
             .add_filter("Xournal++", &["xopp"])
             .save_file()
         {
-            if let Ok(bytes) = encode_xopp_gzip(&export_strokes, self.background) {
-                match fs::write(&path, bytes) {
+            match encode_xopp_gzip(&export_strokes, self.background) {
+                Ok(bytes) => match fs::write(&path, bytes) {
                     Ok(()) => {
                         self.status_toast = Some((
                             format!("Esportato: {}", path.display()),
@@ -657,6 +713,12 @@ impl CaligraphApp {
                             Instant::now(),
                         ));
                     }
+                },
+                Err(err) => {
+                    self.status_toast = Some((
+                        format!("Errore compressione .xopp: {err}"),
+                        Instant::now(),
+                    ));
                 }
             }
         }
@@ -666,15 +728,25 @@ impl CaligraphApp {
 impl eframe::App for CaligraphApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
+        if let Some((_, at)) = self.status_toast {
+            if at.elapsed().as_secs_f32() >= 3.5 {
+                self.status_toast = None;
+            }
+        }
 
-        // Smooth 60 FPS only during active interaction; gentle 200ms poll when idle
+        // Smooth 60 FPS only during active interaction; low-frequency idle poll
         let is_active = self.is_drawing
             || self.is_erasing
             || self.shape_drag.is_some()
             || self.select_marquee.is_some()
-            || self.move_drag.is_some()
-            || self.status_toast.is_some();
-        let wait_ms = if is_active { 16 } else { 200 };
+            || self.move_drag.is_some();
+        let wait_ms = if is_active {
+            16
+        } else if self.status_toast.is_some() {
+            250
+        } else {
+            1000
+        };
         ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms));
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -924,7 +996,10 @@ impl eframe::App for CaligraphApp {
                 // Dotted / Lined / Graph Xournal++ backgrounds
                 match self.background {
                     CanvasBackground::DottedGrid => {
-                        let step = (28.0 * self.zoom).max(10.0);
+                        let base_step = (28.0 * self.zoom).max(12.0);
+                        let area = (rect.width() * rect.height()).max(1.0);
+                        let max_dots_step = (area / 1600.0).sqrt();
+                        let step = base_step.max(max_dots_step);
                         let ox = (rect.center().x + self.pan.x).rem_euclid(step);
                         let oy = (rect.center().y + self.pan.y).rem_euclid(step);
                         let dot_color = Color32::from_rgba_unmultiplied(120, 120, 130, 90);
@@ -1051,10 +1126,12 @@ impl eframe::App for CaligraphApp {
                         self.worker.notify_activity();
                     }
 
+                    let batch_base_t = self.start_instant.elapsed().as_secs_f64();
                     for (s_idx, sp) in samples.iter().enumerate() {
                         let (wx, wy) = self.screen_to_world(*sp, rect.center());
-                        let base_t = self.start_instant.elapsed().as_secs_f64();
-                        let t_s = base_t + (s_idx as f64) * 0.0015;
+                        let candidate_t = batch_base_t + (s_idx as f64) * 0.0015;
+                        let t_s = candidate_t.max(self.last_stroke_t_s + 0.0005);
+                        self.last_stroke_t_s = t_s;
 
                         match self.active_tool {
                             ActiveTool::Pen | ActiveTool::Highlighter => {
@@ -1100,6 +1177,8 @@ impl eframe::App for CaligraphApp {
                                                     p.x += dx;
                                                     p.y += dy;
                                                 }
+                                                self.strokes[idx].mesh_rev =
+                                                    self.strokes[idx].mesh_rev.wrapping_add(1);
                                             }
                                         }
                                     }
@@ -1239,7 +1318,9 @@ impl eframe::App for CaligraphApp {
                     }
                 }
 
-                // Render committed strokes as GPU triangulated ribbons (highlighters first)
+                // Render committed strokes as GPU triangulated ribbons (highlighters first, cached per rev/camera)
+                let view_origin_x = rect.center().x + self.pan.x;
+                let view_origin_y = rect.center().y + self.pan.y;
                 for highlight_pass in [true, false] {
                     for s in &self.strokes {
                         if s.deleted || (s.tool == StrokeTool::Highlighter) != highlight_pass {
@@ -1247,24 +1328,41 @@ impl eframe::App for CaligraphApp {
                         }
                         let width = Self::render_stroke_width(s.tool, s.base_width);
                         let color = Self::render_stroke_color(s.tool, s.color);
-                        let mesh = if highlight_pass {
-                            build_highlighter_mesh(
-                                &s.display_points,
-                                width,
-                                color,
-                                self.zoom,
-                                |x, y| self.world_to_screen(x, y, rect.center()),
-                            )
-                        } else {
-                            build_ribbon_mesh(
-                                &s.display_points,
-                                width,
-                                color,
-                                self.zoom,
-                                |x, y| self.world_to_screen(x, y, rect.center()),
-                            )
-                        };
-                        painter.add(Shape::mesh(mesh));
+                        let cache_hit = self.mesh_cache.get(&s.id).is_some_and(
+                            |(rev, z, ox, oy, col, _)| {
+                                *rev == s.mesh_rev
+                                    && *z == self.zoom
+                                    && *ox == view_origin_x
+                                    && *oy == view_origin_y
+                                    && *col == color
+                            },
+                        );
+                        if !cache_hit {
+                            let built = if highlight_pass {
+                                build_highlighter_mesh(
+                                    &s.display_points,
+                                    width,
+                                    color,
+                                    self.zoom,
+                                    |x, y| Pos2::new(view_origin_x + (x as f32 * self.zoom), view_origin_y + (y as f32 * self.zoom)),
+                                )
+                            } else {
+                                build_ribbon_mesh(
+                                    &s.display_points,
+                                    width,
+                                    color,
+                                    self.zoom,
+                                    |x, y| Pos2::new(view_origin_x + (x as f32 * self.zoom), view_origin_y + (y as f32 * self.zoom)),
+                                )
+                            };
+                            self.mesh_cache.insert(
+                                s.id,
+                                (s.mesh_rev, self.zoom, view_origin_x, view_origin_y, color, built),
+                            );
+                        }
+                        if let Some((_, _, _, _, _, mesh)) = self.mesh_cache.get(&s.id) {
+                            painter.add(Shape::mesh(mesh.clone()));
+                        }
                     }
                 }
 
@@ -1392,9 +1490,10 @@ impl eframe::App for CaligraphApp {
                         ActiveTool::Eraser => {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
                             if let Some(pos) = pointer_pos {
+                                let eraser_r = 14.0_f32.max(6.0 * self.zoom);
                                 painter.circle_stroke(
                                     pos,
-                                    14.0,
+                                    eraser_r,
                                     (1.5, Color32::from_rgb(248, 113, 113)),
                                 );
                                 painter.circle_filled(

@@ -133,7 +133,7 @@ export function searchNotebooks(
       }
 
       for (const note of pg.smartNotes) {
-        if (noteHits.length >= maxResults) continue;
+        if (noteHits.length >= maxResults) break;
         const { normalized, origIndices } = getNormalizedEntry(note, note.text);
         const idx = normalized.indexOf(q);
         if (idx === -1) continue;

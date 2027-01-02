@@ -223,6 +223,7 @@ export interface IdbLoadResult<T> {
   status: 'ok' | 'empty' | 'error';
   data: T | null;
   missingPageIds?: string[];
+  missingBgPageIds?: string[];
 }
 
 export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoadResult<T>> {
@@ -245,6 +246,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
     if (metaV4 && metaV4.version === 4 && Array.isArray(metaV4.notebooks)) {
       let anyReadFailed = false;
       const missingPageIds: string[] = [];
+      const missingBgPageIds: string[] = [];
       const hydratedNotebooks: Notebook[] = await Promise.all(
         metaV4.notebooks
           .filter((nb): nb is PersistedMetaNotebookV4 => Boolean(nb) && Array.isArray(nb.pages))
@@ -269,6 +271,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
                   }
                   if (pg.hasBackgroundImage && bgRes.ok && bgRes.value === undefined) {
                     console.warn(`[storageDb] Immagine di sfondo mancante per la pagina "${pg.id}".`);
+                    missingBgPageIds.push(pg.id);
                   }
                   const storedStrokes = strokesRes.value;
                   const storedNotes = notesRes.value;
@@ -310,6 +313,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
           notebooks: hydratedNotebooks,
         } as T,
         ...(missingPageIds.length > 0 ? { missingPageIds } : {}),
+        ...(missingBgPageIds.length > 0 ? { missingBgPageIds } : {}),
       };
     }
 
@@ -323,6 +327,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
     if (meta && meta.version === 3 && Array.isArray(meta.notebooks)) {
       let anyReadFailed = false;
       const missingPageIds: string[] = [];
+      const missingBgPageIds: string[] = [];
       const hydratedNotebooks: Notebook[] = await Promise.all(
         meta.notebooks
           .filter((nb): nb is PersistedMetaNotebookV3 => Boolean(nb) && Array.isArray(nb.pages))
@@ -346,6 +351,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
                   }
                   if (pg.hasBackgroundImage && bgRes.ok && bgRes.value === undefined) {
                     console.warn(`[storageDb] Immagine di sfondo mancante per la pagina "${pg.id}".`);
+                    missingBgPageIds.push(pg.id);
                   }
                   const storedStrokes = strokesRes.value;
                   const storedBg = bgRes.value;
@@ -386,6 +392,7 @@ export async function loadLibraryFromIdbDetailed<T = unknown>(): Promise<IdbLoad
           notebooks: hydratedNotebooks,
         } as T,
         ...(missingPageIds.length > 0 ? { missingPageIds } : {}),
+        ...(missingBgPageIds.length > 0 ? { missingBgPageIds } : {}),
       };
     }
 

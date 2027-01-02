@@ -1,7 +1,7 @@
 //! Native `.xopp` (Xournal++ GZIP-compressed XML) exporter & importer.
 
 use crate::prediction::StrokePoint;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::io::{self, Read, Write};
@@ -33,6 +33,8 @@ pub struct ExportStroke {
 pub struct ImportedXoppDoc {
     pub background: CanvasBackground,
     pub strokes: Vec<ExportStroke>,
+    pub skipped_text_count: usize,
+    pub skipped_image_count: usize,
 }
 
 /// Serializes canvas strokes into a Xournal++ compatible XML string
@@ -131,7 +133,7 @@ const MAX_XOPP_XML_BYTES: u64 = 32 * 1024 * 1024;
 
 pub fn decode_xopp_bytes(bytes: &[u8]) -> io::Result<String> {
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = GzDecoder::new(bytes).take(MAX_XOPP_XML_BYTES + 1);
+        let mut decoder = MultiGzDecoder::new(bytes).take(MAX_XOPP_XML_BYTES + 1);
         let mut buf = Vec::new();
         decoder.read_to_end(&mut buf)?;
         if (buf.len() as u64) > MAX_XOPP_XML_BYTES {
@@ -148,7 +150,8 @@ pub fn decode_xopp_bytes(bytes: &[u8]) -> io::Result<String> {
             "File .xopp troppo grande (limite 32 MB).",
         ))
     } else {
-        Ok(String::from_utf8_lossy(bytes).into_owned())
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 
@@ -199,10 +202,20 @@ fn map_xopp_color(raw: Option<&str>) -> String {
             )
         }
         _ if c.starts_with('#')
-            && (c.len() == 7 || c.len() == 9)
+            && c.len() == 7
             && c[1..].bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
-            c[..7].to_string()
+            c
+        }
+        _ if c.starts_with('#')
+            && c.len() == 9
+            && c[1..].bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            if &c[7..9] == "ff" {
+                c[..7].to_string()
+            } else {
+                c
+            }
         }
         _ => "#18181b".to_string(),
     }
@@ -327,9 +340,14 @@ pub fn parse_xopp_xml(xml: &str) -> ImportedXoppDoc {
         }
     }
 
+    let skipped_text_count = xml.matches("<text ").count();
+    let skipped_image_count = xml.matches("<image ").count();
+
     ImportedXoppDoc {
         background: bg,
         strokes,
+        skipped_text_count,
+        skipped_image_count,
     }
 }
 

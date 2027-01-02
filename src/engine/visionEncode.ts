@@ -273,7 +273,7 @@ export function computeVisionCanvasLayout(
     const outH = PPOCR_VISION_SPEC.height * 2;
     const padY = 14;
     const padX = 20;
-    const maxCanvasW = Math.min(2048, PPOCR_VISION_SPEC.maxWidth * 2);
+    const maxCanvasW = PPOCR_VISION_SPEC.maxWidth * 2;
     const scale = Math.max(0.08, Math.min(3.0, (outH - padY * 2) / safeSpanY));
     const drawW = safeSpanX * scale;
     const rawOutW = Math.ceil((drawW + padX * 2) / 16) * 16;
@@ -314,7 +314,10 @@ export function computeVisionCanvasLayout(
     const grid = spec.factor;
     const f2 = grid * grid;
     const minPixels = spec.minImageTokens * f2;
-    const maxPixels = (device === 'wasm' ? spec.minImageTokens : spec.maxImageTokens) * f2;
+    const aspect = safeSpanX / safeSpanY;
+    const wasmCapTokens =
+      aspect >= 3.5 ? Math.min(spec.maxImageTokens, spec.minImageTokens * 2) : spec.minImageTokens;
+    const maxPixels = (device === 'wasm' ? wasmCapTokens : spec.maxImageTokens) * f2;
     const spanX = Math.max(safeSpanX, 24);
     const spanY = Math.max(safeSpanY, 24);
     const padRatio = 0.22;
@@ -386,8 +389,9 @@ export function computeVisionCanvasLayout(
     }
   }
 
-  if (device === 'wasm' && outW * outH > minPixels) {
-    const [clampedW, clampedH] = computeFactorAlignedSize(outW, outH, grid, minPixels, minPixels);
+  const wasmAreaCap = aspect >= 3.5 ? minPixels * 1.5 : minPixels;
+  if (device === 'wasm' && outW * outH > wasmAreaCap) {
+    const [clampedW, clampedH] = computeFactorAlignedSize(outW, outH, grid, minPixels, wasmAreaCap);
     const padX = Math.max(16, Math.round(clampedW * 0.1));
     const padY = Math.max(14, Math.round(clampedH * 0.12));
     const clampedScale = Math.max(
@@ -919,7 +923,7 @@ export function planHorizontalOcrChunks<T extends HorizontalChunkStroke>(
   maxWidth = 1024,
   maxHeight = 384,
 ): T[][] {
-  if (strokes.length < 2 || engineId === 'texteller' || engineId === 'ppocr') {
+  if (strokes.length < 2 || engineId === 'texteller') {
     return [strokes.slice()];
   }
 
@@ -961,14 +965,15 @@ export function planHorizontalOcrChunks<T extends HorizontalChunkStroke>(
   const renderedGlyphH = spanY * layout.scale;
 
   const isWasm = device === 'wasm';
-  const minAspectToSplit = isWasm ? 3.8 : 6.2;
-  const minReadableGlyphPx = isWasm ? 68 : 48;
+  const isPpocr = engineId === 'ppocr';
+  const minAspectToSplit = isPpocr ? 18 : isWasm ? 3.2 : 6.2;
+  const minReadableGlyphPx = isPpocr ? 42 : isWasm ? 68 : 48;
 
   if (aspect < minAspectToSplit || renderedGlyphH >= minReadableGlyphPx) {
     return [strokes.slice()];
   }
 
-  const targetAspectPerChunk = isWasm ? 2.8 : 4.6;
+  const targetAspectPerChunk = isPpocr ? 12 : isWasm ? 2.6 : 4.6;
   const numChunks = Math.min(4, Math.max(2, Math.ceil(aspect / targetAspectPerChunk)));
   const windowW = spanX / numChunks;
   const overlap = Math.min(Math.max(spanY * 0.55, 22), windowW * 0.22);

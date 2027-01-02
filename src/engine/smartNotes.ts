@@ -19,8 +19,13 @@ function getEraseScratchCanvas(w: number, h: number): HTMLCanvasElement | null {
   }
   const safeW = Math.max(1, Math.min(4096, Math.ceil(w)));
   const safeH = Math.max(1, Math.min(4096, Math.ceil(h)));
-  if (sharedEraseScratch.width !== safeW) sharedEraseScratch.width = safeW;
-  if (sharedEraseScratch.height !== safeH) sharedEraseScratch.height = safeH;
+  if (sharedEraseScratch.width < safeW) sharedEraseScratch.width = safeW;
+  if (sharedEraseScratch.height < safeH) sharedEraseScratch.height = safeH;
+  const ctx = sharedEraseScratch.getContext('2d');
+  if (ctx) {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect(0, 0, safeW, safeH);
+  }
   return sharedEraseScratch;
 }
 
@@ -260,7 +265,7 @@ export function buildSmartNoteFromCluster(
 
   // Normalize vertical span by letter-zone structure so x-height-only words ("casa")
   // and tall words ("TRATTO", "giallo") produce consistent visual sizing.
-  const hasAscOrCap = /[bdfhklt\p{Lu}0-9?!]/u.test(cleaned);
+  const hasAscOrCap = /[bdfhkltijìí\p{Lu}0-9?!ÀÁÈÉÌÍÒÓÙÚ]/u.test(cleaned);
   const hasDesc = /[fgjpqy]/.test(cleaned);
   const zoneFactor = isMath
     ? 1.55

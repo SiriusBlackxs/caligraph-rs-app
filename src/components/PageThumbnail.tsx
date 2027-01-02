@@ -184,14 +184,17 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         drawThumbBackground(ctx, THUMB_W, THUMB_H, background);
 
-        if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
-          const scale = Math.min(THUMB_W / bgImg.naturalWidth, THUMB_H / bgImg.naturalHeight);
-          const iw = bgImg.naturalWidth * scale;
-          const ih = bgImg.naturalHeight * scale;
-          ctx.drawImage(bgImg, (THUMB_W - iw) * 0.5, (THUMB_H - ih) * 0.5, iw, ih);
-        }
-
         const isDark = background === 'dark';
+        const hasBgImg = Boolean(bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0);
+        const bgFitScale = hasBgImg
+          ? Math.min(920 / bgImg!.naturalWidth, 680 / bgImg!.naturalHeight, 1.5)
+          : 1;
+        const bgW = hasBgImg ? bgImg!.naturalWidth * bgFitScale : 0;
+        const bgH = hasBgImg ? bgImg!.naturalHeight * bgFitScale : 0;
+        const bgRect = hasBgImg
+          ? { minX: -bgW * 0.5, minY: -bgH * 0.5, maxX: bgW * 0.5, maxY: bgH * 0.5 }
+          : null;
+
         const hiddenStrokeIds = new Set<number>();
         const hiddenClusterIds = new Set<number>();
         const visibleNotes = page.smartNotes.filter((n) => {
@@ -217,14 +220,14 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
                 ))),
         );
 
-        if (visibleStrokes.length === 0 && visibleNotes.length === 0) {
+        if (!bgRect && visibleStrokes.length === 0 && visibleNotes.length === 0) {
           return;
         }
 
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
+        let minX = bgRect ? bgRect.minX : Infinity;
+        let minY = bgRect ? bgRect.minY : Infinity;
+        let maxX = bgRect ? bgRect.maxX : -Infinity;
+        let maxY = bgRect ? bgRect.maxY : -Infinity;
         for (const s of visibleStrokes) {
           const [bx0, by0, bx1, by1] = getCachedBounds(s.displayPoints);
           minX = Math.min(minX, bx0);
@@ -253,6 +256,14 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
         const panX = -cx * zoom;
         const panY = -cy * zoom;
 
+        if (bgRect && bgImg) {
+          const drawX = centerX + panX + bgRect.minX * zoom;
+          const drawY = centerY + panY + bgRect.minY * zoom;
+          const drawW = bgW * zoom;
+          const drawH = bgH * zoom;
+          ctx.drawImage(bgImg, drawX, drawY, drawW, drawH);
+        }
+
         // Pass 1: highlighters
         for (const s of visibleStrokes) {
           if (s.tool !== 'highlighter') continue;
@@ -271,7 +282,11 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = React.memo(
             alpha,
             THUMB_W,
             THUMB_H,
-            { isHighlighter: true, lineStyle: s.lineStyle },
+            {
+              isHighlighter: true,
+              lineStyle: s.lineStyle,
+              compositeOp: isDark ? 'screen' : 'multiply',
+            },
           );
         }
 

@@ -236,8 +236,8 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
         onClose();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [onClose, showShortcuts]);
 
   const effectiveSettleDelayMs = resolveEffectiveSettleDelayMs(
@@ -250,7 +250,7 @@ export const CanvasSettingsPopover: React.FC<CanvasSettingsPopoverProps> = ({
     <div
       role="dialog"
       aria-label="Impostazioni foglio e scrittura"
-      className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[104px] sm:top-full sm:mt-2 mx-auto sm:mx-0 w-auto max-w-[336px] sm:w-[312px] max-h-[calc(100dvh-216px)] sm:max-h-[calc(100vh-120px)] flex flex-col rounded-2xl bg-neutral-900/90 backdrop-blur-md border border-white/10 shadow-2xl z-50 text-xs overflow-hidden"
+      className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[calc(env(safe-area-inset-top,0px)+104px)] sm:top-full sm:mt-2 mx-auto sm:mx-0 w-auto max-w-[336px] sm:w-[312px] max-h-[calc(100dvh-216px)] sm:max-h-[calc(100vh-120px)] flex flex-col rounded-2xl bg-neutral-900/90 backdrop-blur-md border border-white/10 shadow-2xl z-50 text-xs overflow-hidden"
     >
       {/* Header */}
       <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/10 shrink-0">

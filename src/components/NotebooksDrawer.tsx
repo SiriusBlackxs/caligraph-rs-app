@@ -121,7 +121,14 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
         ? document.activeElement
         : null;
       const raf = window.requestAnimationFrame(() => {
-        searchInputRef.current?.focus();
+        const isTouchLike =
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(pointer: coarse)').matches;
+        if (isTouchLike) {
+          drawerRef.current?.querySelector<HTMLElement>('button[aria-label="Chiudi quaderni"]')?.focus();
+        } else {
+          searchInputRef.current?.focus();
+        }
       });
       return () => window.cancelAnimationFrame(raf);
     }
@@ -212,9 +219,21 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [confirmDeleteNbId, confirmDeletePageId, editingNbId, editingPageId, onClose, open, pendingBackupFile]);
 
+  const activeNotebook = notebooks.find((n) => n.id === activeNotebookId) ?? notebooks[0];
+  const activeStrokeCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!activeNotebook) return map;
+    for (const pg of activeNotebook.pages) {
+      let count = 0;
+      for (const s of pg.strokes) {
+        if (!s.deleted) count++;
+      }
+      map.set(pg.id, count);
+    }
+    return map;
+  }, [activeNotebook]);
   if (!open) return null;
 
-  const activeNotebook = notebooks.find((n) => n.id === activeNotebookId) ?? notebooks[0];
   const hasQuery = searchQuery.trim().length > 0;
 
   return (
@@ -471,7 +490,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
               <div className="grid grid-cols-2 gap-2">
                 {activeNotebook.pages.map((pg, idx) => {
                   const isActivePage = pg.id === activePageId;
-                  const activeStrokeCount = pg.strokes.filter((s) => !s.deleted).length;
+                  const activeStrokeCount = activeStrokeCounts.get(pg.id) ?? 0;
                   const itemsCount = activeStrokeCount + pg.smartNotes.length;
                   return (
                     <div

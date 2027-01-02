@@ -30,9 +30,15 @@ pub struct HistoryStack {
     redo_stack: Vec<HistoryAction>,
 }
 
+const MAX_HISTORY_STEPS: usize = 150;
+
 impl HistoryStack {
     pub fn push(&mut self, action: HistoryAction) {
         self.undo_stack.push(action);
+        if self.undo_stack.len() > MAX_HISTORY_STEPS {
+            let excess = self.undo_stack.len() - MAX_HISTORY_STEPS;
+            self.undo_stack.drain(0..excess);
+        }
         self.redo_stack.clear();
     }
 

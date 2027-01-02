@@ -182,6 +182,21 @@ export type HistoryAction =
       nextMaxWidth: number;
     }
   | {
+      type: 'move_smart_note';
+      id: number;
+      prevX: number;
+      prevY: number;
+      nextX: number;
+      nextY: number;
+    }
+  | {
+      type: 'theme_change';
+      prevBackground: CanvasBackground;
+      nextBackground: CanvasBackground;
+      strokeColorChanges: Array<{ id: number; prevColor: string; nextColor: string }>;
+      noteColorChanges: Array<{ id: number; prevColor: string; nextColor: string }>;
+    }
+  | {
       type: 'paste_items';
       strokeIds: number[];
       noteIds: number[];

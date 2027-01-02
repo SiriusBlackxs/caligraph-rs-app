@@ -34,7 +34,7 @@ const RAW_WORDS: &str = concat!(
     "padre paese pagina pagine paio palazzo palla pane panno parco parlare parola parole parte parti ",
     "partire passato passo pasta patria paura pausa pazienza pezzo pezzetto piacere piano pianeta ",
     "pianta piazza piccolo piccola piccoli piccole piede piedi pieno pietra pigliare pioggia più piuttosto ",
-    "poco pochi poca poche poi poichè poiché politica polso ponte popolo porta portare porto posa ",
+    "poco pochi poca poche poi poiché politica polso ponte popolo porta portare porto posa ",
     "posizione posso posta posto potere povero pranzo pratica preciso preferire prego prendere ",
     "preparare presente presto prezzo prima primo programma pronto proprio prova provare pubblico ",
     "pulire punto punti pure puro ",
@@ -113,7 +113,12 @@ pub fn decode_word_from_candidates(
         return raw_best.to_vec();
     }
 
-    let has_symbol = raw_best
+    let trimmed_len = raw_best
+        .iter()
+        .rposition(|c| !matches!(c, '?' | '!'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let has_symbol = raw_best[..trimmed_len]
         .iter()
         .any(|c| c.is_ascii_digit() || "=+-*/()∫?!".contains(*c));
     if has_symbol {
@@ -171,7 +176,9 @@ pub fn decode_word_from_candidates(
                 } else if is_awkward_bigram(&bg) {
                     step_cost += 0.038;
                 }
-                if (prev.is_ascii_lowercase() || "àèéìòù".contains(prev)) && ch.is_ascii_uppercase() {
+                if (prev.is_ascii_lowercase() || "àèéìòù".contains(prev))
+                    && (ch.is_ascii_uppercase() || "ÀÁÈÉÌÍÒÓÙÚ".contains(ch))
+                {
                     step_cost += 0.032;
                 }
 
@@ -207,7 +214,7 @@ pub fn decode_word_from_candidates(
             .glyphs
             .iter()
             .skip(1)
-            .filter(|g| g.is_ascii_uppercase())
+            .filter(|g| g.is_ascii_uppercase() || "ÀÁÈÉÌÍÒÓÙÚ".contains(**g))
             .count();
         if has_lower && mid_caps > 0 {
             final_cost += (mid_caps as f64) * 0.045;

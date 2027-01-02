@@ -593,7 +593,8 @@ test('audit round 2: OCR layout non-negative offsets, cursive non-divider, math/
   assert.equal(isKnownLexiconWord('è'), true);
   assert.equal(isKnownLexiconWord('può'), true);
   assert.equal(isKnownLexiconWord('cioè'), true);
-  assert.equal(isKnownLexiconWord('perchè'), true);
+  assert.equal(isKnownLexiconWord('perché'), true);
+  assert.equal(isKnownLexiconWord('perchè'), false);
   assert.equal(isKnownLexiconWord("qual'cosa"), true);
   assert.equal(isKnownLexiconWord("tutt'altro"), true);
   assert.equal(isKnownLexiconWord('citta\u0300'), true);
@@ -915,7 +916,8 @@ test('applyGeneratedOnlyLoopGuard skips prompt/EOS, breaks loops, and detects Na
     ngramLogits,
     { promptLength: 1, eosTokenIds: eos, repeatPenalty: 1.0, noRepeatNgramSize: 4 },
   );
-  assert.equal(ngramLogits[4], -Infinity);
+  assert.ok(ngramLogits[4] < 0 && Number.isFinite(ngramLogits[4]));
+  assert.equal(ngramLogits[4], -2);
 
   const eosNgramLogits = new Float32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   applyGeneratedOnlyLoopGuard(
@@ -1254,14 +1256,32 @@ test('vision encoder caps image tokens on WASM, honors prevalidated inkRatio, an
   assert.equal(qCpu.kind, 'qwen35');
   if (qGpu.kind === 'qwen35' && qCpu.kind === 'qwen35') {
     assert.ok(qGpu.numImageTokens > 64);
-    assert.equal(qCpu.numImageTokens, 64);
+    assert.ok(qCpu.numImageTokens <= 128);
+  }
+
+  // Standard aspect ratio remains strictly capped at 64 image tokens on CPU WASM
+  const normW = 320;
+  const normH = 160;
+  const normRgba = new Uint8ClampedArray(normW * normH * 4).fill(255);
+  for (let x = 20; x < 300; x++) {
+    for (let y = 76; y < 84; y++) {
+      const idx = (y * normW + x) * 4;
+      normRgba[idx] = 17;
+      normRgba[idx + 1] = 17;
+      normRgba[idx + 2] = 17;
+    }
+  }
+  const qCpuNorm = encodeVisionInputs('qwen35', { width: normW, height: normH, data: normRgba }, { device: 'wasm' });
+  assert.equal(qCpuNorm.kind, 'qwen35');
+  if (qCpuNorm.kind === 'qwen35') {
+    assert.ok(qCpuNorm.numImageTokens > 0 && qCpuNorm.numImageTokens <= 64);
   }
 
   const qCpuLayout = computeVisionCanvasLayout(600, 120, 'qwen35', 1024, 384, 'wasm');
-  assert.ok(qCpuLayout.outW * qCpuLayout.outH <= 64 * 32 * 32);
+  assert.ok(qCpuLayout.outW * qCpuLayout.outH <= 128 * 32 * 32);
   assert.ok(qCpuLayout.offsetX >= 0 && qCpuLayout.offsetY >= 0);
   const lCpuLayout = computeVisionCanvasLayout(600, 120, 'lfm', 1024, 384, 'wasm');
-  assert.ok(lCpuLayout.outW * lCpuLayout.outH <= 64 * 32 * 32);
+  assert.ok(lCpuLayout.outW * lCpuLayout.outH <= 96 * 32 * 32);
   assert.ok(lCpuLayout.offsetX >= 0 && lCpuLayout.offsetY >= 0);
   assert.ok(lCpuLayout.offsetX * 2 + 600 * lCpuLayout.scale <= lCpuLayout.outW + 0.5);
 
@@ -1271,7 +1291,7 @@ test('vision encoder caps image tokens on WASM, honors prevalidated inkRatio, an
   assert.equal(lCpu.kind, 'lfm');
   if (lGpu.kind === 'lfm' && lCpu.kind === 'lfm') {
     assert.ok(lGpu.numImageTokens >= lCpu.numImageTokens);
-    assert.ok(lCpu.numImageTokens <= 64);
+    assert.ok(lCpu.numImageTokens <= 96);
   }
 
   // Prevalidated inkRatio skips full-buffer validation (even on a white buffer when caller already validated)

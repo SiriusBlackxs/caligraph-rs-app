@@ -1432,9 +1432,8 @@ export function classifyWithLocalNn(
     const off = k * HID2_DIM;
     for (let j = 0; j < HID2_DIM; j++) s += m.q3[off + j] * hid2[j];
     let v = m.b3[k] + s * m.s3[k];
-    if (xHeight >= 14) {
-      v -= computeBandLogitPenalty(CLASS_BAND[k], topAboveBase, botBelowBase, relH);
-    }
+    const bandScale = xHeight >= 14 ? 1 : Math.max(0.25, xHeight / 14);
+    v -= computeBandLogitPenalty(CLASS_BAND[k], topAboveBase, botBelowBase, relH) * bandScale;
     logits[k] = v;
     if (v > maxL) maxL = v;
   }

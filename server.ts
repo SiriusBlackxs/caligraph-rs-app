@@ -326,7 +326,12 @@ async function startServer() {
             res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
           }
           if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            const base = path.basename(filePath);
+            const hasHash = /[.-][A-Za-z0-9_-]{8,}\.[a-zA-Z0-9]+$/.test(base);
+            res.setHeader(
+              "Cache-Control",
+              hasHash ? "public, max-age=31536000, immutable" : "public, max-age=3600, must-revalidate",
+            );
           } else if (filePath.endsWith(".html") || filePath.endsWith("sw.js")) {
             res.setHeader("Cache-Control", "no-cache");
           }
