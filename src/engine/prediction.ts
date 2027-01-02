@@ -17,8 +17,13 @@ export function applyPressureCurve(pressure: number, curve: PressureCurveMode): 
   return clamped;
 }
 
+const FLAT_PRESSURE_FALLBACK_SAMPLES = 6;
+
 export class VelocityPressureEstimator {
   private smoothedPressure = 0.65;
+  private lastNativePressure: number | null = null;
+  private flatNativeCount = 0;
+  private sawPressureVariation = false;
 
   constructor(
     public vRef = 680,
@@ -28,6 +33,9 @@ export class VelocityPressureEstimator {
 
   reset(): void {
     this.smoothedPressure = 0.65;
+    this.lastNativePressure = null;
+    this.flatNativeCount = 0;
+    this.sawPressureVariation = false;
   }
 
   /**
@@ -50,8 +58,21 @@ export class VelocityPressureEstimator {
       nativePressure <= 1.0
     ) {
       const clamped = Math.min(Math.max(nativePressure, 0.08), 1.0);
-      this.smoothedPressure = clamped;
-      return { pressure: clamped, synthetic: false };
+      if (this.lastNativePressure === null) {
+        this.lastNativePressure = clamped;
+        this.flatNativeCount = 1;
+      } else if (Math.abs(clamped - this.lastNativePressure) > 1e-3) {
+        this.sawPressureVariation = true;
+        this.lastNativePressure = clamped;
+        this.flatNativeCount = 0;
+      } else {
+        this.flatNativeCount++;
+      }
+
+      if (this.sawPressureVariation || this.flatNativeCount < FLAT_PRESSURE_FALLBACK_SAMPLES) {
+        this.smoothedPressure = clamped;
+        return { pressure: clamped, synthetic: false };
+      }
     }
 
     let speed = 0;

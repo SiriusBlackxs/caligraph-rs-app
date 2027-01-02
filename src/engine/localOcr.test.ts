@@ -1708,9 +1708,154 @@ test('visionEncode validates dimensions even with prevalidatedInkRatio and clamp
   );
 });
 
+test('searchNotebooks ranks title matches ahead of note matches and preserves UTF-16 surrogate pairs', () => {
+  const nbNotes: Notebook = {
+    id: 'nb-notes',
+    title: 'Appunti vari',
+    updatedAt: 1,
+    background: 'dark',
+    mode: 'calligraphy',
+    strength: 'strong',
+    noteStyle: 'caveat',
+    showOriginalInk: false,
+    pages: [
+      {
+        id: 'p-notes',
+        title: 'Foglio 1',
+        strokes: [],
+        smartNotes: [
+          {
+            id: 1,
+            clusterId: 1,
+            text: `${'a'.repeat(21)}😀 fisica ${'b'.repeat(33)}😀`,
+            x: 0,
+            y: 0,
+            fontSize: 32,
+            maxWidth: 400,
+            angleRad: 0,
+            color: '#fff',
+            sourceStrokeIds: [],
+          },
+          {
+            id: 2,
+            clusterId: 2,
+            text: 'Seconda nota con fisica',
+            x: 0,
+            y: 60,
+            fontSize: 32,
+            maxWidth: 400,
+            angleRad: 0,
+            color: '#fff',
+            sourceStrokeIds: [],
+          },
+        ],
+      },
+    ],
+  };
+  const nbTitle: Notebook = {
+    id: 'nb-title',
+    title: 'Fisica',
+    updatedAt: 2,
+    background: 'dark',
+    mode: 'calligraphy',
+    strength: 'strong',
+    noteStyle: 'caveat',
+    showOriginalInk: false,
+    pages: [{ id: 'p-title', title: 'Indice', strokes: [], smartNotes: [] }],
+  };
 
+  const hits = searchNotebooks([nbNotes, nbTitle], 'fisica', 2);
+  assert.equal(hits.length, 2);
+  assert.equal(hits[0].matchType, 'title');
+  assert.equal(hits[0].notebookId, 'nb-title');
+  assert.equal(hits[1].matchType, 'note');
+  // Ensure snippet never contains an unpaired UTF-16 surrogate
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(hits[1].snippet), false);
+});
 
+test('sanitizeStrokeArray clamps bounds/pressure/time and deduplicates stroke IDs while sanitizeSmartNotes normalizes angleRad', async () => {
+  const { sanitizeSmartNotes } = await import('./librarySchema');
+  const rawPt = { x: 9_999_999, y: -9_999_999, pressure: 4.2, t_s: -5 };
+  const base = {
+    id: 7,
+    mode: 'freehand' as const,
+    tool: 'pen' as const,
+    color: '#ffffff',
+    baseWidth: 3,
+    rawPoints: [rawPt],
+    displayPoints: [rawPt],
+  };
+  const sanitized = sanitizeStrokeArray([base, { ...base }]);
+  assert.ok(sanitized && sanitized.length === 2);
+  assert.equal(sanitized[0].rawPoints[0].x, 1_000_000);
+  assert.equal(sanitized[0].rawPoints[0].y, -1_000_000);
+  assert.equal(sanitized[0].rawPoints[0].pressure, 1);
+  assert.equal(sanitized[0].rawPoints[0].t_s, 0);
+  assert.notEqual(sanitized[0].id, sanitized[1].id);
 
+  const notes = sanitizeSmartNotes([
+    {
+      id: 1,
+      clusterId: 1,
+      text: 'Ciao',
+      x: 0,
+      y: 0,
+      fontSize: 28,
+      maxWidth: 200,
+      angleRad: Math.PI * 4.5,
+      color: '#ffffff',
+      sourceStrokeIds: [],
+    },
+  ]);
+  assert.ok(Math.abs(notes[0].angleRad - Math.PI * 0.5) < 1e-9);
+});
 
+test('micro-engine invariants: palm clock delta, OneEuroFilter NaN guard, flat pressure fallback, lasso NaN safety, adaptive ellipse', async () => {
+  const { shouldRejectPalmTouch } = await import('./touchGeometry');
+  assert.equal(shouldRejectPalmTouch(500, 1000, false, 0), false);
+  assert.equal(shouldRejectPalmTouch(1100, 1000, false, 0), true);
 
+  const { OneEuroFilter } = await import('./filters');
+  const filter = new OneEuroFilter();
+  const first = filter.filter(100, 1.0);
+  assert.equal(first, 100);
+  assert.equal(Number.isFinite(filter.filter(Number.NaN, 1.01)), true);
+  assert.equal(Number.isFinite(filter.filter(102, Number.POSITIVE_INFINITY)), true);
 
+  const { VelocityPressureEstimator } = await import('./prediction');
+  const est = new VelocityPressureEstimator();
+  let lastRes = { pressure: 0.5, synthetic: false };
+  for (let i = 0; i < 6; i++) {
+    lastRes = est.resolvePressure(
+      0.5,
+      'pen',
+      i > 0 ? { x: (i - 1) * 20, y: 0, pressure: 0.5, t_s: (i - 1) * 0.01 } : undefined,
+      i * 20,
+      0,
+      i * 0.01,
+    );
+  }
+  assert.equal(lastRes.synthetic, true);
+
+  const { polygonContainsStroke } = await import('./lasso');
+  const polyWithNan = [
+    { x: 0, y: 0 },
+    { x: Number.NaN, y: 10 },
+    { x: 100, y: 0 },
+    { x: 100, y: 100 },
+    { x: 0, y: 100 },
+  ];
+  const insideStroke = Array.from({ length: 40 }, (_, i) => ({
+    x: 10 + i * 2,
+    y: 50,
+    pressure: 0.5,
+    t_s: i * 0.01,
+  }));
+  assert.equal(polygonContainsStroke(insideStroke, polyWithNan), true);
+
+  const { buildEllipsePoints } = await import('./shapes');
+  const small = buildEllipsePoints(0, 0, 20, 20);
+  const large = buildEllipsePoints(0, 0, 600, 400);
+  assert.ok(small.length >= 25 && small.length < large.length);
+  assert.ok(large.length <= 97);
+});

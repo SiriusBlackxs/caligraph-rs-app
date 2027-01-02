@@ -235,3 +235,29 @@ export function writePreference<K extends keyof UserPreferences>(
   const codec = PREFERENCE_CODECS[name];
   return writeStorageItem(codec.key, codec.serialize(value), storage);
 }
+
+/**
+ * Subscribes to cross-tab `storage` updates for known user preference keys.
+ * Returns an unsubscribe callback.
+ */
+export function subscribePreferenceChanges(
+  onChange: <K extends keyof UserPreferences>(name: K, value: UserPreferences[K]) => void,
+): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {};
+  }
+  const keyToName = new Map<string, keyof UserPreferences>();
+  for (const name of Object.keys(PREFERENCE_CODECS) as Array<keyof UserPreferences>) {
+    keyToName.set(PREFERENCE_CODECS[name].key, name);
+  }
+  const handler = (event: StorageEvent) => {
+    if (!event.key) return;
+    const name = keyToName.get(event.key);
+    if (!name) return;
+    const codec = PREFERENCE_CODECS[name];
+    const parsed = event.newValue === null ? codec.defaultValue : codec.parse(event.newValue);
+    onChange(name, parsed as UserPreferences[typeof name]);
+  };
+  window.addEventListener('storage', handler);
+  return () => window.removeEventListener('storage', handler);
+}

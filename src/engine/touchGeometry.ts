@@ -71,8 +71,11 @@ export function shouldRejectPalmTouch(
   isPenDrawingActive: boolean,
   existingTouchCount: number,
 ): boolean {
-  if (lastPenActivityMs > 0 && nowMs - lastPenActivityMs < PALM_REJECTION_WINDOW_MS) {
-    return true;
+  if (lastPenActivityMs > 0) {
+    const dt = nowMs - lastPenActivityMs;
+    if (dt >= 0 && dt < PALM_REJECTION_WINDOW_MS) {
+      return true;
+    }
   }
   return isPenDrawingActive && existingTouchCount === 0;
 }

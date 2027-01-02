@@ -12,6 +12,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { MAX_TITLE_CHARS } from '../engine/limits';
 import { searchNotebooks } from '../engine/search';
 import type {
   BeautifyStrength,
@@ -228,6 +229,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="notebooks-drawer-title"
+        inert={Boolean(pendingBackupFile) || undefined}
         className="relative z-10 w-80 max-w-[90vw] h-full bg-neutral-900/95 backdrop-blur-md border-r border-white/10 shadow-2xl flex flex-col text-xs"
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
@@ -290,7 +292,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
               ) : (
                 searchResults.map((hit, idx) => (
                   <button
-                    key={`${hit.notebookId}-${hit.pageId}-${idx}`}
+                    key={`${hit.notebookId}:${hit.pageId}:${hit.matchType}:${hit.snippet}:${idx}`}
                     type="button"
                     onClick={() => {
                       if (onSelectSearchResult) {
@@ -349,6 +351,11 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                     {isEditing ? (
                       <form
                         className="flex-1 flex items-center gap-1 min-w-0"
+                        onBlur={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            setEditingNbId(null);
+                          }
+                        }}
                         onSubmit={(e) => {
                           e.preventDefault();
                           const trimmed = draftTitle.trim();
@@ -359,6 +366,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                         <input
                           autoFocus
                           type="text"
+                          maxLength={MAX_TITLE_CHARS}
                           aria-label={`Nuovo nome per ${nb.title}`}
                           value={draftTitle}
                           onChange={(e) => setDraftTitle(e.target.value)}
@@ -491,6 +499,11 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                         {editingPageId === pg.id && onRenamePage ? (
                           <form
                             className="flex-1 flex items-center gap-1 min-w-0"
+                            onBlur={(e) => {
+                              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                setEditingPageId(null);
+                              }
+                            }}
                             onSubmit={(e) => {
                               e.preventDefault();
                               const trimmed = draftPageTitle.trim();
@@ -501,6 +514,7 @@ export const NotebooksDrawer: React.FC<NotebooksDrawerProps> = ({
                             <input
                               autoFocus
                               type="text"
+                              maxLength={MAX_TITLE_CHARS}
                               aria-label={`Nuovo nome per ${pg.title || `Pagina ${idx + 1}`}`}
                               value={draftPageTitle}
                               onChange={(e) => setDraftPageTitle(e.target.value)}

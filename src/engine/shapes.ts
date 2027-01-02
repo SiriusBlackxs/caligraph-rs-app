@@ -235,7 +235,10 @@ export function buildEllipsePoints(
   const cy = (y0 + y1) * 0.5;
   const rx = Math.max(Math.abs(x1 - x0) * 0.5, 2);
   const ry = Math.max(Math.abs(y1 - y0) * 0.5, 2);
-  const segments = 56;
+  // Ramanujan approximation for ellipse perimeter
+  const h = ((rx - ry) * (rx - ry)) / ((rx + ry) * (rx + ry));
+  const perimeter = Math.PI * (rx + ry) * (1 + (3 * h) / (10 + Math.sqrt(Math.max(0, 4 - 3 * h))));
+  const segments = Math.min(Math.max(Math.ceil(perimeter / 10), 24), 96);
   const out: StrokePoint[] = [];
   for (let i = 0; i <= segments; i++) {
     const theta = (i / segments) * Math.PI * 2;

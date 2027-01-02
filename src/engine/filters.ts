@@ -42,11 +42,18 @@ export class OneEuroFilter {
   }
 
   filter(value: number, timestampS: number): number {
+    if (!Number.isFinite(value)) {
+      const prev = this.xFilter.lastRaw();
+      return prev !== null && Number.isFinite(prev) ? prev : 0;
+    }
+    const validTime = Number.isFinite(timestampS);
     const dt =
-      this.lastTimeS !== null && timestampS > this.lastTimeS
+      validTime && this.lastTimeS !== null && timestampS > this.lastTimeS
         ? Math.min(Math.max(timestampS - this.lastTimeS, 1e-4), 0.2)
         : 1 / 144;
-    this.lastTimeS = timestampS;
+    if (validTime) {
+      this.lastTimeS = timestampS;
+    }
 
     const prevRaw = this.xFilter.lastRaw();
     const dValue = prevRaw !== null ? (value - prevRaw) / dt : 0;

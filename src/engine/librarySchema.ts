@@ -58,6 +58,8 @@ export function genSafeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const MAX_WORLD_COORD = 1_000_000;
+
 function sanitizeStrokePoints(raw: unknown): StrokePoint[] | null {
   if (!Array.isArray(raw) || raw.length > MAX_POINTS_PER_STROKE) return null;
   const out: StrokePoint[] = [];
@@ -76,10 +78,10 @@ function sanitizeStrokePoints(raw: unknown): StrokePoint[] | null {
       continue;
     }
     out.push({
-      x: pt.x,
-      y: pt.y,
-      pressure: pt.pressure,
-      t_s: pt.t_s ?? 0,
+      x: Math.max(-MAX_WORLD_COORD, Math.min(MAX_WORLD_COORD, pt.x)),
+      y: Math.max(-MAX_WORLD_COORD, Math.min(MAX_WORLD_COORD, pt.y)),
+      pressure: Math.max(0, Math.min(1, pt.pressure)),
+      t_s: Math.max(0, pt.t_s ?? 0),
     });
   }
   return out.length === 0 && raw.length > 0 ? null : out;
@@ -198,7 +200,26 @@ export function sanitizeStrokeArray(raw: unknown): CanvasStroke[] | null {
     };
     out.push(cleanStroke);
   }
-  return out;
+  if (out.length <= 1) return out;
+  const seenIds = new Set<number>();
+  let nextId = 1;
+  let hasDup = false;
+  for (const s of out) {
+    if (s.id >= nextId) nextId = Math.floor(s.id) + 1;
+    if (seenIds.has(s.id)) hasDup = true;
+    seenIds.add(s.id);
+  }
+  if (!hasDup) return out;
+  const used = new Set<number>();
+  return out.map((s) => {
+    if (!used.has(s.id)) {
+      used.add(s.id);
+      return s;
+    }
+    const freshId = nextId++;
+    used.add(freshId);
+    return { ...s, id: freshId };
+  });
 }
 
 export function sanitizeSmartNotes(raw: unknown): SmartNote[] {
@@ -259,7 +280,7 @@ export function sanitizeSmartNotes(raw: unknown): SmartNote[] {
       y: n.y,
       fontSize: Math.max(16, Math.min(1024, n.fontSize)),
       maxWidth: Math.max(20, Math.min(20_000, n.maxWidth)),
-      angleRad: n.angleRad,
+      angleRad: Math.atan2(Math.sin(n.angleRad), Math.cos(n.angleRad)),
       color: n.color.trim(),
       sourceStrokeIds: cleanSourceIds,
       ...(typeof n.isMath === 'boolean' ? { isMath: n.isMath } : {}),

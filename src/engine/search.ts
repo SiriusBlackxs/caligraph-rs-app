@@ -52,9 +52,34 @@ function getNormalizedEntry(
   return entry;
 }
 
+function clampSnippetStart(text: string, index: number): number {
+  let pos = Math.max(0, Math.min(text.length, index));
+  if (pos > 0 && pos < text.length) {
+    const code = text.charCodeAt(pos);
+    const prev = text.charCodeAt(pos - 1);
+    if (code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) {
+      pos -= 1;
+    }
+  }
+  return pos;
+}
+
+function clampSnippetEnd(text: string, index: number): number {
+  let pos = Math.max(0, Math.min(text.length, index));
+  if (pos > 0 && pos < text.length) {
+    const code = text.charCodeAt(pos);
+    const prev = text.charCodeAt(pos - 1);
+    if (code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) {
+      pos += 1;
+    }
+  }
+  return pos;
+}
+
 /**
  * Searches all notebooks and pages case- and accent-insensitively across
  * notebook titles, page titles, and SmartNote text content.
+ * Ranks exact and prefix title matches ahead of substring title matches and note hits.
  */
 export function searchNotebooks(
   notebooks: readonly Notebook[],
@@ -62,15 +87,27 @@ export function searchNotebooks(
   maxResults = 30,
 ): NotebookSearchHit[] {
   const q = normalizeForSearch(rawQuery.trim());
-  if (!q) return [];
+  if (!q || maxResults <= 0) return [];
 
-  const hits: NotebookSearchHit[] = [];
+  const exactTitleHits: NotebookSearchHit[] = [];
+  const prefixTitleHits: NotebookSearchHit[] = [];
+  const otherTitleHits: NotebookSearchHit[] = [];
+  const noteHits: NotebookSearchHit[] = [];
+
+  const pushTitleHit = (normalizedTitle: string, hit: NotebookSearchHit) => {
+    if (normalizedTitle === q) {
+      exactTitleHits.push(hit);
+    } else if (normalizedTitle.startsWith(q)) {
+      prefixTitleHits.push(hit);
+    } else {
+      otherTitleHits.push(hit);
+    }
+  };
 
   for (const nb of notebooks) {
-    if (hits.length >= maxResults) break;
-
-    if (getNormalizedEntry(nb, nb.title).normalized.includes(q) && nb.pages.length > 0) {
-      hits.push({
+    const nbNorm = getNormalizedEntry(nb, nb.title).normalized;
+    if (nbNorm.includes(q) && nb.pages.length > 0) {
+      pushTitleHit(nbNorm, {
         notebookId: nb.id,
         notebookTitle: nb.title,
         pageId: nb.pages[0].id,
@@ -81,11 +118,11 @@ export function searchNotebooks(
     }
 
     for (let pi = 0; pi < nb.pages.length; pi++) {
-      if (hits.length >= maxResults) break;
       const pg = nb.pages[pi];
 
-      if (getNormalizedEntry(pg, pg.title).normalized.includes(q)) {
-        hits.push({
+      const pgNorm = getNormalizedEntry(pg, pg.title).normalized;
+      if (pgNorm.includes(q)) {
+        pushTitleHit(pgNorm, {
           notebookId: nb.id,
           notebookTitle: nb.title,
           pageId: pg.id,
@@ -96,7 +133,7 @@ export function searchNotebooks(
       }
 
       for (const note of pg.smartNotes) {
-        if (hits.length >= maxResults) break;
+        if (noteHits.length >= maxResults) continue;
         const { normalized, origIndices } = getNormalizedEntry(note, note.text);
         const idx = normalized.indexOf(q);
         if (idx === -1) continue;
@@ -104,11 +141,11 @@ export function searchNotebooks(
         const matchEndNorm = idx + q.length;
         const origEnd =
           matchEndNorm < origIndices.length ? origIndices[matchEndNorm] : note.text.length;
-        const start = Math.max(0, origStart - 22);
-        const end = Math.min(note.text.length, origEnd + 34);
+        const start = clampSnippetStart(note.text, origStart - 22);
+        const end = clampSnippetEnd(note.text, origEnd + 34);
         const prefix = start > 0 ? '…' : '';
         const suffix = end < note.text.length ? '…' : '';
-        hits.push({
+        noteHits.push({
           notebookId: nb.id,
           notebookTitle: nb.title,
           pageId: pg.id,
@@ -120,5 +157,8 @@ export function searchNotebooks(
     }
   }
 
-  return hits;
+  return [...exactTitleHits, ...prefixTitleHits, ...otherTitleHits, ...noteHits].slice(
+    0,
+    maxResults,
+  );
 }

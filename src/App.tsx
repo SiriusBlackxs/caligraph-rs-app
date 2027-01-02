@@ -57,6 +57,14 @@ import {
 
 type ActiveTab = 'canvas' | 'ai' | 'rust' | 'arch';
 
+const VALID_TABS = new Set<ActiveTab>(['canvas', 'ai', 'rust', 'arch']);
+
+function readTabFromHash(): ActiveTab {
+  if (typeof window === 'undefined') return 'canvas';
+  const raw = window.location.hash.replace(/^#/, '');
+  return VALID_TABS.has(raw as ActiveTab) ? (raw as ActiveTab) : 'canvas';
+}
+
 const LEGACY_STORAGE_KEY = 'caligraph_rs_notebook_v1';
 const STORAGE_KEY_V2 = 'caligraph_rs_notebooks_v2';
 
@@ -200,7 +208,20 @@ export default function App() {
     initialRef.current = { lib, payloads };
   }
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('canvas');
+  const [activeTab, setActiveTabState] = useState<ActiveTab>(() => readTabFromHash());
+  const setActiveTab = useCallback((next: ActiveTab) => {
+    setActiveTabState(next);
+    if (typeof window === 'undefined') return;
+    const nextHash = next === 'canvas' ? '' : `#${next}`;
+    if (window.location.hash !== nextHash) {
+      const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
+      try {
+        window.history.pushState({ tab: next }, '', nextUrl);
+      } catch {
+        // Ignore history restrictions in sandboxed iframes
+      }
+    }
+  }, []);
   const [notebooks, setNotebooks] = useState<Notebook[]>(() => initialRef.current!.lib.notebooks);
   const [activeNotebookId, setActiveNotebookId] = useState<string>(
     () => initialRef.current!.lib.activeNotebookId,
@@ -256,6 +277,9 @@ export default function App() {
   }, []);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const pdfImportingRef = useRef<boolean>(false);
+  const xoppBusyRef = useRef<boolean>(false);
   const quotaWarnedRef = useRef<boolean>(false);
   const idbReadyRef = useRef<boolean>(false);
   const userEditedBeforeIdbRef = useRef<boolean>(false);
@@ -546,6 +570,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const syncFromHash = () => setActiveTabState(readTabFromHash());
+    window.addEventListener('popstate', syncFromHash);
+    window.addEventListener('hashchange', syncFromHash);
+    return () => {
+      window.removeEventListener('popstate', syncFromHash);
+      window.removeEventListener('hashchange', syncFromHash);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!exportOpen) return;
     const onDown = (e: PointerEvent) => {
       if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
@@ -553,7 +587,17 @@ export default function App() {
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setExportOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setExportOpen(false);
+        exportTriggerRef.current?.focus();
+      } else if (e.key === 'Tab') {
+        window.requestAnimationFrame(() => {
+          if (exportMenuRef.current && !exportMenuRef.current.contains(document.activeElement)) {
+            setExportOpen(false);
+          }
+        });
+      }
     };
     window.addEventListener('pointerdown', onDown);
     window.addEventListener('keydown', onKey);
@@ -701,13 +745,13 @@ export default function App() {
 
   const handleDeleteNotebook = useCallback(
     (notebookId: string) => {
-      if (notebooks.length <= 1) return;
-      const targetNb = notebooks.find((n) => n.id === notebookId);
-      if (targetNb) {
-        for (const pg of targetNb.pages) pageHistoriesRef.current.delete(pg.id);
-      }
+      const currentList = notebooksRef.current;
+      if (currentList.length <= 1) return;
+      const targetNb = currentList.find((n) => n.id === notebookId);
+      if (!targetNb) return;
+      for (const pg of targetNb.pages) pageHistoriesRef.current.delete(pg.id);
       markUserEdited();
-      const remaining = notebooks.filter((n) => n.id !== notebookId);
+      const remaining = currentList.filter((n) => n.id !== notebookId);
       setNotebooks(remaining);
       if (notebookId === activeNotebook.id) {
         switchHistoryToPage(remaining[0].pages[0].id);
@@ -716,7 +760,7 @@ export default function App() {
         setDocGeneration((g) => g + 1);
       }
     },
-    [activeNotebook.id, markUserEdited, notebooks, switchHistoryToPage],
+    [activeNotebook.id, markUserEdited, switchHistoryToPage],
   );
 
   const handleSelectPage = useCallback(
@@ -788,7 +832,11 @@ export default function App() {
 
   const handleImportPdfFile = useCallback(
     async (file: File) => {
-      if (notebooks.length >= MAX_NOTEBOOKS) {
+      if (pdfImportingRef.current) {
+        showNotice('Importazione PDF già in corso…');
+        return;
+      }
+      if (notebooksRef.current.length >= MAX_NOTEBOOKS) {
         showNotice(`Limite raggiunto: massimo ${MAX_NOTEBOOKS} quaderni`, {
           level: 'error',
           persistent: true,
@@ -799,6 +847,7 @@ export default function App() {
         showNotice('File PDF troppo grande (limite 30 MB)', { level: 'error', persistent: true });
         return;
       }
+      pdfImportingRef.current = true;
       try {
         showNotice('Preparazione pagine PDF…', { persistent: true });
         let truncatedTotal: number | null = null;
@@ -876,19 +925,27 @@ export default function App() {
             : 'Impossibile leggere il file PDF',
           { level: 'error', persistent: true },
         );
+      } finally {
+        pdfImportingRef.current = false;
       }
     },
-    [markUserEdited, notebooks.length, showNotice, switchHistoryToPage],
+    [markUserEdited, setActiveTab, showNotice, switchHistoryToPage],
   );
 
   const handleJumpToPage = useCallback((notebookId: string, pageId: string) => {
-    switchHistoryToPage(pageId);
-    setActiveNotebookId(notebookId);
-    setActivePageId(pageId);
+    const nb = notebooksRef.current.find((n) => n.id === notebookId);
+    const pg = nb?.pages.find((p) => p.id === pageId);
+    if (!nb || !pg) {
+      showNotice('Pagina non più disponibile', { level: 'error' });
+      return;
+    }
+    switchHistoryToPage(pg.id);
+    setActiveNotebookId(nb.id);
+    setActivePageId(pg.id);
     setDocGeneration((g) => g + 1);
     setNotebooksOpen(false);
     setActiveTab('canvas');
-  }, [switchHistoryToPage]);
+  }, [setActiveTab, showNotice, switchHistoryToPage]);
 
   const handleImportXoppFile = useCallback(
     async (file: File) => {
@@ -982,7 +1039,10 @@ export default function App() {
   );
 
   const handleExportXopp = useCallback(async () => {
+    if (xoppBusyRef.current) return;
     setExportOpen(false);
+    xoppBusyRef.current = true;
+    setExportBusy(true);
     try {
       const { encodeNotebookXoppGzip } = await import('./engine/xopp');
       const gz = encodeNotebookXoppGzip(
@@ -1003,8 +1063,12 @@ export default function App() {
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showNotice('File .xopp esportato');
     } catch {
       showNotice('Errore durante esportazione .xopp', { level: 'error', persistent: true });
+    } finally {
+      xoppBusyRef.current = false;
+      setExportBusy(false);
     }
   }, [
     activeNotebook.background,
@@ -1056,15 +1120,87 @@ export default function App() {
       }
       try {
         const text = await file.text();
-        const restored = parseSavedLibraryPayload(JSON.parse(text));
+        const rawParsed = JSON.parse(text) as {
+          notebooks?: Array<{
+            pages?: Array<{
+              strokes?: unknown[];
+              backgroundImage?: unknown;
+            }>;
+          }>;
+        };
+        const rawNotebookCount = Array.isArray(rawParsed?.notebooks)
+          ? rawParsed.notebooks.length
+          : 0;
+        const rawPageCount = Array.isArray(rawParsed?.notebooks)
+          ? rawParsed.notebooks.reduce(
+              (acc, nb) => acc + (Array.isArray(nb?.pages) ? nb.pages.length : 0),
+              0,
+            )
+          : 0;
+        const rawStrokeCount = Array.isArray(rawParsed?.notebooks)
+          ? rawParsed.notebooks.reduce(
+              (acc, nb) =>
+                acc +
+                (Array.isArray(nb?.pages)
+                  ? nb.pages.reduce(
+                      (pAcc, pg) => pAcc + (Array.isArray(pg?.strokes) ? pg.strokes.length : 0),
+                      0,
+                    )
+                  : 0),
+              0,
+            )
+          : 0;
+        const rawBgCount = Array.isArray(rawParsed?.notebooks)
+          ? rawParsed.notebooks.reduce(
+              (acc, nb) =>
+                acc +
+                (Array.isArray(nb?.pages)
+                  ? nb.pages.filter((pg) => typeof pg?.backgroundImage === 'string').length
+                  : 0),
+              0,
+            )
+          : 0;
+
+        const restored = parseSavedLibraryPayload(rawParsed);
         if (!restored) {
           showNotice('File di backup non valido', { level: 'error', persistent: true });
           return;
         }
-        markUserEdited();
+
+        const prevSnapshot = latestPersistedRef.current;
+        const restoredPages = restored.notebooks.reduce((acc, nb) => acc + nb.pages.length, 0);
+        const restoredStrokes = restored.notebooks.reduce(
+          (acc, nb) => acc + nb.pages.reduce((pAcc, pg) => pAcc + pg.strokes.length, 0),
+          0,
+        );
+        const restoredBgs = restored.notebooks.reduce(
+          (acc, nb) => acc + nb.pages.filter((pg) => Boolean(pg.backgroundImage)).length,
+          0,
+        );
+
+        const nextCache = createSelectiveSaveCache();
+        if (idbReadyRef.current) {
+          const savedOk = await saveLibrarySelectiveToIdb(restored, nextCache);
+          if (!savedOk) {
+            invalidateSelectiveSaveCache(saveCacheRef.current);
+            await saveLibrarySelectiveToIdb(prevSnapshot, saveCacheRef.current).catch(() => {});
+            showNotice(
+              'Spazio insufficiente per ripristinare il backup: i quaderni attuali sono stati mantenuti.',
+              { level: 'error', persistent: true },
+            );
+            return;
+          }
+          saveCacheRef.current = nextCache;
+        } else {
+          // Explicit user restore before hydration finishes: allow saving the restored backup safely
+          idbReadyRef.current = true;
+          userEditedBeforeIdbRef.current = false;
+          saveCacheRef.current = nextCache;
+          saveSchedulerRef.current?.schedule(restored);
+        }
+
         resetAllHistories();
         pageHistoriesRef.current.set(restored.activePageId, historyRef.current);
-        invalidateSelectiveSaveCache(saveCacheRef.current);
         setNotebooks(restored.notebooks);
         setActiveNotebookId(restored.activeNotebookId);
         setActivePageId(restored.activePageId);
@@ -1074,7 +1210,29 @@ export default function App() {
         setDocGeneration((g) => g + 1);
         setNotebooksOpen(false);
         setActiveTab('canvas');
-        showNotice(`Backup ripristinato (${restored.notebooks.length} quaderni)`);
+
+        const droppedParts: string[] = [];
+        if (rawNotebookCount > restored.notebooks.length) {
+          droppedParts.push(`${rawNotebookCount - restored.notebooks.length} quaderni`);
+        }
+        if (rawPageCount > restoredPages) {
+          droppedParts.push(`${rawPageCount - restoredPages} pagine`);
+        }
+        if (rawStrokeCount > restoredStrokes) {
+          droppedParts.push(`${rawStrokeCount - restoredStrokes} tratti`);
+        }
+        if (rawBgCount > restoredBgs) {
+          droppedParts.push(`${rawBgCount - restoredBgs} sfondi`);
+        }
+
+        if (droppedParts.length > 0) {
+          showNotice(
+            `Backup ripristinato (${restored.notebooks.length} quaderni). Scartati elementi non validi: ${droppedParts.join(', ')}.`,
+            { persistent: true },
+          );
+        } else {
+          showNotice(`Backup ripristinato (${restored.notebooks.length} quaderni)`);
+        }
       } catch {
         showNotice('Impossibile leggere il file di backup JSON', {
           level: 'error',
@@ -1082,7 +1240,7 @@ export default function App() {
         });
       }
     },
-    [markUserEdited, resetAllHistories, showNotice],
+    [resetAllHistories, setActiveTab, showNotice],
   );
 
   const handleExportPng = useCallback(async () => {
@@ -1213,6 +1371,7 @@ export default function App() {
 
           <div ref={exportMenuRef} className="relative shrink-0">
             <button
+              ref={exportTriggerRef}
               type="button"
               disabled={exportBusy}
               onClick={() => setExportOpen((o) => !o)}

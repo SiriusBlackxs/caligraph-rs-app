@@ -38,6 +38,7 @@ const AngleBadgeControl: React.FC<AngleBadgeControlProps> = ({
   const [draft, setDraft] = useState(String(angleDeg));
   const [sliderDeg, setSliderDeg] = useState(Math.max(-180, Math.min(180, angleDeg)));
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const isDraggingSliderRef = useRef(false);
 
@@ -63,6 +64,7 @@ const AngleBadgeControl: React.FC<AngleBadgeControlProps> = ({
       if (e.key === 'Escape') {
         e.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
@@ -76,7 +78,12 @@ const AngleBadgeControl: React.FC<AngleBadgeControlProps> = ({
 
   const commitDraft = (e?: React.FormEvent) => {
     e?.preventDefault();
-    const parsed = Number(draft.trim().replace(',', '.'));
+    const rawTrimmed = draft.trim();
+    if (!rawTrimmed) {
+      setDraft(String(angleDeg));
+      return;
+    }
+    const parsed = Number(rawTrimmed.replace(',', '.'));
     if (!Number.isFinite(parsed)) {
       setDraft(String(angleDeg));
       return;
@@ -86,6 +93,7 @@ const AngleBadgeControl: React.FC<AngleBadgeControlProps> = ({
     setDraft(String(next));
     onSetAngleDeg(next, true);
     setOpen(false);
+    triggerRef.current?.focus();
   };
 
   const applyPreset = (deg: number) => {
@@ -99,6 +107,7 @@ const AngleBadgeControl: React.FC<AngleBadgeControlProps> = ({
   return (
     <div ref={containerRef} className="sm:relative">
       <button
+        ref={triggerRef}
         type="button"
         title="Clicca per impostare un angolo personalizzato"
         aria-label={`${ariaLabelPrefix} attuale ${angleDeg} gradi. Imposta grado personalizzato`}
@@ -124,7 +133,7 @@ const AngleBadgeControl: React.FC<AngleBadgeControlProps> = ({
         <div
           role="dialog"
           aria-label="Imposta angolo personalizzato"
-          className="absolute bottom-full mb-2 right-0 sm:bottom-auto sm:mb-0 sm:top-full sm:mt-2 sm:right-auto sm:left-1/2 sm:-translate-x-1/2 z-30 w-56 rounded-2xl bg-neutral-900/95 backdrop-blur-md border border-white/10 p-3 shadow-2xl text-xs text-neutral-100"
+          className="absolute bottom-full mb-2 right-0 sm:bottom-auto sm:mb-0 sm:top-full sm:mt-2 sm:right-auto sm:left-1/2 sm:-translate-x-1/2 z-30 w-56 max-w-[calc(100vw-24px)] rounded-2xl bg-neutral-900/95 backdrop-blur-md border border-white/10 p-3 shadow-2xl text-xs text-neutral-100"
         >
           <div className="flex items-center justify-between mb-2">
             <span className="font-medium text-neutral-200">Angolo personalizzato</span>
